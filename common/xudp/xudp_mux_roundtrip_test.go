@@ -20,14 +20,12 @@ import (
 	quic "github.com/apernet/quic-go"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
-	"github.com/xtls/xray-core/common/mux"
 	"github.com/xtls/xray-core/common/net"
-	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/common/xudp"
 	"github.com/xtls/xray-core/features/policy"
-	"github.com/xtls/xray-core/features/routing"
 	"github.com/xtls/xray-core/proxy/freedom"
+	"github.com/xtls/xray-core/proxy/vless/multiplex"
 	"github.com/xtls/xray-core/transport"
 	"github.com/xtls/xray-core/transport/internet"
 	istats "github.com/xtls/xray-core/transport/internet/stat"
@@ -51,21 +49,6 @@ func newLinkPair() (*transport.Link, *transport.Link) {
 
 	return uplink, downlink
 }
-
-type testDispatcher struct {
-	onDispatch func(ctx context.Context, dest net.Destination) (*transport.Link, error)
-}
-
-func (d *testDispatcher) Dispatch(ctx context.Context, dest net.Destination) (*transport.Link, error) {
-	return d.onDispatch(ctx, dest)
-}
-
-func (*testDispatcher) DispatchLink(context.Context, net.Destination, *transport.Link) error {
-	return nil
-}
-func (*testDispatcher) Start() error      { return nil }
-func (*testDispatcher) Close() error      { return nil }
-func (*testDispatcher) Type() interface{} { return routing.DispatcherType() }
 
 type testDialer struct{}
 
@@ -236,65 +219,34 @@ func readPacketWithTimeout(t *testing.T, reader buf.Reader) buf.MultiBuffer {
 	}
 }
 
-func TestMuxPacketResponseCompatibleWithXUDPReader(t *testing.T) {
-	var wire bytes.Buffer
-	writer := mux.NewResponseWriter(0, buf.NewWriter(&wire), protocol.TransferTypePacket)
-
-	source := net.UDPDestination(net.IPAddress([]byte{1, 0, 0, 1}), net.Port(853))
-	payload := buf.FromBytes([]byte("pong"))
-	payload.UDP = &source
-	if err := writer.WriteMultiBuffer(buf.MultiBuffer{payload}); err != nil {
-		t.Fatalf("WriteMultiBuffer() failed: %v", err)
-	}
-
-	reader := xudp.NewPacketReader(bytes.NewReader(wire.Bytes()))
-	mb, err := reader.ReadMultiBuffer()
-	if err != nil {
-		t.Fatalf("ReadMultiBuffer() failed: %v", err)
-	}
-	if got := mb.String(); got != "pong" {
-		t.Fatalf("payload=%q, want %q", got, "pong")
-	}
-	if mb[0].UDP == nil {
-		t.Fatal("response packet lost UDP source metadata")
-	}
-	if *mb[0].UDP != source {
-		t.Fatalf("udp=%v, want %v", *mb[0].UDP, source)
-	}
-}
-
 func TestXUDPPacketRoundTripThroughMuxServerWithoutGlobalID(t *testing.T) {
 	serverCtx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{}})
 	target := net.UDPDestination(net.IPAddress([]byte{1, 0, 0, 1}), net.Port(853))
 
-	echoUplink, echoDownlink := newLinkPair()
-	dispatcher := &testDispatcher{
-		onDispatch: func(ctx context.Context, dest net.Destination) (*transport.Link, error) {
-			if dest != target {
-				t.Fatalf("dispatch target=%v, want %v", dest, target)
+	dispatchLink := func(ctx context.Context, dest net.Destination, link *transport.Link) error {
+		if dest != target {
+			t.Fatalf("dispatch target=%v, want %v", dest, target)
+		}
+		go func() {
+			defer common.Close(link.Writer)
+			for {
+				mb, err := link.Reader.ReadMultiBuffer()
+				if err != nil {
+					return
+				}
+				if len(mb) > 0 && mb[0] != nil && mb[0].UDP == nil {
+					mb[0].UDP = &target
+				}
+				if err := link.Writer.WriteMultiBuffer(mb); err != nil {
+					return
+				}
 			}
-			return echoDownlink, nil
-		},
+		}()
+		return nil
 	}
 
 	muxServerUplink, muxServerDownlink := newLinkPair()
-	_, err := mux.NewServerWorker(serverCtx, dispatcher, muxServerUplink)
-	if err != nil {
-		t.Fatalf("NewServerWorker() failed: %v", err)
-	}
-
-	go func() {
-		for {
-			mb, err := echoUplink.Reader.ReadMultiBuffer()
-			if err != nil {
-				return
-			}
-			if len(mb) > 0 && mb[0] != nil && mb[0].UDP == nil {
-				mb[0].UDP = &target
-			}
-			_ = echoUplink.Writer.WriteMultiBuffer(mb)
-		}
-	}()
+	multiplex.NewServerWorker(serverCtx, dispatchLink, muxServerUplink)
 
 	writer := xudp.NewPacketWriter(muxServerDownlink.Writer, target, [8]byte{})
 	reader := xudp.NewPacketReader(&buf.BufferedReader{Reader: muxServerDownlink.Reader})
@@ -308,6 +260,9 @@ func TestXUDPPacketRoundTripThroughMuxServerWithoutGlobalID(t *testing.T) {
 	if got := firstResp[0].Bytes(); !bytes.Equal(got, firstPayload) {
 		t.Fatalf("first payload mismatch: got %d bytes", len(got))
 	}
+	if firstResp[0].UDP == nil || *firstResp[0].UDP != target {
+		t.Fatalf("first response UDP metadata=%v, want %v", firstResp[0].UDP, target)
+	}
 
 	secondPayload := bytes.Repeat([]byte{0xbb}, 1280)
 	second := buf.FromBytes(secondPayload)
@@ -320,7 +275,6 @@ func TestXUDPPacketRoundTripThroughMuxServerWithoutGlobalID(t *testing.T) {
 	}
 
 	common.Close(muxServerDownlink.Writer)
-	common.Close(echoUplink.Writer)
 }
 
 func TestXUDPFreedomUDPRoundTripWithoutGlobalID(t *testing.T) {
@@ -350,25 +304,19 @@ func TestXUDPFreedomUDPRoundTripWithoutGlobalID(t *testing.T) {
 		t.Fatalf("freedom.Init() failed: %v", err)
 	}
 
-	dispatcher := &testDispatcher{
-		onDispatch: func(ctx context.Context, dest net.Destination) (*transport.Link, error) {
-			if dest != target {
-				t.Fatalf("dispatch target=%v, want %v", dest, target)
-			}
-			serverLink, freedomLink := newLinkPair()
-			go func() {
-				ctx = session.ContextWithOutbounds(ctx, []*session.Outbound{{Target: dest}})
-				_ = handler.Process(ctx, freedomLink, testDialer{})
-			}()
-			return serverLink, nil
-		},
+	dispatchLink := func(ctx context.Context, dest net.Destination, link *transport.Link) error {
+		if dest != target {
+			t.Fatalf("dispatch target=%v, want %v", dest, target)
+		}
+		go func() {
+			ctx = session.ContextWithOutbounds(ctx, []*session.Outbound{{Target: dest}})
+			_ = handler.Process(ctx, link, testDialer{})
+		}()
+		return nil
 	}
 
 	muxServerUplink, muxServerDownlink := newLinkPair()
-	_, err = mux.NewServerWorker(serverCtx, dispatcher, muxServerUplink)
-	if err != nil {
-		t.Fatalf("NewServerWorker() failed: %v", err)
-	}
+	multiplex.NewServerWorker(serverCtx, dispatchLink, muxServerUplink)
 
 	writer := xudp.NewPacketWriter(muxServerDownlink.Writer, target, [8]byte{})
 	reader := xudp.NewPacketReader(&buf.BufferedReader{Reader: muxServerDownlink.Reader})
@@ -445,25 +393,19 @@ func TestXUDPFreedomQUICRoundTripWithoutGlobalID(t *testing.T) {
 		t.Fatalf("freedom.Init() failed: %v", err)
 	}
 
-	dispatcher := &testDispatcher{
-		onDispatch: func(ctx context.Context, dest net.Destination) (*transport.Link, error) {
-			if dest != target {
-				t.Fatalf("dispatch target=%v, want %v", dest, target)
-			}
-			serverLink, freedomLink := newLinkPair()
-			go func() {
-				ctx = session.ContextWithOutbounds(ctx, []*session.Outbound{{Target: dest}})
-				_ = handler.Process(ctx, freedomLink, testDialer{})
-			}()
-			return serverLink, nil
-		},
+	dispatchLink := func(ctx context.Context, dest net.Destination, link *transport.Link) error {
+		if dest != target {
+			t.Fatalf("dispatch target=%v, want %v", dest, target)
+		}
+		go func() {
+			ctx = session.ContextWithOutbounds(ctx, []*session.Outbound{{Target: dest}})
+			_ = handler.Process(ctx, link, testDialer{})
+		}()
+		return nil
 	}
 
 	muxServerUplink, muxServerDownlink := newLinkPair()
-	_, err = mux.NewServerWorker(serverCtx, dispatcher, muxServerUplink)
-	if err != nil {
-		t.Fatalf("NewServerWorker() failed: %v", err)
-	}
+	multiplex.NewServerWorker(serverCtx, dispatchLink, muxServerUplink)
 
 	packetConn := newXUDPPacketConn(
 		xudp.NewPacketReader(&buf.BufferedReader{Reader: muxServerDownlink.Reader}),

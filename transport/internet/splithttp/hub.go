@@ -32,6 +32,7 @@ import (
 	"github.com/xtls/xray-core/common/platform"
 	http_proto "github.com/xtls/xray-core/common/protocol/http"
 	"github.com/xtls/xray-core/common/signal/done"
+	"github.com/xtls/xray-core/common/task"
 	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/ebpf"
 	"github.com/xtls/xray-core/transport/internet/hysteria/congestion"
@@ -278,20 +279,21 @@ func (h *requestHandler) ServeHTTP(writer http.ResponseWriter, request *http.Req
 				scStreamUpServerSecs := h.config.GetNormalizedScStreamUpServerSecs()
 				hasLegacyRefererCompatMarker := request.Header.Get("Referer") != ""
 				if (hasLegacyRefererCompatMarker || obfsPaddingAccepted) && scStreamUpServerSecs.To > 0 {
-					go func() {
-						defer func() {
-							if r := recover(); r != nil {
-								errors.LogError(context.Background(), "panic in XHTTP SSE padding goroutine: ", r)
-							}
-						}()
-						for {
+					writePadding := &task.Periodic{
+						Execute: func() (retErr error) {
+							defer func() {
+								if r := recover(); r != nil {
+									errors.LogError(context.Background(), "panic in XHTTP SSE padding goroutine: ", r)
+									retErr = errors.New("panic in XHTTP SSE padding goroutine")
+								}
+							}()
 							_, err := httpSC.Write(bytes.Repeat([]byte{'X'}, int(h.config.GetNormalizedXPaddingBytes().rand())))
-							if err != nil {
-								break
-							}
-							time.Sleep(time.Duration(scStreamUpServerSecs.rand()) * time.Second)
-						}
-					}()
+							return err
+						},
+						Interval: time.Duration(scStreamUpServerSecs.rand()) * time.Second,
+					}
+					defer writePadding.Close()
+					writePadding.Start()
 				}
 				select {
 				case <-request.Context().Done():

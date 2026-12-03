@@ -320,8 +320,7 @@ type udpWorker struct {
 	activeConn       map[connID]*udpConn
 	sessionSemaphore chan struct{}
 
-	ctx  context.Context
-	cone bool
+	ctx context.Context
 }
 
 func (w *udpWorker) getConnection(id connID) (*udpConn, bool) {
@@ -405,9 +404,6 @@ func (w *udpWorker) callback(b *buf.Buffer, source net.Destination, originalDest
 		src: source,
 	}
 	if originalDest.IsValid() {
-		if !w.cone {
-			id.dest = originalDest
-		}
 		b.UDP = &originalDest
 	}
 	if conn, existing := w.getConnection(id); existing {
@@ -528,8 +524,6 @@ func (w *udpWorker) Start() error {
 	if err != nil {
 		return err
 	}
-
-	w.cone = c.ConeFromContext(w.ctx)
 
 	w.checker = &task.Periodic{
 		Interval: time.Minute,

@@ -7,7 +7,6 @@ import (
 	"sync/atomic"
 
 	"github.com/xtls/xray-core/common"
-	c "github.com/xtls/xray-core/common/ctx"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/platform"
 	"github.com/xtls/xray-core/common/serial"
@@ -260,8 +259,6 @@ func initInstanceWithConfig(config *Config, server *Instance) (bool, error) {
 	if err := platform.ReloadEnvSettings(); err != nil {
 		return true, errors.New("failed to reload environment settings").Base(err)
 	}
-	server.ctx = c.ContextWithCone(server.ctx,
-		platform.NewEnvFlag(platform.UseCone).GetValue(func() string { return "" }) != "true")
 	bindOCSPTickerOwners(server, config)
 
 	for _, appSettings := range config.App {
