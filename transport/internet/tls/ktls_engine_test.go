@@ -1253,6 +1253,19 @@ func TestKTLSStateRead_ZeroLenPumpsControlRecords(t *testing.T) {
 	})
 }
 
+type readCountConn struct {
+	net.Conn
+	onRead func(int)
+}
+
+func (c *readCountConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	if n > 0 && c.onRead != nil {
+		c.onRead(n)
+	}
+	return n, err
+}
+
 func TestConnCloseWrite_KTLSAndUserspace(t *testing.T) {
 	t.Run("kTLS CloseWrite sends close_notify under txMu and half-closes TCP", func(t *testing.T) {
 		st, peer, h, _ := newTestKTLSState(t)
@@ -1325,6 +1338,68 @@ func TestConnCloseWrite_KTLSAndUserspace(t *testing.T) {
 		}
 		if err := st.CloseWrite(false); !errors.Is(err, net.ErrClosed) {
 			t.Fatalf("expected net.ErrClosed, got %v", err)
+		}
+	})
+
+	t.Run("nil Conn CloseWrite returns ErrClosed", func(t *testing.T) {
+		var nilConn *Conn
+		if err := nilConn.CloseWrite(); !errors.Is(err, net.ErrClosed) {
+			t.Fatalf("nil (*Conn).CloseWrite = %v, want net.ErrClosed", err)
+		}
+	})
+
+	t.Run("non-kTLS CloseWrite respects suppressCloseNotify", func(t *testing.T) {
+		cert := generateTestCert(t)
+		cliRaw, srvRaw := mustLoopbackTCPPair(t)
+		var afterHandshakeReadBytes atomic.Int64
+		var countReads atomic.Bool
+		srvSpy := &readCountConn{
+			Conn: srvRaw,
+			onRead: func(n int) {
+				if countReads.Load() {
+					afterHandshakeReadBytes.Add(int64(n))
+				}
+			},
+		}
+		srv := Server(srvSpy, &gotls.Config{
+			Certificates: []gotls.Certificate{cert},
+			MinVersion:   gotls.VersionTLS13,
+		}).(*Conn)
+		cli := Client(cliRaw, &gotls.Config{
+			InsecureSkipVerify: true,
+			MinVersion:         gotls.VersionTLS13,
+		}).(*Conn)
+		defer srv.Close()
+		defer cli.Close()
+
+		srvHandshakeDone := make(chan error, 1)
+		go func() {
+			srvHandshakeDone <- srv.Handshake()
+		}()
+		if err := cli.Handshake(); err != nil {
+			t.Fatal(err)
+		}
+		if err := <-srvHandshakeDone; err != nil {
+			t.Fatalf("srv.Handshake failed: %v", err)
+		}
+		if _, err := cli.Write([]byte("ping")); err != nil {
+			t.Fatalf("cli.Write ping: %v", err)
+		}
+		pingBuf := make([]byte, 4)
+		if _, err := io.ReadFull(srv, pingBuf); err != nil {
+			t.Fatalf("srv.ReadFull ping: %v", err)
+		}
+		countReads.Store(true)
+		cli.SuppressCloseNotify()
+		if err := cli.CloseWrite(); err != nil {
+			t.Fatalf("userspace suppressed CloseWrite failed: %v", err)
+		}
+		_ = srv.SetReadDeadline(time.Now().Add(time.Second))
+		if _, err := srv.Read(make([]byte, 16)); !errors.Is(err, io.EOF) {
+			t.Fatalf("expected peer io.EOF from TCP FIN, got %v", err)
+		}
+		if got := afterHandshakeReadBytes.Load(); got != 0 {
+			t.Fatalf("suppressed userspace CloseWrite sent %d wire bytes, want 0", got)
 		}
 	})
 

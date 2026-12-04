@@ -15,6 +15,7 @@ import (
 	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/features/policy"
 	"github.com/xtls/xray-core/features/routing"
+	"github.com/xtls/xray-core/proxy"
 	"github.com/xtls/xray-core/transport/internet/stat"
 )
 
@@ -86,6 +87,7 @@ func (i *Inbound) Process(ctx context.Context, network net.Network, connection s
 	inbound.User = i.user
 
 	if network == net.Network_TCP {
+		proxy.DisableRealityRecordCap(connection)
 		return i.processTCP(ctx, connection, dispatcher)
 	}
 	return i.processUDP(ctx, connection, dispatcher)

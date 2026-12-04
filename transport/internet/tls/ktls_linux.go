@@ -19,6 +19,7 @@ import (
 	"crypto"
 	"crypto/subtle"
 	"crypto/tls"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -45,6 +46,11 @@ const (
 	TLS_CIPHER_AES_GCM_128       = 51
 	TLS_CIPHER_AES_GCM_256       = 52
 	TLS_CIPHER_CHACHA20_POLY1305 = 54
+
+	// Periodic kernel TX rec_seq reconciliation thresholds (under txMu) so
+	// poll.Splice without SPLICE_F_MORE cannot drift past AEAD record limits.
+	txRecSeqReconcileOps   = 64
+	txRecSeqReconcileBytes = 1 << 20 // 1 MiB
 )
 
 // cryptoInfoAESGCM128 corresponds to struct tls_crypto_info + tls12_crypto_info_aes_gcm_128.
@@ -501,6 +507,10 @@ func computeTLSRecordLayout(t reflect.Type) *tlsRecordLayout {
 // ExtractTLSRecordState inspects a post-handshake *tls.Conn or *reality.Conn
 // and fails closed if layout assumptions fail or unread ciphertext/handshake/send
 // bytes remain buffered.
+//
+// Concurrency precondition: callers MUST ensure no concurrent Read or Write is
+// in flight on conn while ExtractTLSRecordState executes, because internal
+// fields are inspected without acquiring conn's in/out mutexes.
 func ExtractTLSRecordState(conn any) (TLSRecordState, error) {
 	if conn == nil {
 		return TLSRecordState{}, fmt.Errorf("ktls: nil TLS connection")
@@ -683,8 +693,33 @@ func (s *KTLSState) readWith(b []byte, readConn func([]byte) (int, error)) (int,
 	return 0, fmt.Errorf("ktls: exceeded %d consecutive control records", maxConsecutiveControlRecords)
 }
 
-// afterWriteLocked accounts written plaintext bytes toward keyUpdateThreshold
-// and runs inline proactive TX KeyUpdate when reached. Caller MUST hold h.txMu.
+// getTXRecSeq queries the kernel's exact TLS_TX 64-bit record sequence number
+// via getsockopt(SOL_TLS, TLS_TX) and immediately zeroes the returned crypto
+// info struct containing live TX key and IV material. Caller MUST hold h.txMu.
+func (h *KTLSKeyUpdateHandler) getTXRecSeq() (uint64, error) {
+	if h.getTXRecSeqFn != nil {
+		return h.getTXRecSeqFn()
+	}
+	if h.rawConn == nil {
+		return 0, fmt.Errorf("ktls: nil rawConn")
+	}
+	var (
+		seq    uint64
+		optErr error
+	)
+	if err := h.rawConn.Control(func(fd uintptr) {
+		seq, optErr = readKTLSTXRecSeq(h.cipherSuiteID, func(buf []byte) (int, error) {
+			return getKTLSSockopt(int(fd), TLS_TX, buf)
+		})
+	}); err != nil {
+		return 0, err
+	}
+	return seq, optErr
+}
+
+// afterWriteLocked accounts written plaintext bytes toward keyUpdateThreshold,
+// periodically reconciles against the kernel's exact TLS_TX rec_seq, and runs
+// inline proactive TX KeyUpdate when reached. Caller MUST hold h.txMu.
 func (s *KTLSState) afterWriteLocked(n int64) error {
 	h := s.keyUpdateHandler
 	if n <= 0 || h == nil || h.IsClosed() {
@@ -692,6 +727,17 @@ func (s *KTLSState) afterWriteLocked(n int64) error {
 	}
 	records := uint64(n-1)/maxRecordPayload + 1
 	total := h.writeRecords.Add(records)
+	h.txReconcileOps++
+	h.txReconcileBytes += n
+	if total < keyUpdateThreshold &&
+		(h.txReconcileOps >= txRecSeqReconcileOps || h.txReconcileBytes >= txRecSeqReconcileBytes) {
+		h.txReconcileOps = 0
+		h.txReconcileBytes = 0
+		if kernelSeq, qerr := h.getTXRecSeq(); qerr == nil && kernelSeq > total {
+			h.writeRecords.Store(kernelSeq)
+			total = kernelSeq
+		}
+	}
 	if total < keyUpdateThreshold {
 		return nil
 	}
@@ -735,7 +781,7 @@ func (s *KTLSState) Write(b []byte) (int, error) {
 	h.txMu.Lock()
 	defer h.txMu.Unlock()
 
-	if h.closed.Load() || h.txBroken.Load() {
+	if h.closed.Load() || h.txBroken.Load() || h.txHalfClosed.Load() {
 		return 0, net.ErrClosed
 	}
 
@@ -762,7 +808,7 @@ func (s *KTLSState) WithTXLock(fn func(tcpConn *net.TCPConn) (int64, error)) (in
 	h.txMu.Lock()
 	defer h.txMu.Unlock()
 
-	if h.closed.Load() || h.txBroken.Load() {
+	if h.closed.Load() || h.txBroken.Load() || h.txHalfClosed.Load() {
 		return 0, net.ErrClosed
 	}
 	if fn == nil {
@@ -770,10 +816,12 @@ func (s *KTLSState) WithTXLock(fn func(tcpConn *net.TCPConn) (int64, error)) (in
 	}
 
 	n, err := fn(s.tcpConn)
-	if n > 0 {
-		if rerr := s.afterWriteLocked(n); rerr != nil && err == nil {
+	if err == nil && n > 0 {
+		if rerr := s.afterWriteLocked(n); rerr != nil {
 			return n, rerr
 		}
+	} else if n > 0 && !h.IsClosed() {
+		h.writeRecords.Add(uint64(n-1)/maxRecordPayload + 1)
 	}
 	return n, err
 }
@@ -789,10 +837,10 @@ func (s *KTLSState) CloseWrite(suppressCloseNotify bool) error {
 	h.txMu.Lock()
 	defer h.txMu.Unlock()
 
-	if h.closed.Load() || h.txBroken.Load() {
+	if h.closed.Load() || h.txBroken.Load() || h.txHalfClosed.Load() {
 		return net.ErrClosed
 	}
-	h.txBroken.Store(true)
+	h.txHalfClosed.Store(true)
 
 	var alertErr error
 	if !suppressCloseNotify {
@@ -821,7 +869,9 @@ func (s *KTLSState) Close(suppressCloseNotify bool) error {
 	if h != nil {
 		firstClose := !h.closed.Swap(true)
 		if firstClose && !suppressCloseNotify && h.txMu.TryLock() {
-			if !h.txBroken.Swap(true) {
+			wasBroken := h.txBroken.Swap(true)
+			wasHalfClosed := h.txHalfClosed.Swap(true)
+			if !wasBroken && !wasHalfClosed {
 				if s.tcpConn != nil {
 					if err := s.tcpConn.SetWriteDeadline(time.Now().Add(tlsCloseTimeout)); err == nil || h.sendRecordFn != nil {
 						alert := [2]byte{alertLevelWarning, alertCloseNotify}
@@ -990,6 +1040,9 @@ func PromoteTLS13Conn(tlsConn any, rawConn net.Conn, cipherSuite uint16, isClien
 	}
 	handler.pendingPlaintext = drained
 	handler.closeConn = tcpConn.Close
+	if len(recState.TxSeq) == 8 {
+		handler.writeRecords.Store(binary.BigEndian.Uint64(recState.TxSeq))
+	}
 
 	return &KTLSState{
 		Enabled:          true,
@@ -1011,6 +1064,12 @@ func kernelKTLSSupportedCached() bool {
 		ktlsSupportOK.Store(KTLSSupported())
 	})
 	return ktlsSupportOK.Load()
+}
+
+// KTLSSupportedCached reports whether kernel TLS is available on this host,
+// caching the loopback TCP_ULP probe after the first call.
+func KTLSSupportedCached() bool {
+	return kernelKTLSSupportedCached()
 }
 
 type ktlsProbeResult struct {
@@ -1166,6 +1225,67 @@ func setKTLSSockopt(fd int, direction int, info unsafe.Pointer, size uintptr) er
 		return errno
 	}
 	return nil
+}
+
+// getKTLSSockopt performs getsockopt(SOL_TLS, direction) into buf and returns
+// the kernel-populated byte length.
+func getKTLSSockopt(fd int, direction int, buf []byte) (int, error) {
+	if len(buf) == 0 {
+		return 0, fmt.Errorf("ktls: empty getsockopt buffer")
+	}
+	optlen := uint32(len(buf))
+	_, _, errno := syscall.Syscall6(
+		syscall.SYS_GETSOCKOPT,
+		uintptr(fd),
+		uintptr(SOL_TLS),
+		uintptr(direction),
+		uintptr(unsafe.Pointer(&buf[0])),
+		uintptr(unsafe.Pointer(&optlen)),
+		0,
+	)
+	if errno != 0 {
+		return 0, errno
+	}
+	return int(optlen), nil
+}
+
+// readKTLSTXRecSeq invokes getsockoptFn to read struct tls12_crypto_info_* for
+// cipherSuite, extracts its big-endian 8-byte rec_seq, and ALWAYS zeroes the
+// scratch buffer containing live TX key and IV material before returning.
+func readKTLSTXRecSeq(cipherSuite uint16, getsockoptFn func(buf []byte) (int, error)) (uint64, error) {
+	var expectedSize int
+	var expectedCipher uint16
+	switch cipherSuite {
+	case tls.TLS_AES_128_GCM_SHA256:
+		expectedSize = int(unsafe.Sizeof(cryptoInfoAESGCM128{}))
+		expectedCipher = TLS_CIPHER_AES_GCM_128
+	case tls.TLS_AES_256_GCM_SHA384:
+		expectedSize = int(unsafe.Sizeof(cryptoInfoAESGCM256{}))
+		expectedCipher = TLS_CIPHER_AES_GCM_256
+	case tls.TLS_CHACHA20_POLY1305_SHA256:
+		expectedSize = int(unsafe.Sizeof(cryptoInfoChaCha20Poly1305{}))
+		expectedCipher = TLS_CIPHER_CHACHA20_POLY1305
+	default:
+		return 0, fmt.Errorf("ktls: unsupported cipher suite for TX rec_seq query: 0x%04x", cipherSuite)
+	}
+
+	var scratch [64]byte
+	buf := scratch[:expectedSize]
+	defer zeroBytes(scratch[:])
+
+	n, err := getsockoptFn(buf)
+	if err != nil {
+		return 0, err
+	}
+	if n != expectedSize {
+		return 0, fmt.Errorf("ktls: unexpected getsockopt(TLS_TX) length: got %d, want %d", n, expectedSize)
+	}
+	ver := binary.NativeEndian.Uint16(buf[0:2])
+	ct := binary.NativeEndian.Uint16(buf[2:4])
+	if ver != TLS_1_3_VERSION || ct != expectedCipher {
+		return 0, fmt.Errorf("ktls: unexpected getsockopt(TLS_TX) header: version=0x%04x cipher=%d", ver, ct)
+	}
+	return binary.BigEndian.Uint64(buf[expectedSize-8 : expectedSize]), nil
 }
 
 // setKTLSCryptoInfo configures kTLS for one direction (TX or RX).

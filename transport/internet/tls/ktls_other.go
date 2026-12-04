@@ -118,3 +118,8 @@ func TryEnableKTLS(conn *Conn) KTLSState {
 func KTLSSupported() bool {
 	return false
 }
+
+// KTLSSupportedCached returns false on non-Linux platforms.
+func KTLSSupportedCached() bool {
+	return false
+}

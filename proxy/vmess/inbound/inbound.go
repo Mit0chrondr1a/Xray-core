@@ -195,6 +195,7 @@ func (h *Handler) Process(ctx context.Context, network net.Network, connection s
 	}
 
 	iConn := stat.TryUnwrapStatsConn(connection)
+	proxy.DisableRealityRecordCap(iConn)
 	_, isDrain := iConn.(*net.TCPConn)
 	if !isDrain {
 		_, isDrain = iConn.(*net.UnixConn)

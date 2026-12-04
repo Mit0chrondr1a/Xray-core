@@ -23,6 +23,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"testing"
 	"time"
 	"unsafe"
 
@@ -52,6 +53,28 @@ type Conn struct {
 
 const tlsCloseTimeout = 250 * time.Millisecond
 
+// ktlsSupportedFn gates recordCapConn/KeyCapture wrapping on cached Linux kTLS
+// availability; tests may override it on hosts without tls.ko loaded.
+var ktlsSupportedFn = tls.KTLSSupportedCached
+
+// OverrideKTLSSupportedForTest temporarily overrides cached kernel kTLS
+// detection for cross-package tests on hosts without tls.ko loaded.
+// Panics if called outside `go test`.
+func OverrideKTLSSupportedForTest(fn func() bool) func() {
+	if !testing.Testing() {
+		panic("reality: OverrideKTLSSupportedForTest called outside test")
+	}
+	prev := ktlsSupportedFn
+	if fn == nil {
+		ktlsSupportedFn = tls.KTLSSupportedCached
+	} else {
+		ktlsSupportedFn = fn
+	}
+	return func() {
+		ktlsSupportedFn = prev
+	}
+}
+
 var _ buf.Writer = (*Conn)(nil)
 
 func (c *Conn) WriteMultiBuffer(mb buf.MultiBuffer) error {
@@ -60,16 +83,28 @@ func (c *Conn) WriteMultiBuffer(mb buf.MultiBuffer) error {
 
 // Read overrides reality.Conn.Read to route through kernel TLS RX once promoted.
 func (c *Conn) Read(b []byte) (int, error) {
+	if c == nil {
+		return 0, gonet.ErrClosed
+	}
 	if st := c.ktls.Load(); st != nil && st.Enabled {
 		return st.Read(b)
+	}
+	if c.Conn == nil {
+		return 0, gonet.ErrClosed
 	}
 	return c.Conn.Read(b)
 }
 
 // Write overrides reality.Conn.Write to route through kernel TLS TX once promoted.
 func (c *Conn) Write(b []byte) (int, error) {
+	if c == nil {
+		return 0, gonet.ErrClosed
+	}
 	if st := c.ktls.Load(); st != nil && st.Enabled {
 		return st.Write(b)
+	}
+	if c.Conn == nil {
+		return 0, gonet.ErrClosed
 	}
 	return c.Conn.Write(b)
 }
@@ -101,6 +136,16 @@ func (c *Conn) CloseWrite() error {
 	}
 	if c.closed.Load() || c.Conn == nil {
 		return gonet.ErrClosed
+	}
+	if c.suppressCloseNotify.Load() {
+		raw := c.Conn.NetConn()
+		if tc, ok := tls.UnwrapTCPConn(raw); ok {
+			return tc.CloseWrite()
+		}
+		if cw, ok := raw.(interface{ CloseWrite() error }); ok {
+			return cw.CloseWrite()
+		}
+		return nil
 	}
 	return c.Conn.CloseWrite()
 }
@@ -141,6 +186,10 @@ func (c *Conn) Close() error {
 		}
 		return nil
 	}
+	// Probe whether the underlying socket is already closed before entering
+	// c.Conn.Close(). Note that xtls/reality's closeNotify() resets the write
+	// deadline to 5s, so this SetWriteDeadline acts as an already-closed fast
+	// check rather than a 250ms close_notify bound on the userspace path.
 	if raw != nil {
 		if err := raw.SetWriteDeadline(time.Now().Add(tlsCloseTimeout)); err != nil {
 			return raw.Close()
@@ -149,13 +198,14 @@ func (c *Conn) Close() error {
 	return c.Conn.Close()
 }
 
-// KTLSActive reports whether kernel TLS is active on this REALITY connection.
+// KTLSActive reports whether full bidirectional kernel TLS is active on this
+// REALITY connection.
 func (c *Conn) KTLSActive() bool {
 	if c == nil {
 		return false
 	}
 	st := c.ktls.Load()
-	return st != nil && (st.TxReady || st.RxReady)
+	return st != nil && st.Enabled && st.TxReady && st.RxReady
 }
 
 // KTLSState returns the active *tls.KTLSState pointer when kernel TLS is enabled,
@@ -245,6 +295,11 @@ func (c *Conn) enableKTLSWith(promoteFn func(*Conn) (*tls.KTLSState, error)) (*t
 // EnableKTLS attempts to promote a completed REALITY TLS 1.3 connection to
 // all-or-nothing bidirectional kernel TLS. Record-boundary capping and captured
 // keys are always disarmed before returning.
+//
+// Concurrency precondition: callers MUST NOT invoke Read or Write concurrently
+// with EnableKTLS (only Close and CloseWrite are synchronized with in-flight
+// promotion), because internal TLS record state is inspected without locking
+// reality.Conn's in/out mutexes.
 func (c *Conn) EnableKTLS() error {
 	if c == nil {
 		return nil
@@ -317,7 +372,7 @@ func (c *Conn) HandshakeAddress() net.Address {
 }
 
 func Server(c net.Conn, config *reality.Config) (net.Conn, error) {
-	if runtime.GOOS == "linux" && config != nil && !tls.KTLSDisabled() {
+	if runtime.GOOS == "linux" && config != nil && !tls.KTLSDisabled() && ktlsSupportedFn() {
 		if capConn := newRecordCapConn(c); capConn != nil {
 			capture := tls.NewKeyCapture(capConn.EnableCap)
 			capConn.onAutoDisable = capture.Clear

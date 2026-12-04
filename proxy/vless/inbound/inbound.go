@@ -658,7 +658,7 @@ func (h *Handler) Process(ctx context.Context, network net.Network, connection s
 			(request.Command == protocol.RequestCommandTCP || isMuxAndNotXUDP(request, first)) {
 			return errors.New("account " + account.ID.String() + " is rejected since the client flow is empty. Note that the pure TLS proxy has certain TLS in TLS characters.")
 		}
-		if err := promoteNonVisionKTLS(iConn, request.Command); err != nil {
+		if err := promoteNonVisionKTLS(ctx, iConn, request.Command); err != nil {
 			return err
 		}
 	default:
@@ -711,7 +711,7 @@ func (h *Handler) Process(ctx context.Context, network net.Network, connection s
 	return nil
 }
 
-func shouldPromoteRealityNonVision(cmd protocol.RequestCommand) bool {
+func shouldPromoteNonVisionKTLS(cmd protocol.RequestCommand) bool {
 	return cmd == protocol.RequestCommandTCP
 }
 
@@ -735,14 +735,14 @@ func promoteFallbackKTLS(ctx context.Context, iConn net.Conn) error {
 	return nil
 }
 
-func promoteNonVisionKTLS(iConn net.Conn, cmd protocol.RequestCommand) error {
+func promoteNonVisionKTLS(ctx context.Context, iConn net.Conn, cmd protocol.RequestCommand) error {
 	switch c := iConn.(type) {
 	case *tls.Conn:
 		if c == nil {
 			return nil
 		}
-		if cmd != protocol.RequestCommandMux && cmd != protocol.RequestCommandRvs {
-			if err := c.HandshakeAndEnableKTLS(context.Background()); err != nil {
+		if shouldPromoteNonVisionKTLS(cmd) {
+			if err := c.HandshakeAndEnableKTLS(ctx); err != nil {
 				return errors.New("kTLS enable failed for non-Vision VLESS TLS connection").Base(err)
 			}
 		}
@@ -750,7 +750,7 @@ func promoteNonVisionKTLS(iConn net.Conn, cmd protocol.RequestCommand) error {
 		if c == nil {
 			return nil
 		}
-		if shouldPromoteRealityNonVision(cmd) {
+		if shouldPromoteNonVisionKTLS(cmd) {
 			if err := c.EnableKTLS(); err != nil {
 				return errors.New("kTLS enable failed for non-Vision VLESS REALITY connection").Base(err)
 			}

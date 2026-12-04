@@ -90,6 +90,7 @@ func (s *Server) Process(ctx context.Context, network net.Network, conn stat.Con
 // We need to add it back
 // Other parts are the same as the process function
 func (s *Server) ProcessWithFirstbyte(ctx context.Context, network net.Network, conn stat.Connection, dispatcher routing.Dispatcher, firstbyte ...byte) error {
+	proxy.DisableRealityRecordCap(conn)
 	inbound := session.InboundFromContext(ctx)
 	inbound.Name = "http"
 	inbound.CanSpliceCopy = 2

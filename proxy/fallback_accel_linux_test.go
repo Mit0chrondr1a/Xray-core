@@ -17,6 +17,7 @@ import (
 	"io"
 	"math/big"
 	"net"
+	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -142,6 +143,9 @@ func TestExtractKTLSTXState_EligibilityAndFailClosed(t *testing.T) {
 		t.Fatal("expected nil for unpromoted *reality.Conn")
 	}
 
+	// White-box test helpers: inject private tcpConn/ktls fields without widening
+	// production APIs so extractKTLSTXState's fail-closed gates can be exercised
+	// deterministically on hosts where kernel tls.ko is not loaded.
 	setStateTCP := func(st *tls.KTLSState, tc *net.TCPConn) {
 		t.Helper()
 		f, ok := reflect.TypeOf(st).Elem().FieldByName("tcpConn")
@@ -606,7 +610,146 @@ func TestCopyFallbackResponse_KTLSSplice_EmptyEOFAndCanceledAndUnixgram(t *testi
 	})
 }
 
-func TestCopyFallbackResponse_RealityUDSFallback_E2E(t *testing.T) {
+func TestCopyFallbackResponse_KTLSSplice_NilWriterAndMidStreamUnsupported(t *testing.T) {
+	oldExtract := extractKTLSTXStateFn
+	oldFionread := fionreadFn
+	t.Cleanup(func() {
+		extractKTLSTXStateFn = oldExtract
+		fionreadFn = oldFionread
+	})
+
+	t.Run("nil_writer_and_nil_client_returns_error", func(t *testing.T) {
+		uCli, uSrv := mustUnixStreamPair(t)
+		_ = uCli.Close()
+		ctx := session.ContextWithInbound(context.Background(), &session.Inbound{CanSpliceCopy: 2})
+		if err := CopyFallbackResponse(ctx, uSrv, nil, nil, nil, nil); err == nil {
+			t.Fatal("expected error when both writer and clientConn are nil")
+		}
+	})
+
+	t.Run("try_direct_nil_writer_preserves_prelude", func(t *testing.T) {
+		uCli, uSrv := mustUnixStreamPair(t)
+		defer uCli.Close()
+		cliConn, cliPeer := mustTCPPair(t)
+		defer cliConn.Close()
+		defer cliPeer.Close()
+
+		fake := &fakeKTLSTXLocker{Conn: cliConn, tcpConn: cliConn}
+		extractKTLSTXStateFn = func(net.Conn) (ktlsTXLocker, stats.Counter) {
+			return fake, nil
+		}
+
+		reader := &buf.BufferedReader{
+			Reader: buf.NewReader(uSrv),
+			Buffer: buf.MultiBuffer{buf.FromBytes([]byte("KEEP-PRELUDE"))},
+		}
+		ctx := session.ContextWithInbound(context.Background(), &session.Inbound{CanSpliceCopy: 2})
+		handled, err := tryCopyFallbackResponseKTLSSplice(ctx, uSrv, fake, reader, nil, nil)
+		if handled || err != nil {
+			t.Fatalf("tryCopyFallbackResponseKTLSSplice(writer=nil) = (%v, %v), want (false, nil)", handled, err)
+		}
+		if got := reader.BufferedBytes(); got != int32(len("KEEP-PRELUDE")) {
+			t.Fatalf("BufferedBytes = %d, want %d (prelude must not be dropped)", got, len("KEEP-PRELUDE"))
+		}
+		if fake.lockCalls.Load() != 0 {
+			t.Fatalf("lockCalls = %d, want 0", fake.lockCalls.Load())
+		}
+	})
+
+	t.Run("copy_nil_writer_prelude_and_midstream_fionread_unsupported", func(t *testing.T) {
+		uCli, uSrv := mustUnixStreamPair(t)
+		cliConn, cliPeer := mustTCPPair(t)
+		defer cliConn.Close()
+		defer cliPeer.Close()
+
+		fake := &fakeKTLSTXLocker{Conn: cliConn, tcpConn: cliConn}
+		extractKTLSTXStateFn = func(net.Conn) (ktlsTXLocker, stats.Counter) {
+			return fake, nil
+		}
+
+		var calls atomic.Int32
+		fionreadFn = func(fd int) (int, error) {
+			if calls.Add(1) == 1 {
+				return unix.IoctlGetInt(fd, unix.TIOCINQ)
+			}
+			return 0, unix.EOPNOTSUPP
+		}
+
+		prelude := "PRELUDE-"
+		part1 := bytes.Repeat([]byte("A"), int(fallbackSpliceChunkMax))
+		part2 := []byte("-TAIL-USERSPACE")
+
+		// Write part1 + part2 before CopyFallbackResponse starts so first TIOCINQ sees
+		// > fallbackSpliceChunkMax bytes, splices 1 bounded chunk, then hits EOPNOTSUPP
+		// mid-stream on iteration 2 and falls back to userspace using synthesized writer.
+		writeErrCh := make(chan error, 1)
+		go func() {
+			if _, err := uCli.Write(part1); err != nil {
+				writeErrCh <- err
+				return
+			}
+			if _, err := uCli.Write(part2); err != nil {
+				writeErrCh <- err
+				return
+			}
+			writeErrCh <- uCli.CloseWrite()
+		}()
+
+		// Wait until at least part1 is queued so the first TIOCINQ sees >0 bytes.
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			raw, _ := uSrv.SyscallConn()
+			var avail int
+			_ = raw.Control(func(fd uintptr) {
+				avail, _ = unix.IoctlGetInt(int(fd), unix.TIOCINQ)
+			})
+			if avail >= len(part1) {
+				break
+			}
+			time.Sleep(time.Millisecond)
+		}
+
+		reader := &buf.BufferedReader{
+			Reader: buf.NewReader(uSrv),
+			Buffer: buf.MultiBuffer{buf.FromBytes([]byte(prelude))},
+		}
+		gotCh := make(chan []byte, 1)
+		readErrCh := make(chan error, 1)
+		go func() {
+			out, rerr := io.ReadAll(cliPeer)
+			gotCh <- out
+			readErrCh <- rerr
+		}()
+
+		ctx := session.ContextWithInbound(context.Background(), &session.Inbound{CanSpliceCopy: 2})
+		if err := CopyFallbackResponse(ctx, uSrv, fake, reader, nil, nil); err != nil {
+			t.Fatalf("CopyFallbackResponse(writer=nil) error = %v", err)
+		}
+		_ = cliConn.CloseWrite()
+		if err := <-writeErrCh; err != nil {
+			t.Fatalf("uCli write error = %v", err)
+		}
+		if err := <-readErrCh; err != nil {
+			t.Fatalf("cliPeer ReadAll error = %v", err)
+		}
+		got := <-gotCh
+		want := append(append([]byte(prelude), part1...), part2...)
+		if !bytes.Equal(got, want) {
+			t.Fatalf("payload mismatch: got %d bytes, want %d bytes", len(got), len(want))
+		}
+		if fake.lockCalls.Load() != 1 {
+			t.Fatalf("lockCalls = %d, want 1 bounded splice before mid-stream fallback", fake.lockCalls.Load())
+		}
+	})
+}
+
+func requireKTLSEnabled() bool {
+	v := strings.TrimSpace(os.Getenv("XRAY_REQUIRE_KTLS"))
+	return v == "1" || strings.EqualFold(v, "true") || strings.EqualFold(v, "on")
+}
+
+func newRealityTestPair(t *testing.T) (*reality.Conn, net.Conn) {
+	t.Helper()
 	priv, _ := base64.RawURLEncoding.DecodeString("aGSYystUbf59_9_6LKRxD27rmSW_-2_nyd9YG_Gwbks")
 	pub, _ := base64.RawURLEncoding.DecodeString("E59WjnvZcQMu7tR7_BgyhycuEdBS-CtKxfImRCdAvFM")
 	shortID := make([]byte, 8)
@@ -649,7 +792,7 @@ func TestCopyFallbackResponse_RealityUDSFallback_E2E(t *testing.T) {
 		goreality.GlobalPostHandshakeRecordsLens.Store(k, []int{})
 		t.Cleanup(func() { goreality.GlobalPostHandshakeRecordsLens.Delete(k) })
 	}
-	defer destLn.Close()
+	t.Cleanup(func() { _ = destLn.Close() })
 	go func() {
 		for {
 			c, aerr := destLn.Accept()
@@ -705,13 +848,18 @@ func TestCopyFallbackResponse_RealityUDSFallback_E2E(t *testing.T) {
 	if err != nil {
 		t.Fatalf("UClient failed: %v", err)
 	}
-	defer uConn.Close()
+	t.Cleanup(func() { _ = uConn.Close() })
 	sr := <-srvCh
 	if sr.err != nil {
 		t.Fatalf("reality.Server failed: %v", sr.err)
 	}
 	rc := sr.c.(*reality.Conn)
-	defer rc.Close()
+	t.Cleanup(func() { _ = rc.Close() })
+	return rc, uConn
+}
+
+func TestCopyFallbackResponse_RealityUDSFallback_E2E(t *testing.T) {
+	rc, uConn := newRealityTestPair(t)
 
 	// Set up UDS fallback backend.
 	uBackendCli, uBackendSrv := mustUnixStreamPair(t)
@@ -797,7 +945,148 @@ func TestCopyFallbackResponse_RealityUDSFallback_E2E(t *testing.T) {
 		if delta := FallbackKTLSSpliceFlows() - beforeFlows; delta != 1 {
 			t.Fatalf("FallbackKTLSSpliceFlows delta = %d, want 1", delta)
 		}
-	} else if rc.KTLSActive() {
-		t.Fatal("expected KTLSActive() == false when kernel TLS module is absent")
+	} else {
+		if requireKTLSEnabled() {
+			t.Fatalf("XRAY_REQUIRE_KTLS is set, but kernel kTLS is unavailable (tls.KTLSSupported() == false)")
+		}
+		if rc.KTLSActive() {
+			t.Fatal("expected KTLSActive() == false when kernel TLS module is absent")
+		}
+		t.Logf("userspace fallback verified (kernel tls.ko unavailable; set XRAY_REQUIRE_KTLS=1 on a kTLS-capable host to enforce kTLS)")
+	}
+}
+
+func TestCopyFallbackResponse_RealityUDSFallback_BackendHalfClosePreservesUplink(t *testing.T) {
+	for _, withStats := range []bool{false, true} {
+		name := "stats_off"
+		if withStats {
+			name = "stats_on"
+		}
+		t.Run(name, func(t *testing.T) {
+			rc, uConn := newRealityTestPair(t)
+			var clientConn net.Conn = rc
+			var readCnt, writeCnt *atomicCounter
+			if withStats {
+				readCnt = &atomicCounter{}
+				writeCnt = &atomicCounter{}
+				clientConn = &stat.CounterConnection{
+					Connection:   rc,
+					ReadCounter:  readCnt,
+					WriteCounter: writeCnt,
+				}
+			}
+
+			uBackendCli, uBackendSrv := mustUnixStreamPair(t)
+			reqPart1 := []byte("POST /halfclose HTTP/1.1\r\nHost: example.com\r\n\r\n")
+			reqPart2 := bytes.Repeat([]byte("UPLINK-AFTER-BACKEND-FIN-"), 512)
+			respBody := append([]byte("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n"), bytes.Repeat([]byte("R"), 32*1024)...)
+
+			backendErrCh := make(chan error, 1)
+			go func() {
+				got1 := make([]byte, len(reqPart1))
+				if _, rerr := io.ReadFull(uBackendSrv, got1); rerr != nil {
+					backendErrCh <- rerr
+					return
+				}
+				if !bytes.Equal(got1, reqPart1) {
+					backendErrCh <- goerrors.New("reqPart1 mismatch")
+					return
+				}
+				// Backend sends full response and half-closes write side while client uplink stays open.
+				if _, werr := uBackendSrv.Write(respBody); werr != nil {
+					backendErrCh <- werr
+					return
+				}
+				if cerr := uBackendSrv.CloseWrite(); cerr != nil {
+					backendErrCh <- cerr
+					return
+				}
+				// Continue reading client uplink bytes sent AFTER backend FIN / server CloseWrite.
+				got2 := make([]byte, len(reqPart2))
+				if _, rerr := io.ReadFull(uBackendSrv, got2); rerr != nil {
+					backendErrCh <- rerr
+					return
+				}
+				if !bytes.Equal(got2, reqPart2) {
+					backendErrCh <- goerrors.New("reqPart2 mismatch")
+					return
+				}
+				backendErrCh <- nil
+			}()
+
+			cliErrCh := make(chan error, 1)
+			var cliResp []byte
+			go func() {
+				// Send reqPart1 and keep uplink open (no CloseWrite yet).
+				if _, werr := uConn.Write(reqPart1); werr != nil {
+					cliErrCh <- werr
+					return
+				}
+				// Read complete response until peer close_notify / EOF.
+				var rerr error
+				cliResp, rerr = io.ReadAll(uConn)
+				if rerr != nil {
+					cliErrCh <- rerr
+					return
+				}
+				// Now send additional uplink payload after backend half-closed its response leg.
+				if _, werr := uConn.Write(reqPart2); werr != nil {
+					cliErrCh <- werr
+					return
+				}
+				if cw, ok := uConn.(interface{ CloseWrite() error }); ok {
+					_ = cw.CloseWrite()
+				}
+				cliErrCh <- nil
+			}()
+
+			first := buf.New()
+			if _, err := first.ReadFrom(clientConn); err != nil {
+				t.Fatalf("initial ReadFrom clientConn: %v", err)
+			}
+			if err := rc.EnableKTLS(); err != nil {
+				t.Fatalf("rc.EnableKTLS: %v", err)
+			}
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			ctx = session.ContextWithInbound(ctx, &session.Inbound{CanSpliceCopy: 2})
+			fbReader := &buf.BufferedReader{
+				Reader: buf.NewReader(clientConn),
+				Buffer: buf.MultiBuffer{first},
+			}
+			fbWriter := buf.NewWriter(uBackendCli)
+			clientWriter := buf.NewWriter(clientConn)
+
+			postReq := func() error {
+				return CopyFallbackRequest(ctx, clientConn, uBackendCli, fbReader, fbWriter, nil)
+			}
+			getResp := func() error {
+				return CopyFallbackResponse(ctx, uBackendCli, clientConn, nil, clientWriter, nil)
+			}
+
+			if err := task.Run(ctx, task.OnSuccess(postReq, task.Close(fbWriter)), task.OnSuccess(getResp, task.Close(clientWriter))); err != nil {
+				t.Fatalf("fallback task.Run failed (half-close broken): %v", err)
+			}
+			if err := <-backendErrCh; err != nil {
+				t.Fatalf("UDS backend failed: %v", err)
+			}
+			if err := <-cliErrCh; err != nil {
+				t.Fatalf("client failed: %v", err)
+			}
+			if !bytes.Equal(cliResp, respBody) {
+				t.Fatalf("client response len=%d, want=%d", len(cliResp), len(respBody))
+			}
+			if withStats {
+				wantRead := int64(len(reqPart1) + len(reqPart2))
+				wantWrite := int64(len(respBody))
+				if readCnt.Value() != wantRead {
+					t.Fatalf("readCounter = %d, want %d", readCnt.Value(), wantRead)
+				}
+				if writeCnt.Value() != wantWrite {
+					t.Fatalf("writeCounter = %d, want %d", writeCnt.Value(), wantWrite)
+				}
+			}
+		})
 	}
 }

@@ -242,7 +242,8 @@ func TestRealityConnWriteMultiBufferCoalescingAndClose(t *testing.T) {
 		t.Fatalf("WriteCounter after single Write = %d, want %d", got, wantAfterExtra)
 	}
 
-	// Verify Close() propagates through buf.NewWriter when WriteCounter != nil.
+	// Verify Close() half-closes via CloseWrite() (sending TLS close_notify
+	// without full-duplex closing the underlying net.Conn so RX remains open).
 	// Drain serverTLS concurrently so TLS close_notify does not block on net.Pipe.
 	eofCh := make(chan error, 1)
 	go func() {
@@ -253,24 +254,50 @@ func TestRealityConnWriteMultiBufferCoalescingAndClose(t *testing.T) {
 	if err := common.Close(w); err != nil {
 		t.Fatalf("common.Close(w) failed: %v", err)
 	}
-	if !rec.closed.Load() {
-		t.Fatal("expected underlying net.Conn to be closed when closing statMultiBufferWriter")
+	if rec.closed.Load() {
+		t.Fatal("expected common.Close(w) to half-close via CloseWrite() without full-duplex closing underlying net.Conn")
 	}
 	if rerr := <-eofCh; rerr != io.EOF {
 		t.Fatalf("expected server EOF after close_notify, got %v", rerr)
 	}
 
-	// Writing after Close must fail, release buffers, and leave WriteCounter unchanged.
+	// Peer can still write on the open reverse direction after our CloseWrite().
+	revMsg := []byte("reverse-after-closewrite")
+	revErrCh := make(chan error, 1)
+	go func() {
+		_, werr := serverTLS.Write(revMsg)
+		revErrCh <- werr
+	}()
+	revGot := make([]byte, len(revMsg))
+	if _, err := io.ReadFull(realityConn, revGot); err != nil {
+		t.Fatalf("realityConn Read after CloseWrite failed: %v", err)
+	}
+	if err := <-revErrCh; err != nil {
+		t.Fatalf("serverTLS Write after client CloseWrite failed: %v", err)
+	}
+	if !bytes.Equal(revGot, revMsg) {
+		t.Fatalf("reverse payload = %q, want %q", revGot, revMsg)
+	}
+
+	// Writing after CloseWrite must fail, release buffers, and leave WriteCounter unchanged.
 	after := buf.New()
 	after.WriteString("after-close")
 	failMB := buf.MultiBuffer{after}
 	if err := w.WriteMultiBuffer(failMB); err == nil {
-		t.Fatal("expected WriteMultiBuffer after Close to fail")
+		t.Fatal("expected WriteMultiBuffer after CloseWrite to fail")
 	}
 	if failMB[0] != nil {
 		t.Fatal("expected buffer to be released on WriteMultiBuffer error")
 	}
 	if got := counter.Value(); got != wantAfterExtra {
 		t.Fatalf("WriteCounter changed on failed write: got %d, want %d", got, wantAfterExtra)
+	}
+
+	// Verify Interrupt() still performs a full-duplex Close() on the underlying net.Conn.
+	if err := common.Interrupt(w); err != nil {
+		t.Fatalf("common.Interrupt(w) failed: %v", err)
+	}
+	if !rec.closed.Load() {
+		t.Fatal("expected underlying net.Conn to be closed on common.Interrupt(w)")
 	}
 }

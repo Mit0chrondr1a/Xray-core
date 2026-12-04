@@ -18,6 +18,7 @@ import (
 	"io"
 	"math/big"
 	"net"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -31,6 +32,24 @@ const (
 	ktlsE2EWaitTimeout   = 20 * time.Second
 	ktlsE2EWriteDeadline = 10 * time.Second
 )
+
+func requireKTLSRequested() bool {
+	v := strings.TrimSpace(os.Getenv("XRAY_REQUIRE_KTLS"))
+	return v == "1" || strings.EqualFold(v, "true") || strings.EqualFold(v, "on")
+}
+
+func assertKTLSStateIfRequired(t *testing.T, label string, state KTLSState) {
+	t.Helper()
+	if !requireKTLSRequested() {
+		return
+	}
+	if !KTLSSupported() {
+		t.Fatalf("XRAY_REQUIRE_KTLS is set, but kernel kTLS is not supported on this host")
+	}
+	if !state.Enabled || !state.TxReady || !state.RxReady {
+		t.Fatalf("XRAY_REQUIRE_KTLS is set, but %s kTLS did not activate: %+v", label, state)
+	}
+}
 
 type ktlsServerResult struct {
 	data []byte
@@ -135,9 +154,11 @@ func TestTryEnableKTLS(t *testing.T) {
 	clientState := TryEnableKTLS(clientConn)
 	serverState := <-serverDone
 
-	// kTLS may or may not be supported depending on kernel — just ensure no panic
+	// kTLS may or may not be supported depending on kernel — unless XRAY_REQUIRE_KTLS is set.
 	t.Logf("Client kTLS state: Enabled=%v TxReady=%v RxReady=%v", clientState.Enabled, clientState.TxReady, clientState.RxReady)
 	t.Logf("Server kTLS state: Enabled=%v TxReady=%v RxReady=%v", serverState.Enabled, serverState.TxReady, serverState.RxReady)
+	assertKTLSStateIfRequired(t, "client", clientState)
+	assertKTLSStateIfRequired(t, "server", serverState)
 
 	clientConn.Close()
 }
@@ -179,6 +200,7 @@ func TestHandshakeAndEnableKTLS(t *testing.T) {
 	}
 
 	t.Logf("kTLS state: %+v", clientConn.KTLSEnabled())
+	assertKTLSStateIfRequired(t, "client", clientConn.KTLSEnabled())
 
 	// Verify data transfer still works
 	testData := []byte("hello kTLS world")
@@ -246,6 +268,7 @@ func TestKTLSDataIntegrity(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Logf("client kTLS state: %+v", clientConn.KTLSEnabled())
+	assertKTLSStateIfRequired(t, "client", clientConn.KTLSEnabled())
 
 	// Write length header + data
 	_ = clientConn.SetWriteDeadline(time.Now().Add(ktlsE2EWriteDeadline))
@@ -264,12 +287,15 @@ func TestKTLSDataIntegrity(t *testing.T) {
 	case result = <-serverDone:
 	case <-time.After(ktlsE2EWaitTimeout):
 		clientConn.Close()
+		if requireKTLSRequested() {
+			t.Fatalf("kTLS e2e data path timed out on this kernel after %v", ktlsE2EWaitTimeout)
+		}
 		t.Skipf("kTLS e2e data path timed out on this kernel after %v", ktlsE2EWaitTimeout)
 	}
 	clientConn.Close()
 
 	if result.err != nil {
-		if isKnownKTLSDataPathIssue(result.err) {
+		if !requireKTLSRequested() && isKnownKTLSDataPathIssue(result.err) {
 			t.Skipf("kTLS e2e data path not working on this kernel: %v", result.err)
 		}
 		t.Fatalf("server error: %v", result.err)
@@ -534,13 +560,17 @@ func TestKTLSReadBypassesTLSConn(t *testing.T) {
 	case result = <-serverDone:
 	case <-time.After(ktlsE2EWaitTimeout):
 		clientConn.Close()
+		if requireKTLSRequested() {
+			t.Fatalf("kTLS e2e read path timed out on this kernel after %v", ktlsE2EWaitTimeout)
+		}
 		t.Skipf("kTLS e2e read path timed out on this kernel after %v", ktlsE2EWaitTimeout)
 	}
 	t.Logf("kTLS client state: %+v", clientConn.KTLSEnabled())
+	assertKTLSStateIfRequired(t, "client", clientConn.KTLSEnabled())
 	clientConn.Close()
 
 	if result.err != nil {
-		if isKnownKTLSDataPathIssue(result.err) {
+		if !requireKTLSRequested() && isKnownKTLSDataPathIssue(result.err) {
 			t.Skipf("kTLS e2e data path not working on this kernel: %v", result.err)
 		}
 		t.Fatalf("server error: %v", result.err)

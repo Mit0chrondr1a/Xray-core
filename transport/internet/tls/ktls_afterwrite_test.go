@@ -4,6 +4,7 @@ package tls
 
 import (
 	"bytes"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"io"
@@ -446,10 +447,422 @@ func TestKTLSState_UDSSpliceInterleavedWithControlRecords(t *testing.T) {
 	if closes.Load() != 0 {
 		t.Fatalf("unexpected forced socket closes: %d", closes.Load())
 	}
-	// record accounting: 8192 (1) + 4096 (1) = 2 records.
-	if gotRec := h.writeRecords.Load(); gotRec != 2 {
-		t.Fatalf("writeRecords = %d, want 2", gotRec)
+	// record accounting: chunk1 (1) was reset to 0 on KeyUpdate(1) TX rotation,
+	// followed by chunk2 (4096B = 1 record) under the new TX key.
+	if gotRec := h.writeRecords.Load(); gotRec != 1 {
+		t.Fatalf("writeRecords = %d, want 1", gotRec)
 	}
+}
+
+func TestKTLSStateWithTXLock_PartialWriteWithErrorDoesNotRotate(t *testing.T) {
+	st, _, h, closes := newTestKTLSState(t)
+
+	var sendCalls, setCalls atomic.Int32
+	h.sendRecordFn = func(byte, []byte) (bool, error) {
+		sendCalls.Add(1)
+		return true, nil
+	}
+	h.setCryptoInfoFn = func(int, uint16, uint16, []byte, []byte, []byte) error {
+		setCalls.Add(1)
+		return nil
+	}
+	h.writeRecords.Store(keyUpdateThreshold - 1)
+
+	n, err := st.WithTXLock(func(*net.TCPConn) (int64, error) {
+		return maxRecordPayload, unix.EPIPE
+	})
+	if n != maxRecordPayload || !errors.Is(err, unix.EPIPE) {
+		t.Fatalf("WithTXLock partial+err = (%d, %v), want (%d, EPIPE)", n, err, maxRecordPayload)
+	}
+	if sendCalls.Load() != 0 || setCalls.Load() != 0 {
+		t.Fatalf("must not attempt TX rotation on err!=nil (sendCalls=%d setCalls=%d)", sendCalls.Load(), setCalls.Load())
+	}
+	if got := h.writeRecords.Load(); got != keyUpdateThreshold {
+		t.Fatalf("writeRecords = %d, want %d", got, keyUpdateThreshold)
+	}
+	if h.txBroken.Load() || closes.Load() != 0 {
+		t.Fatalf("unexpected txBroken=%v closes=%d", h.txBroken.Load(), closes.Load())
+	}
+}
+
+func TestReadKTLSTXRecSeq_AllSuitesAndZeroing(t *testing.T) {
+	wantSeq := uint64(0x0102030405060708)
+
+	t.Run("AES-128-GCM", func(t *testing.T) {
+		var captured []byte
+		got, err := readKTLSTXRecSeq(0x1301, func(buf []byte) (int, error) {
+			captured = buf
+			var info cryptoInfoAESGCM128
+			info.Version = TLS_1_3_VERSION
+			info.CipherType = TLS_CIPHER_AES_GCM_128
+			for i := range info.Key {
+				info.Key[i] = 0xAA
+			}
+			for i := range info.IV {
+				info.IV[i] = 0xBB
+			}
+			for i := range info.Salt {
+				info.Salt[i] = 0xCC
+			}
+			binary.BigEndian.PutUint64(info.RecSeq[:], wantSeq)
+			src := unsafe.Slice((*byte)(unsafe.Pointer(&info)), unsafe.Sizeof(info))
+			n := copy(buf, src)
+			return n, nil
+		})
+		if err != nil || got != wantSeq {
+			t.Fatalf("AES-128-GCM readKTLSTXRecSeq = (0x%x, %v), want (0x%x, nil)", got, err, wantSeq)
+		}
+		for i, b := range captured {
+			if b != 0 {
+				t.Fatalf("AES-128-GCM scratch byte %d not zeroed: 0x%02x", i, b)
+			}
+		}
+	})
+
+	t.Run("AES-256-GCM", func(t *testing.T) {
+		var captured []byte
+		got, err := readKTLSTXRecSeq(0x1302, func(buf []byte) (int, error) {
+			captured = buf
+			var info cryptoInfoAESGCM256
+			info.Version = TLS_1_3_VERSION
+			info.CipherType = TLS_CIPHER_AES_GCM_256
+			for i := range info.Key {
+				info.Key[i] = 0x55
+			}
+			for i := range info.IV {
+				info.IV[i] = 0x66
+			}
+			for i := range info.Salt {
+				info.Salt[i] = 0x77
+			}
+			binary.BigEndian.PutUint64(info.RecSeq[:], wantSeq)
+			src := unsafe.Slice((*byte)(unsafe.Pointer(&info)), unsafe.Sizeof(info))
+			return copy(buf, src), nil
+		})
+		if err != nil || got != wantSeq {
+			t.Fatalf("AES-256-GCM readKTLSTXRecSeq = (0x%x, %v), want (0x%x, nil)", got, err, wantSeq)
+		}
+		for i, b := range captured {
+			if b != 0 {
+				t.Fatalf("AES-256-GCM scratch byte %d not zeroed: 0x%02x", i, b)
+			}
+		}
+	})
+
+	t.Run("ChaCha20-Poly1305", func(t *testing.T) {
+		var captured []byte
+		got, err := readKTLSTXRecSeq(0x1303, func(buf []byte) (int, error) {
+			captured = buf
+			var info cryptoInfoChaCha20Poly1305
+			info.Version = TLS_1_3_VERSION
+			info.CipherType = TLS_CIPHER_CHACHA20_POLY1305
+			for i := range info.Key {
+				info.Key[i] = 0x99
+			}
+			for i := range info.IV {
+				info.IV[i] = 0x88
+			}
+			binary.BigEndian.PutUint64(info.RecSeq[:], wantSeq)
+			src := unsafe.Slice((*byte)(unsafe.Pointer(&info)), unsafe.Sizeof(info))
+			return copy(buf, src), nil
+		})
+		if err != nil || got != wantSeq {
+			t.Fatalf("ChaCha20 readKTLSTXRecSeq = (0x%x, %v), want (0x%x, nil)", got, err, wantSeq)
+		}
+		for i, b := range captured {
+			if b != 0 {
+				t.Fatalf("ChaCha20 scratch byte %d not zeroed: 0x%02x", i, b)
+			}
+		}
+	})
+
+	t.Run("error_and_mismatch_paths_zero_scratch", func(t *testing.T) {
+		// 1. getsockopt error after writing partial secret bytes
+		var capErr []byte
+		if _, err := readKTLSTXRecSeq(0x1301, func(buf []byte) (int, error) {
+			capErr = buf
+			for i := range buf {
+				buf[i] = 0xEE
+			}
+			return 0, unix.ENOPROTOOPT
+		}); !errors.Is(err, unix.ENOPROTOOPT) {
+			t.Fatalf("expected ENOPROTOOPT, got %v", err)
+		}
+		for i, b := range capErr {
+			if b != 0 {
+				t.Fatalf("error-path scratch byte %d not zeroed: 0x%02x", i, b)
+			}
+		}
+
+		// 2. short length
+		var capShort []byte
+		if _, err := readKTLSTXRecSeq(0x1301, func(buf []byte) (int, error) {
+			capShort = buf
+			for i := range buf {
+				buf[i] = 0xDD
+			}
+			return len(buf) - 1, nil
+		}); err == nil {
+			t.Fatal("expected error on short getsockopt length")
+		}
+		for i, b := range capShort {
+			if b != 0 {
+				t.Fatalf("short-path scratch byte %d not zeroed: 0x%02x", i, b)
+			}
+		}
+
+		// 2b. oversized length
+		var capLong []byte
+		if _, err := readKTLSTXRecSeq(0x1301, func(buf []byte) (int, error) {
+			capLong = buf
+			for i := range buf {
+				buf[i] = 0xCC
+			}
+			return len(buf) + 4, nil
+		}); err == nil {
+			t.Fatal("expected error on oversized getsockopt length")
+		}
+		for i, b := range capLong {
+			if b != 0 {
+				t.Fatalf("oversized-path scratch byte %d not zeroed: 0x%02x", i, b)
+			}
+		}
+
+		// 3. mismatched header (wrong cipher)
+		var capMismatch []byte
+		if _, err := readKTLSTXRecSeq(0x1301, func(buf []byte) (int, error) {
+			capMismatch = buf
+			for i := range buf {
+				buf[i] = 0xFF
+			}
+			binary.NativeEndian.PutUint16(buf[0:2], TLS_1_3_VERSION)
+			binary.NativeEndian.PutUint16(buf[2:4], TLS_CIPHER_AES_GCM_256)
+			return len(buf), nil
+		}); err == nil {
+			t.Fatal("expected error on mismatched cipher header")
+		}
+		for i, b := range capMismatch {
+			if b != 0 {
+				t.Fatalf("mismatch-path scratch byte %d not zeroed: 0x%02x", i, b)
+			}
+		}
+
+		// 4. unsupported suite
+		if _, err := readKTLSTXRecSeq(0xFFFF, func([]byte) (int, error) {
+			t.Fatal("getsockoptFn must not run for unsupported suite")
+			return 0, nil
+		}); err == nil {
+			t.Fatal("expected error for unsupported suite")
+		}
+	})
+}
+
+func TestKTLSStateAfterWrite_ReconcilesKernelTXRecSeq(t *testing.T) {
+	t.Run("high_kernel_rec_seq_on_byte_cadence_triggers_rotation", func(t *testing.T) {
+		st, _, h, _ := newTestKTLSState(t)
+
+		var queries, rotations atomic.Int32
+		h.getTXRecSeqFn = func() (uint64, error) {
+			if h.txMu.TryLock() {
+				h.txMu.Unlock()
+				t.Error("txMu must be held during kernel rec_seq query")
+			}
+			queries.Add(1)
+			return keyUpdateThreshold + 42, nil
+		}
+		h.sendRecordFn = func(byte, []byte) (bool, error) { return true, nil }
+		h.setCryptoInfoFn = func(dir int, _ uint16, _ uint16, _, _, seq []byte) error {
+			if dir == TLS_TX {
+				rotations.Add(1)
+				for i, b := range seq {
+					if b != 0 {
+						t.Errorf("expected zeroSeq on TX rotation, seq[%d]=%d", i, b)
+					}
+				}
+			}
+			return nil
+		}
+
+		// Splice 1 MiB in a single WithTXLock call -> estimated 64 records,
+		// but byte cadence triggers reconciliation against kernel rec_seq >= threshold.
+		n, err := st.WithTXLock(func(*net.TCPConn) (int64, error) {
+			return txRecSeqReconcileBytes, nil
+		})
+		if err != nil || n != txRecSeqReconcileBytes {
+			t.Fatalf("WithTXLock = (%d, %v)", n, err)
+		}
+		if queries.Load() != 1 || rotations.Load() != 1 {
+			t.Fatalf("queries=%d rotations=%d, want 1 and 1", queries.Load(), rotations.Load())
+		}
+		if got := h.writeRecords.Load(); got != 0 {
+			t.Fatalf("writeRecords after rotation = %d, want 0", got)
+		}
+		if h.txReconcileOps != 0 || h.txReconcileBytes != 0 {
+			t.Fatalf("reconcile counters not reset: ops=%d bytes=%d", h.txReconcileOps, h.txReconcileBytes)
+		}
+	})
+
+	t.Run("ops_cadence_fallback_on_error_and_monotonicity", func(t *testing.T) {
+		st, peer, h, _ := newTestKTLSState(t)
+		go io.Copy(io.Discard, peer)
+
+		var queryCount atomic.Int32
+		h.getTXRecSeqFn = func() (uint64, error) {
+			c := queryCount.Add(1)
+			switch c {
+			case 1:
+				return 0, unix.ENOPROTOOPT // error -> fall back to estimate
+			case 2:
+				return 10, nil // smaller than estimate -> do not move backward
+			default:
+				return 5000, nil // larger than estimate -> adopt kernel seq
+			}
+		}
+
+		// Trigger 1st ops cadence (error fallback)
+		for range txRecSeqReconcileOps {
+			if _, err := st.Write([]byte("x")); err != nil {
+				t.Fatalf("Write: %v", err)
+			}
+		}
+		if queryCount.Load() != 1 || h.writeRecords.Load() != txRecSeqReconcileOps {
+			t.Fatalf("after 1st cadence: queries=%d records=%d", queryCount.Load(), h.writeRecords.Load())
+		}
+
+		// Trigger 2nd ops cadence (smaller kernel seq must not move writeRecords backward)
+		for range txRecSeqReconcileOps {
+			if _, err := st.Write([]byte("x")); err != nil {
+				t.Fatalf("Write: %v", err)
+			}
+		}
+		if queryCount.Load() != 2 || h.writeRecords.Load() != 2*txRecSeqReconcileOps {
+			t.Fatalf("after 2nd cadence: queries=%d records=%d", queryCount.Load(), h.writeRecords.Load())
+		}
+
+		// Trigger 3rd ops cadence (larger kernel seq updates writeRecords)
+		for range txRecSeqReconcileOps {
+			if _, err := st.Write([]byte("x")); err != nil {
+				t.Fatalf("Write: %v", err)
+			}
+		}
+		if queryCount.Load() != 3 || h.writeRecords.Load() != 5000 {
+			t.Fatalf("after 3rd cadence: queries=%d records=%d, want 3 and 5000", queryCount.Load(), h.writeRecords.Load())
+		}
+	})
+}
+
+func TestKTLSState_CloseWritePreservesRXDuringPeerKeyUpdateRequested(t *testing.T) {
+	t.Run("half_closed_tx_skips_keyupdate_response_and_keeps_rx_open", func(t *testing.T) {
+		st, peer, h, _ := newTestKTLSState(t)
+
+		var sendCalls int
+		var txCryptoCalls int
+		var rxCryptoCalls int
+		h.sendRecordFn = func(recordType byte, data []byte) (bool, error) {
+			sendCalls++
+			if recordType != recordTypeAlert || !bytes.Equal(data, []byte{alertLevelWarning, alertCloseNotify}) {
+				t.Fatalf("unexpected control record after CloseWrite: type=%d data=%x", recordType, data)
+			}
+			return true, nil
+		}
+		h.setCryptoInfoFn = func(dir int, _ uint16, _ uint16, _, _, _ []byte) error {
+			switch dir {
+			case TLS_TX:
+				txCryptoCalls++
+			case TLS_RX:
+				rxCryptoCalls++
+			}
+			return nil
+		}
+
+		// Step 1: CloseWrite sends close_notify once and enters txHalfClosed.
+		if err := st.CloseWrite(false); err != nil {
+			t.Fatalf("CloseWrite: %v", err)
+		}
+		if !h.txHalfClosed.Load() || h.txBroken.Load() {
+			t.Fatalf("expected txHalfClosed=true txBroken=false, got half=%v broken=%v", h.txHalfClosed.Load(), h.txBroken.Load())
+		}
+		if sendCalls != 1 {
+			t.Fatalf("sendCalls = %d, want 1", sendCalls)
+		}
+
+		// (a) Subsequent TX operations fail closed with net.ErrClosed / error.
+		if _, err := st.Write([]byte("after-fin")); !errors.Is(err, net.ErrClosed) {
+			t.Fatalf("Write after CloseWrite = %v, want net.ErrClosed", err)
+		}
+		if _, err := st.WithTXLock(func(*net.TCPConn) (int64, error) {
+			t.Fatal("WithTXLock callback must not run after CloseWrite")
+			return 0, nil
+		}); !errors.Is(err, net.ErrClosed) {
+			t.Fatalf("WithTXLock after CloseWrite = %v, want net.ErrClosed", err)
+		}
+		if err := h.InitiateUpdate(); err == nil {
+			t.Fatal("expected InitiateUpdate error after CloseWrite")
+		}
+
+		// (b) Peer sends KeyUpdate(update_requested=1) followed by application data on open RX.
+		readStep := 0
+		h.recvRecordFn = func(buf []byte) (byte, int, error) {
+			readStep++
+			if readStep == 1 {
+				msg := []byte{typeKeyUpdate, 0, 0, 1, 1}
+				copy(buf, msg)
+				return recordTypeHandshake, len(msg), nil
+			}
+			return 0, 0, unix.EAGAIN
+		}
+		if _, err := peer.Write([]byte("uplink-after-half-close")); err != nil {
+			t.Fatalf("peer.Write: %v", err)
+		}
+		rxCalls := 0
+		out := make([]byte, 64)
+		n, err := st.readWith(out, func(dst []byte) (int, error) {
+			rxCalls++
+			if rxCalls == 1 {
+				return 0, unix.EIO // control record pending (KeyUpdate(1))
+			}
+			return st.tcpConn.Read(dst)
+		})
+		if err != nil || string(out[:n]) != "uplink-after-half-close" {
+			t.Fatalf("st.readWith = (%q, %v), want (%q, nil)", string(out[:n]), err, "uplink-after-half-close")
+		}
+		if rxCryptoCalls != 1 || txCryptoCalls != 0 || sendCalls != 1 {
+			t.Fatalf("unexpected rotations/sends: rx=%d tx=%d sends=%d, want 1/0/1", rxCryptoCalls, txCryptoCalls, sendCalls)
+		}
+
+		// (c) Subsequent Close must NOT send a duplicate close_notify.
+		if err := st.Close(false); err != nil {
+			t.Fatalf("st.Close: %v", err)
+		}
+		if sendCalls != 1 {
+			t.Fatalf("expected no duplicate close_notify on Close, got sendCalls=%d", sendCalls)
+		}
+	})
+
+	t.Run("tx_broken_still_rejects_peer_keyupdate_requested", func(t *testing.T) {
+		st, _, h, _ := newTestKTLSState(t)
+		h.txBroken.Store(true)
+		var rxCryptoCalls int
+		h.setCryptoInfoFn = func(dir int, _ uint16, _ uint16, _, _, _ []byte) error {
+			if dir == TLS_RX {
+				rxCryptoCalls++
+			}
+			return nil
+		}
+		h.recvRecordFn = func(buf []byte) (byte, int, error) {
+			msg := []byte{typeKeyUpdate, 0, 0, 1, 1}
+			copy(buf, msg)
+			return recordTypeHandshake, len(msg), nil
+		}
+		if _, err := st.readWith(make([]byte, 16), func([]byte) (int, error) {
+			return 0, unix.EIO
+		}); !errors.Is(err, net.ErrClosed) {
+			t.Fatalf("expected net.ErrClosed when txBroken, got %v", err)
+		}
+		if rxCryptoCalls != 1 {
+			t.Fatalf("expected RX rotation before txBroken rejection, got %d", rxCryptoCalls)
+		}
+	})
 }
 
 func TestDeriveKeysFromCapture_UnsupportedCipher(t *testing.T) {

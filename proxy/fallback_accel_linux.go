@@ -21,7 +21,10 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-const fallbackSpliceChunkMax int64 = 256 * 1024 // 16 x 16 KiB TLS records per TX lock hold
+// fallbackSpliceChunkMax caps each TX-locked splice chunk to 4 x 16 KiB TLS
+// records so slow-client TCP backpressure does not starve the 1s DownlinkOnly
+// ActivityTimer or stall peer KeyUpdate(update_requested=1) responses on txMu.
+const fallbackSpliceChunkMax int64 = 64 * 1024
 
 type ktlsTXLocker interface {
 	WithTXLock(fn func(tcpConn *gonet.TCPConn) (int64, error)) (int64, error)
@@ -177,7 +180,7 @@ func tryCopyFallbackResponseKTLSSplice(ctx context.Context, backendConn, clientC
 	if inbound == nil || inbound.CanSpliceCopy == 3 {
 		return false, nil
 	}
-	if backendConn == nil || clientConn == nil {
+	if backendConn == nil || clientConn == nil || writer == nil {
 		return false, nil
 	}
 	locker, writeCounter := extractKTLSTXStateFn(clientConn)
@@ -191,7 +194,7 @@ func tryCopyFallbackResponseKTLSSplice(ctx context.Context, backendConn, clientC
 	if err := ctx.Err(); err != nil {
 		return true, err
 	}
-	if reader != nil && writer != nil {
+	if reader != nil {
 		if err := flushFallbackBufferedPrelude(reader, writer, timer); err != nil {
 			return true, err
 		}

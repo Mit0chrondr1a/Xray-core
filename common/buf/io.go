@@ -167,6 +167,13 @@ func isPacketWriter(writer io.Writer) bool {
 // NewWriter creates a new Writer.
 func NewWriter(writer io.Writer) Writer {
 	if mw, ok := writer.(Writer); ok {
+		if cw, ok := halfCloseConnWriter(writer); ok {
+			return &statMultiBufferWriter{
+				Writer:      writer,
+				writer:      mw,
+				closeWriter: cw,
+			}
+		}
 		return mw
 	}
 
@@ -176,13 +183,15 @@ func NewWriter(writer io.Writer) Writer {
 		iConn = statConn.Connection
 		counter = statConn.WriteCounter
 		if mw, ok := iConn.(Writer); ok {
-			if counter == nil {
+			cw, hasCloseWrite := halfCloseConnWriter(iConn)
+			if counter == nil && !hasCloseWrite {
 				return mw
 			}
 			return &statMultiBufferWriter{
-				Writer:  statConn,
-				writer:  mw,
-				counter: counter,
+				Writer:      statConn,
+				writer:      mw,
+				counter:     counter,
+				closeWriter: cw,
 			}
 		}
 	}

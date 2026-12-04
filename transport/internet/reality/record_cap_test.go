@@ -2,6 +2,7 @@ package reality
 
 import (
 	"bytes"
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -29,6 +30,13 @@ import (
 	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/transport/internet/tls"
 )
+
+func overrideKTLSSupported(t *testing.T, supported bool) {
+	t.Helper()
+	prev := ktlsSupportedFn
+	ktlsSupportedFn = func() bool { return supported }
+	t.Cleanup(func() { ktlsSupportedFn = prev })
+}
 
 func mustLoopbackTCPPair(t *testing.T) (*gonet.TCPConn, *gonet.TCPConn) {
 	t.Helper()
@@ -596,6 +604,12 @@ func TestRealityConn_KTLSLifecycle(t *testing.T) {
 		if err := nilConn.CloseWrite(); !errors.Is(err, gonet.ErrClosed) {
 			t.Fatalf("nil CloseWrite = %v, want ErrClosed", err)
 		}
+		if _, err := nilConn.Read(make([]byte, 4)); !errors.Is(err, gonet.ErrClosed) {
+			t.Fatalf("nil Read = %v, want ErrClosed", err)
+		}
+		if _, err := nilConn.Write([]byte("x")); !errors.Is(err, gonet.ErrClosed) {
+			t.Fatalf("nil Write = %v, want ErrClosed", err)
+		}
 
 		zero := &Conn{}
 		if zero.KTLSActive() || zero.KTLSState() != nil {
@@ -608,8 +622,25 @@ func TestRealityConn_KTLSLifecycle(t *testing.T) {
 		if err := zero.CloseWrite(); !errors.Is(err, gonet.ErrClosed) {
 			t.Fatalf("zero CloseWrite = %v, want ErrClosed", err)
 		}
+		if _, err := zero.Read(make([]byte, 4)); !errors.Is(err, gonet.ErrClosed) {
+			t.Fatalf("zero Read = %v, want ErrClosed", err)
+		}
+		if _, err := zero.Write([]byte("x")); !errors.Is(err, gonet.ErrClosed) {
+			t.Fatalf("zero Write = %v, want ErrClosed", err)
+		}
 		if err := zero.Close(); err != nil {
 			t.Fatalf("zero Close = %v", err)
+		}
+
+		// KTLSActive must require full bidirectional Enabled && TxReady && RxReady.
+		partial := &Conn{}
+		partial.ktls.Store(&tls.KTLSState{Enabled: true, TxReady: true, RxReady: false})
+		if partial.KTLSActive() {
+			t.Fatal("KTLSActive must be false for partial TX-only state")
+		}
+		partial.ktls.Store(&tls.KTLSState{Enabled: false, TxReady: true, RxReady: true})
+		if partial.KTLSActive() {
+			t.Fatal("KTLSActive must be false when Enabled=false")
 		}
 	})
 
@@ -850,6 +881,7 @@ func TestRealityServer_XRAY_KTLS_Disabled(t *testing.T) {
 }
 
 func TestRealityServer_ZeroForkKeyCaptureAndExtractRecordState(t *testing.T) {
+	overrideKTLSSupported(t, true)
 	priv, err := base64.RawURLEncoding.DecodeString("aGSYystUbf59_9_6LKRxD27rmSW_-2_nyd9YG_Gwbks")
 	if err != nil {
 		t.Fatalf("DecodeString priv: %v", err)
@@ -945,5 +977,362 @@ func TestRealityServer_ZeroForkKeyCaptureAndExtractRecordState(t *testing.T) {
 	}
 	if string(buf[:n]) != "vless-second" {
 		t.Fatalf("rc.Read #2 = %q, want %q", buf[:n], "vless-second")
+	}
+}
+
+func TestRealityConn_CloseWriteSuppressCloseNotifyUserspace(t *testing.T) {
+	overrideKTLSSupported(t, false)
+	priv, _ := base64.RawURLEncoding.DecodeString("aGSYystUbf59_9_6LKRxD27rmSW_-2_nyd9YG_Gwbks")
+	pub, _ := base64.RawURLEncoding.DecodeString("E59WjnvZcQMu7tR7_BgyhycuEdBS-CtKxfImRCdAvFM")
+	shortID := make([]byte, 8)
+	_, _ = hex.Decode(shortID, []byte("0123456789abcdef"))
+
+	destAddr := mustDummyDestListener(t)
+	cli, srv := mustLoopbackTCPPair(t)
+	srvCfg := (&Config{
+		Type:        "tcp",
+		Dest:        destAddr,
+		ServerNames: []string{"example.com"},
+		PrivateKey:  priv,
+		ShortIds:    [][]byte{shortID},
+	}).GetREALITYConfig()
+	cliCfg := &Config{
+		Fingerprint: "chrome",
+		ServerName:  "example.com",
+		PublicKey:   pub,
+		ShortId:     shortID,
+	}
+
+	type srvRes struct {
+		conn gonet.Conn
+		err  error
+	}
+	srvCh := make(chan srvRes, 1)
+	go func() {
+		c, serr := Server(srv, srvCfg)
+		srvCh <- srvRes{conn: c, err: serr}
+	}()
+
+	uConn, err := UClient(cli, cliCfg, t.Context(), xnet.TCPDestination(xnet.LocalHostIP, 443))
+	if err != nil {
+		t.Fatalf("UClient failed: %v", err)
+	}
+	defer uConn.Close()
+
+	sr := <-srvCh
+	if sr.err != nil {
+		t.Fatalf("Server failed: %v", sr.err)
+	}
+	rc := sr.conn.(*Conn)
+	defer rc.Close()
+
+	// SuppressCloseNotify + CloseWrite on userspace *reality.Conn must send TCP
+	// FIN directly without transmitting an encrypted TLS close_notify alert.
+	rc.SuppressCloseNotify()
+	if err := rc.CloseWrite(); err != nil {
+		t.Fatalf("rc.CloseWrite() = %v", err)
+	}
+
+	// Read raw wire bytes directly from cli; if close_notify had been sent,
+	// we would see an encrypted TLS record (>0 bytes) before EOF.
+	rawTail, err := io.ReadAll(cli)
+	if err != nil {
+		t.Fatalf("raw cli ReadAll = %v", err)
+	}
+	if len(rawTail) != 0 {
+		t.Fatalf("expected 0 wire bytes (TCP FIN without close_notify), got %d bytes (%x)", len(rawTail), rawTail)
+	}
+}
+
+func TestRealityServer_SkipsRecordCapWhenKTLSDisabledOrUnsupported(t *testing.T) {
+	priv, _ := base64.RawURLEncoding.DecodeString("aGSYystUbf59_9_6LKRxD27rmSW_-2_nyd9YG_Gwbks")
+	pub, _ := base64.RawURLEncoding.DecodeString("E59WjnvZcQMu7tR7_BgyhycuEdBS-CtKxfImRCdAvFM")
+	shortID := make([]byte, 8)
+	_, _ = hex.Decode(shortID, []byte("0123456789abcdef"))
+	destAddr := mustDummyDestListener(t)
+
+	cases := []struct {
+		name      string
+		supported bool
+		envVal    string
+	}{
+		{name: "kernel_unsupported", supported: false, envVal: ""},
+		{name: "env_kill_switch", supported: true, envVal: "0"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			overrideKTLSSupported(t, tc.supported)
+			if tc.envVal != "" {
+				t.Setenv("XRAY_KTLS", tc.envVal)
+			}
+
+			cli, srv := mustLoopbackTCPPair(t)
+			srvCfg := (&Config{
+				Type:        "tcp",
+				Dest:        destAddr,
+				ServerNames: []string{"example.com"},
+				PrivateKey:  priv,
+				ShortIds:    [][]byte{shortID},
+			}).GetREALITYConfig()
+			cliCfg := &Config{
+				Fingerprint: "chrome",
+				ServerName:  "example.com",
+				PublicKey:   pub,
+				ShortId:     shortID,
+			}
+
+			type srvRes struct {
+				conn gonet.Conn
+				err  error
+			}
+			srvCh := make(chan srvRes, 1)
+			go func() {
+				c, serr := Server(srv, srvCfg)
+				srvCh <- srvRes{conn: c, err: serr}
+			}()
+
+			uConn, err := UClient(cli, cliCfg, t.Context(), xnet.TCPDestination(xnet.LocalHostIP, 443))
+			if err != nil {
+				t.Fatalf("UClient failed: %v", err)
+			}
+			defer uConn.Close()
+
+			sr := <-srvCh
+			if sr.err != nil {
+				t.Fatalf("Server failed: %v", sr.err)
+			}
+			rc := sr.conn.(*Conn)
+			defer rc.Close()
+
+			if rc.recordCap != nil || rc.capture != nil {
+				t.Fatalf("expected Server to skip recordCapConn/KeyCapture (recordCap=%v capture=%v)", rc.recordCap, rc.capture)
+			}
+		})
+	}
+}
+
+func TestRealityServer_ProxyProtoPipelinedClientHelloAndH2Preface(t *testing.T) {
+	overrideKTLSSupported(t, true)
+	priv, _ := base64.RawURLEncoding.DecodeString("aGSYystUbf59_9_6LKRxD27rmSW_-2_nyd9YG_Gwbks")
+	pub, _ := base64.RawURLEncoding.DecodeString("E59WjnvZcQMu7tR7_BgyhycuEdBS-CtKxfImRCdAvFM")
+	shortID := make([]byte, 8)
+	_, _ = hex.Decode(shortID, []byte("0123456789abcdef"))
+	destAddr := mustDummyDestListener(t)
+
+	srcAddr := &gonet.TCPAddr{IP: gonet.ParseIP("198.51.100.42"), Port: 54321}
+	dstAddr := &gonet.TCPAddr{IP: gonet.ParseIP("203.0.113.7"), Port: 443}
+
+	for _, version := range []byte{1, 2} {
+		t.Run(fmt.Sprintf("proxy_v%d", version), func(t *testing.T) {
+			cli, srv := mustLoopbackTCPPair(t)
+			pc := proxyproto.NewConn(srv)
+
+			// Write PROXY header right before UClient sends ClientHello so the
+			// PROXY header and ClientHello arrive pipelined in go-proxyproto's bufReader.
+			var hdrBuf bytes.Buffer
+			if _, err := proxyproto.HeaderProxyFromAddrs(version, srcAddr, dstAddr).WriteTo(&hdrBuf); err != nil {
+				t.Fatalf("format PROXY v%d header: %v", version, err)
+			}
+			if _, err := cli.Write(hdrBuf.Bytes()); err != nil {
+				t.Fatalf("cli.Write PROXY v%d header: %v", version, err)
+			}
+
+			srvCfg := (&Config{
+				Type:        "tcp",
+				Dest:        destAddr,
+				ServerNames: []string{"example.com"},
+				PrivateKey:  priv,
+				ShortIds:    [][]byte{shortID},
+			}).GetREALITYConfig()
+			cliCfg := &Config{
+				Fingerprint: "chrome",
+				ServerName:  "example.com",
+				PublicKey:   pub,
+				ShortId:     shortID,
+			}
+
+			type srvRes struct {
+				conn gonet.Conn
+				err  error
+			}
+			srvCh := make(chan srvRes, 1)
+			go func() {
+				c, serr := Server(pc, srvCfg)
+				srvCh <- srvRes{conn: c, err: serr}
+			}()
+
+			uConn, err := UClient(cli, cliCfg, t.Context(), xnet.TCPDestination(xnet.LocalHostIP, 443))
+			if err != nil {
+				t.Fatalf("UClient failed: %v", err)
+			}
+			defer uConn.Close()
+
+			// Pipeline HTTP/2 preface + SETTINGS frame immediately on 1-RTT.
+			h2Preface := []byte("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
+			h2Settings := []byte{0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00}
+			if _, err := uConn.Write(h2Preface); err != nil {
+				t.Fatalf("uConn.Write preface: %v", err)
+			}
+			if _, err := uConn.Write(h2Settings); err != nil {
+				t.Fatalf("uConn.Write settings: %v", err)
+			}
+
+			sr := <-srvCh
+			if sr.err != nil {
+				t.Fatalf("Server failed: %v", sr.err)
+			}
+			rc := sr.conn.(*Conn)
+			defer rc.Close()
+
+			if got := rc.RemoteAddr().String(); got != srcAddr.String() {
+				t.Fatalf("rc.RemoteAddr() = %q, want %q", got, srcAddr.String())
+			}
+			if runtime.GOOS == "linux" && (rc.recordCap == nil || !rc.recordCap.IsCapped()) {
+				t.Fatal("expected recordCapConn armed via SERVER_TRAFFIC_SECRET_0")
+			}
+
+			time.Sleep(20 * time.Millisecond)
+
+			buf := make([]byte, 128)
+			n, err := rc.Read(buf)
+			if err != nil {
+				t.Fatalf("rc.Read #1 (preface): %v", err)
+			}
+			if !bytes.Equal(buf[:n], h2Preface) {
+				t.Fatalf("rc.Read #1 = %q, want %q", buf[:n], h2Preface)
+			}
+
+			if runtime.GOOS == "linux" {
+				if _, err := tls.ExtractTLSRecordState(rc.Conn); err != nil {
+					t.Fatalf("ExtractTLSRecordState after pipelined H2 preface failed: %v", err)
+				}
+				tc, ok := tls.UnwrapTCPConn(rc.Conn.NetConn())
+				if !ok || tc != srv {
+					t.Fatalf("UnwrapTCPConn = (%p, %v), want (%p, true) after proxyproto drain", tc, ok, srv)
+				}
+			}
+
+			rc.DisableRecordCap()
+			n, err = rc.Read(buf)
+			if err != nil {
+				t.Fatalf("rc.Read #2 (settings): %v", err)
+			}
+			if !bytes.Equal(buf[:n], h2Settings) {
+				t.Fatalf("rc.Read #2 = %x, want %x", buf[:n], h2Settings)
+			}
+		})
+	}
+}
+
+func TestRealityServer_UnauthenticatedProbeMirrorConnPassthroughAndIdleCap(t *testing.T) {
+	overrideKTLSSupported(t, true)
+	priv, _ := base64.RawURLEncoding.DecodeString("aGSYystUbf59_9_6LKRxD27rmSW_-2_nyd9YG_Gwbks")
+	shortID := make([]byte, 8)
+	_, _ = hex.Decode(shortID, []byte("0123456789abcdef"))
+
+	// Echo/bulk Dest listener simulating a camouflage target behind MirrorConn.
+	probeReq := []byte("GET /camouflage-probe HTTP/1.1\r\nHost: example.com\r\n\r\n")
+	probeResp := append([]byte("HTTP/1.1 200 OK\r\nContent-Length: 98304\r\n\r\n"), bytes.Repeat([]byte("M"), 98304)...)
+
+	destLn, err := gonet.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("Listen probe dest: %v", err)
+	}
+	defer destLn.Close()
+	go func() {
+		for {
+			c, aerr := destLn.Accept()
+			if aerr != nil {
+				return
+			}
+			go func(conn gonet.Conn) {
+				defer conn.Close()
+				_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+				gotReq := make([]byte, len(probeReq))
+				if _, err := io.ReadFull(conn, gotReq); err != nil {
+					return
+				}
+				if !bytes.Equal(gotReq, probeReq) {
+					return
+				}
+				_, _ = conn.Write(probeResp)
+				if cw, ok := conn.(interface{ CloseWrite() error }); ok {
+					_ = cw.CloseWrite()
+				}
+			}(c)
+		}
+	}()
+
+	for _, withProxy := range []bool{false, true} {
+		name := "raw_tcp"
+		if withProxy {
+			name = "proxyproto_tcp"
+		}
+		t.Run(name, func(t *testing.T) {
+			cli, srv := mustLoopbackTCPPair(t)
+			var inConn gonet.Conn = srv
+			if withProxy {
+				inConn = proxyproto.NewConn(srv)
+			}
+
+			capConn := newRecordCapConn(inConn)
+			if capConn == nil {
+				t.Fatal("expected non-nil recordCapConn")
+			}
+			var secretCallbackCalls atomic.Int32
+			capture := tls.NewKeyCapture(func() {
+				secretCallbackCalls.Add(1)
+				capConn.EnableCap()
+			})
+			srvCfg := (&Config{
+				Type:        "tcp",
+				Dest:        destLn.Addr().String(),
+				ServerNames: []string{"example.com"},
+				PrivateKey:  priv,
+				ShortIds:    [][]byte{shortID},
+			}).GetREALITYConfig()
+			cloned := srvCfg.Clone()
+			cloned.KeyLogWriter = capture.WrapKeyLogWriter(cloned.KeyLogWriter)
+
+			srvErrCh := make(chan error, 1)
+			go func() {
+				_, serr := reality.Server(context.Background(), capConn, cloned)
+				srvErrCh <- serr
+			}()
+
+			if withProxy {
+				hdr := proxyproto.HeaderProxyFromAddrs(
+					1,
+					&gonet.TCPAddr{IP: gonet.ParseIP("198.51.100.9"), Port: 40000},
+					&gonet.TCPAddr{IP: gonet.ParseIP("203.0.113.9"), Port: 443},
+				)
+				if _, err := hdr.WriteTo(cli); err != nil {
+					t.Fatalf("write PROXY header: %v", err)
+				}
+			}
+			if _, err := cli.Write(probeReq); err != nil {
+				t.Fatalf("cli.Write probeReq: %v", err)
+			}
+			_ = cli.CloseWrite()
+
+			gotResp, err := io.ReadAll(cli)
+			if err != nil {
+				t.Fatalf("cli io.ReadAll: %v", err)
+			}
+			if !bytes.Equal(gotResp, probeResp) {
+				t.Fatalf("probe response mismatch: got %d bytes, want %d bytes", len(gotResp), len(probeResp))
+			}
+
+			if serr := <-srvErrCh; serr == nil {
+				t.Fatal("expected reality.Server to return error for unauthenticated probe")
+			}
+			if capConn.IsCapped() || capConn.state.Load() != capStateIdle {
+				t.Fatalf("unauthenticated probe must keep recordCapConn idle (state=%d)", capConn.state.Load())
+			}
+			if secretCallbackCalls.Load() != 0 {
+				t.Fatalf("SERVER_TRAFFIC_SECRET_0 callback must never fire on probe (calls=%d)", secretCallbackCalls.Load())
+			}
+		})
 	}
 }

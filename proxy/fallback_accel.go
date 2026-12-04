@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 
 	"github.com/xtls/xray-core/common/buf"
+	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/common/signal"
 )
@@ -97,12 +98,21 @@ func CopyFallbackRequest(ctx context.Context, clientConn, backendConn gonet.Conn
 // bounded kTLS TX splice(2) (for kTLS-promoted TLS/REALITY clients) or the
 // shared raw-copy pipeline when eligible, falling back to userspace otherwise.
 func CopyFallbackResponse(ctx context.Context, backendConn, clientConn gonet.Conn, reader buf.Reader, writer buf.Writer, timer *signal.ActivityTimer) error {
+	if writer == nil {
+		if clientConn == nil {
+			return errors.New("nil fallback response writer")
+		}
+		writer = buf.NewWriter(clientConn)
+	}
 	if handled, err := tryCopyFallbackResponseKTLSSplice(ctx, backendConn, clientConn, reader, writer, timer); handled {
 		return err
 	}
 	copyCtx, rawEligible := fallbackRawCopyContext(ctx, clientConn, backendConn)
 	if !rawEligible {
 		if reader == nil {
+			if backendConn == nil {
+				return errors.New("nil fallback response reader")
+			}
 			reader = buf.NewReader(backendConn)
 		}
 		return copyFallbackUserspace(reader, writer, timer)

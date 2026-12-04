@@ -252,17 +252,33 @@ func (w *SequentialWriter) WriteMultiBuffer(mb MultiBuffer) error {
 	return err
 }
 
+type closeWriter interface {
+	CloseWrite() error
+}
+
+func halfCloseConnWriter(w io.Writer) (closeWriter, bool) {
+	if _, isConn := w.(net.Conn); !isConn {
+		return nil, false
+	}
+	cw, ok := w.(closeWriter)
+	return cw, ok
+}
+
 // statMultiBufferWriter delegates WriteMultiBuffer to an inner buf.Writer
-// while accounting written bytes to a *stat.CounterConnection's WriteCounter.
-// Embedding the original *stat.CounterConnection as io.Writer keeps single
-// Write calls (e.g. from BufferedWriter) accurately counted without double-counting.
+// while optionally accounting written bytes to a *stat.CounterConnection's
+// WriteCounter and preserving half-close semantics on net.Conn writers that
+// support CloseWrite().
+// Embedding the original io.Writer keeps single Write calls (e.g. from
+// BufferedWriter) accurately counted without double-counting, while hiding
+// net.Conn so repeated NewWriter calls remain idempotent.
 // Per buf.Writer's (error)-only WriteMultiBuffer signature, WriteCounter is
 // incremented only when err == nil; bytes written before a mid-batch failure
 // are not accounted.
 type statMultiBufferWriter struct {
 	io.Writer
-	writer  Writer
-	counter stats.Counter
+	writer      Writer
+	counter     stats.Counter
+	closeWriter closeWriter
 }
 
 func (w *statMultiBufferWriter) WriteMultiBuffer(mb MultiBuffer) error {
@@ -274,12 +290,19 @@ func (w *statMultiBufferWriter) WriteMultiBuffer(mb MultiBuffer) error {
 	return err
 }
 
-// Close implements common.Closable.
+// Close implements common.Closable. When wrapping a bidirectional net.Conn
+// that supports write half-close (e.g. *reality.Conn, *tls.Conn), Close
+// delegates to CloseWrite so the peer's read/uplink half stays open and
+// Linux does not emit a TCP RST on unread receive-queue bytes.
 func (w *statMultiBufferWriter) Close() error {
+	if w.closeWriter != nil {
+		return w.closeWriter.CloseWrite()
+	}
 	return common.Close(w.Writer)
 }
 
-// Interrupt implements common.Interruptible.
+// Interrupt implements common.Interruptible. Unlike Close, Interrupt aborts
+// the underlying connection immediately via Interrupt() or full Close().
 func (w *statMultiBufferWriter) Interrupt() {
 	if i, ok := w.Writer.(common.Interruptible); ok {
 		i.Interrupt()

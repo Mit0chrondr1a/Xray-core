@@ -62,6 +62,7 @@ func (s *Server) Network() []net.Network {
 
 // Process implements proxy.Inbound.
 func (s *Server) Process(ctx context.Context, network net.Network, conn stat.Connection, dispatcher routing.Dispatcher) error {
+	proxy.DisableRealityRecordCap(conn)
 	inbound := session.InboundFromContext(ctx)
 	inbound.Name = "socks"
 	inbound.CanSpliceCopy = 2

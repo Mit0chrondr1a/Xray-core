@@ -73,6 +73,9 @@ func (c *Conn) Write(b []byte) (int, error) {
 // by tcpConn.CloseWrite(), preventing crypto/tls from double-encrypting an
 // alert inside ApplicationData outside txMu.
 func (c *Conn) CloseWrite() error {
+	if c == nil {
+		return gonet.ErrClosed
+	}
 	if st := c.ktls.Load(); st != nil && st.Enabled {
 		return st.CloseWrite(c.suppressCloseNotify.Load())
 	}
@@ -95,6 +98,16 @@ func (c *Conn) CloseWrite() error {
 	}
 	if c.closed.Load() || c.Conn == nil {
 		return gonet.ErrClosed
+	}
+	if c.suppressCloseNotify.Load() {
+		raw := c.Conn.NetConn()
+		if tc, ok := UnwrapTCPConn(raw); ok {
+			return tc.CloseWrite()
+		}
+		if cw, ok := raw.(interface{ CloseWrite() error }); ok {
+			return cw.CloseWrite()
+		}
+		return nil
 	}
 	return c.Conn.CloseWrite()
 }
@@ -135,15 +148,14 @@ func (c *Conn) Close() error {
 	return c.Conn.Close()
 }
 
-// KTLSActive reports whether kernel TLS is active on this connection
-// (either TX or RX direction). Used by VLESS to exclude Vision flow on
-// kTLS connections.
+// KTLSActive reports whether full bidirectional kernel TLS is active on this
+// connection. Used by VLESS to exclude Vision flow on kTLS connections.
 func (c *Conn) KTLSActive() bool {
 	if c == nil {
 		return false
 	}
 	st := c.ktls.Load()
-	return st != nil && (st.TxReady || st.RxReady)
+	return st != nil && st.Enabled && st.TxReady && st.RxReady
 }
 
 // KTLSState returns the active *KTLSState pointer when kernel TLS is enabled,

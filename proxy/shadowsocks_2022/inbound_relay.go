@@ -18,6 +18,7 @@ import (
 	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/features/policy"
 	"github.com/xtls/xray-core/features/routing"
+	"github.com/xtls/xray-core/proxy"
 	"github.com/xtls/xray-core/transport/internet/stat"
 )
 
@@ -120,6 +121,7 @@ func (i *RelayInbound) Process(ctx context.Context, network net.Network, connect
 	inbound.CanSpliceCopy = 3
 
 	if network == net.Network_TCP {
+		proxy.DisableRealityRecordCap(connection)
 		return i.processTCP(ctx, connection, dispatcher)
 	}
 	return i.processUDP(ctx, connection, dispatcher)

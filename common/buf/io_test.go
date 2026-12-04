@@ -74,6 +74,26 @@ func (c *mockInterruptibleBatchConn) Interrupt() {
 	c.interruptCalls++
 }
 
+type mockHalfCloseBatchConn struct {
+	mockBatchConn
+	closeWriteCalls int
+	closeWriteErr   error
+}
+
+func (c *mockHalfCloseBatchConn) CloseWrite() error {
+	c.closeWriteCalls++
+	return c.closeWriteErr
+}
+
+type mockInterruptibleHalfCloseBatchConn struct {
+	mockHalfCloseBatchConn
+	interruptCalls int
+}
+
+func (c *mockInterruptibleHalfCloseBatchConn) Interrupt() {
+	c.interruptCalls++
+}
+
 func TestWriterCreation(t *testing.T) {
 	tcpServer := tcp.Server{}
 	dest, err := tcpServer.Start()
@@ -333,6 +353,160 @@ func TestStatMultiBufferWriterCloseAndInterruptSymmetry(t *testing.T) {
 				bw.Interrupt()
 				if inner.interruptCalls != 1 || inner.closeCalls != 0 {
 					t.Fatalf("got interrupt=%d close=%d, want interrupt=1 close=0", inner.interruptCalls, inner.closeCalls)
+				}
+				if inner.writtenBuf.Len() != 0 {
+					t.Fatalf("expected buffered bytes not flushed, got %q", inner.writtenBuf.String())
+				}
+				if counter != nil && counter.Value() != 0 {
+					t.Fatalf("counter = %d, want 0", counter.Value())
+				}
+			})
+		})
+	}
+}
+
+func TestNewWriterHalfCloseBatchConn(t *testing.T) {
+	modes := []struct {
+		name string
+		wrap func(inner stat.Connection) (io.Writer, *mockStatCounter)
+	}{
+		{
+			name: "direct_stats_off",
+			wrap: func(inner stat.Connection) (io.Writer, *mockStatCounter) {
+				return inner, nil
+			},
+		},
+		{
+			name: "stats_counter_nil",
+			wrap: func(inner stat.Connection) (io.Writer, *mockStatCounter) {
+				return &stat.CounterConnection{Connection: inner}, nil
+			},
+		},
+		{
+			name: "stats_counter_active",
+			wrap: func(inner stat.Connection) (io.Writer, *mockStatCounter) {
+				c := &mockStatCounter{}
+				return &stat.CounterConnection{Connection: inner, WriteCounter: c}, c
+			},
+		},
+	}
+
+	for _, mode := range modes {
+		t.Run(mode.name, func(t *testing.T) {
+			t.Run("Close calls CloseWrite not Close and preserves batching/idempotency", func(t *testing.T) {
+				wantErr := errors.New("close_write failed")
+				inner := &mockHalfCloseBatchConn{closeWriteErr: wantErr}
+				raw, counter := mode.wrap(inner)
+				w := NewWriter(raw)
+
+				// Idempotent reuse check
+				if reused := NewWriter(w.(io.Writer)); reused != w {
+					t.Fatal("expected NewWriter to reuse half-close wrapper")
+				}
+
+				b1 := New()
+				b1.WriteString("hello ")
+				b2 := New()
+				b2.WriteString("ktls")
+				if err := w.WriteMultiBuffer(MultiBuffer{b1, b2}); err != nil {
+					t.Fatalf("WriteMultiBuffer failed: %v", err)
+				}
+				if inner.multiCalls != 1 || inner.writeCalls != 0 {
+					t.Fatalf("got multi=%d write=%d, want multi=1 write=0", inner.multiCalls, inner.writeCalls)
+				}
+				if inner.writtenBuf.String() != "hello ktls" {
+					t.Fatalf("written = %q, want %q", inner.writtenBuf.String(), "hello ktls")
+				}
+				if counter != nil && counter.Value() != 10 {
+					t.Fatalf("counter = %d, want 10", counter.Value())
+				}
+
+				if err := common.Close(w); !errors.Is(err, wantErr) {
+					t.Fatalf("common.Close error = %v, want %v", err, wantErr)
+				}
+				if inner.closeWriteCalls != 1 || inner.closeCalls != 0 {
+					t.Fatalf("got closeWrite=%d close=%d, want closeWrite=1 close=0", inner.closeWriteCalls, inner.closeCalls)
+				}
+			})
+
+			t.Run("Interrupt calls full Close on non-Interruptible half-close conn", func(t *testing.T) {
+				inner := &mockHalfCloseBatchConn{}
+				raw, _ := mode.wrap(inner)
+				w := NewWriter(raw)
+
+				_ = common.Interrupt(w)
+				if inner.closeCalls != 1 || inner.closeWriteCalls != 0 {
+					t.Fatalf("got close=%d closeWrite=%d, want close=1 closeWrite=0", inner.closeCalls, inner.closeWriteCalls)
+				}
+			})
+
+			t.Run("Interrupt calls Interrupt on Interruptible half-close conn", func(t *testing.T) {
+				inner := &mockInterruptibleHalfCloseBatchConn{}
+				raw, _ := mode.wrap(inner)
+				w := NewWriter(raw)
+
+				if err := common.Interrupt(w); err != nil {
+					t.Fatalf("common.Interrupt error = %v, want nil", err)
+				}
+				if inner.interruptCalls != 1 || inner.closeCalls != 0 || inner.closeWriteCalls != 0 {
+					t.Fatalf("got interrupt=%d close=%d closeWrite=%d, want 1/0/0", inner.interruptCalls, inner.closeCalls, inner.closeWriteCalls)
+				}
+			})
+
+			t.Run("BufferedWriter.Close flushes counts and calls CloseWrite not Close", func(t *testing.T) {
+				wantErr := errors.New("buffered close_write err")
+				inner := &mockHalfCloseBatchConn{closeWriteErr: wantErr}
+				raw, counter := mode.wrap(inner)
+				bw := NewBufferedWriter(NewWriter(raw))
+
+				if _, err := bw.Write([]byte("pending")); err != nil {
+					t.Fatalf("bw.Write failed: %v", err)
+				}
+				if err := bw.Close(); !errors.Is(err, wantErr) {
+					t.Fatalf("bw.Close error = %v, want %v", err, wantErr)
+				}
+				if inner.writtenBuf.String() != "pending" {
+					t.Fatalf("flushed = %q, want %q", inner.writtenBuf.String(), "pending")
+				}
+				if inner.closeWriteCalls != 1 || inner.closeCalls != 0 {
+					t.Fatalf("got closeWrite=%d close=%d, want closeWrite=1 close=0", inner.closeWriteCalls, inner.closeCalls)
+				}
+				if counter != nil && counter.Value() != 7 {
+					t.Fatalf("counter = %d, want 7 (no double-count)", counter.Value())
+				}
+			})
+
+			t.Run("BufferedWriter.Interrupt drops buffer and calls full Close", func(t *testing.T) {
+				inner := &mockHalfCloseBatchConn{}
+				raw, counter := mode.wrap(inner)
+				bw := NewBufferedWriter(NewWriter(raw))
+
+				if _, err := bw.Write([]byte("drop-me")); err != nil {
+					t.Fatalf("bw.Write failed: %v", err)
+				}
+				bw.Interrupt()
+				if inner.closeCalls != 1 || inner.closeWriteCalls != 0 {
+					t.Fatalf("got close=%d closeWrite=%d, want close=1 closeWrite=0", inner.closeCalls, inner.closeWriteCalls)
+				}
+				if inner.writtenBuf.Len() != 0 {
+					t.Fatalf("expected buffered bytes not flushed, got %q", inner.writtenBuf.String())
+				}
+				if counter != nil && counter.Value() != 0 {
+					t.Fatalf("counter = %d, want 0", counter.Value())
+				}
+			})
+
+			t.Run("BufferedWriter.Interrupt delegates to Interrupt on Interruptible half-close conn", func(t *testing.T) {
+				inner := &mockInterruptibleHalfCloseBatchConn{}
+				raw, counter := mode.wrap(inner)
+				bw := NewBufferedWriter(NewWriter(raw))
+
+				if _, err := bw.Write([]byte("drop-me")); err != nil {
+					t.Fatalf("bw.Write failed: %v", err)
+				}
+				bw.Interrupt()
+				if inner.interruptCalls != 1 || inner.closeCalls != 0 || inner.closeWriteCalls != 0 {
+					t.Fatalf("got interrupt=%d close=%d closeWrite=%d, want 1/0/0", inner.interruptCalls, inner.closeCalls, inner.closeWriteCalls)
 				}
 				if inner.writtenBuf.Len() != 0 {
 					t.Fatalf("expected buffered bytes not flushed, got %q", inner.writtenBuf.String())

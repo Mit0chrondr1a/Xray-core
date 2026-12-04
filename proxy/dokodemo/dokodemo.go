@@ -16,6 +16,7 @@ import (
 	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/features/policy"
 	"github.com/xtls/xray-core/features/routing"
+	"github.com/xtls/xray-core/proxy"
 	"github.com/xtls/xray-core/transport"
 	"github.com/xtls/xray-core/transport/internet/stat"
 	"github.com/xtls/xray-core/transport/internet/tls"
@@ -71,6 +72,7 @@ func (d *DokodemoDoor) policy() policy.Session {
 
 // Process implements proxy.Inbound.
 func (d *DokodemoDoor) Process(ctx context.Context, network net.Network, conn stat.Connection, dispatcher routing.Dispatcher) error {
+	proxy.DisableRealityRecordCap(conn)
 	errors.LogDebug(ctx, "processing connection from: ", conn.RemoteAddr())
 	// forward to TCP if from UNIX
 	if network == net.Network_UNIX {

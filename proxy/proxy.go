@@ -698,12 +698,30 @@ func SuppressOuterCloseNotify(conn net.Conn) {
 	}
 }
 
+// DisableRealityRecordCap disarms REALITY record-boundary read capping and
+// scrubs captured handshake secrets for inbounds that do not promote REALITY
+// connections to kTLS.
+func DisableRealityRecordCap(conn net.Conn) {
+	if sc, ok := conn.(*stat.CounterConnection); ok {
+		if sc == nil {
+			return
+		}
+		conn = sc.Connection
+	}
+	if rc, ok := conn.(*reality.Conn); ok && rc != nil {
+		rc.DisableRecordCap()
+	}
+}
+
 // UnwrapRawConn support unwrap encryption, stats, mask wrappers, tls, utls, reality, proxyproto, uds-wrapper conn and get raw tcp/uds conn from it
 func UnwrapRawConn(conn net.Conn) (net.Conn, stats.Counter, stats.Counter) {
 	var readCounter, writerCounter stats.Counter
 	if conn != nil {
 		isEncryption := false
 		if commonConn, ok := conn.(*encryption.CommonConn); ok {
+			if commonConn == nil {
+				return commonConn, nil, nil
+			}
 			conn = commonConn.Conn
 			isEncryption = true
 		}
@@ -711,6 +729,9 @@ func UnwrapRawConn(conn net.Conn) (net.Conn, stats.Counter, stats.Counter) {
 			return xorConn, nil, nil // full-random xorConn should not be penetrated
 		}
 		if statConn, ok := conn.(*stat.CounterConnection); ok {
+			if statConn == nil {
+				return statConn, nil, nil
+			}
 			conn = statConn.Connection
 			readCounter = statConn.ReadCounter
 			writerCounter = statConn.WriteCounter
@@ -718,18 +739,24 @@ func UnwrapRawConn(conn net.Conn) (net.Conn, stats.Counter, stats.Counter) {
 
 		if !isEncryption { // avoids double penetration
 			if xc, ok := conn.(*tls.Conn); ok {
-				if xc.KTLSActive() {
+				if xc == nil || xc.Conn == nil || xc.KTLSActive() {
 					return xc, readCounter, writerCounter
 				}
 				conn = xc.NetConn()
 			} else if utlsConn, ok := conn.(*tls.UConn); ok {
+				if utlsConn == nil || utlsConn.UConn == nil {
+					return utlsConn, readCounter, writerCounter
+				}
 				conn = utlsConn.NetConn()
 			} else if realityConn, ok := conn.(*reality.Conn); ok {
-				if realityConn.KTLSActive() {
+				if realityConn == nil || realityConn.Conn == nil || realityConn.KTLSActive() {
 					return realityConn, readCounter, writerCounter
 				}
 				conn = realityConn.NetConn()
 			} else if realityUConn, ok := conn.(*reality.UConn); ok {
+				if realityUConn == nil || realityUConn.UConn == nil {
+					return realityUConn, readCounter, writerCounter
+				}
 				conn = realityUConn.NetConn()
 			}
 		}
@@ -737,11 +764,11 @@ func UnwrapRawConn(conn net.Conn) (net.Conn, stats.Counter, stats.Counter) {
 		conn = reality.UnwrapRecordCapConn(conn)
 		conn = finalmask.UnwrapTcpMask(conn)
 
-		if pc, ok := conn.(*proxyproto.Conn); ok {
+		if pc, ok := conn.(*proxyproto.Conn); ok && pc != nil {
 			conn = pc.Raw()
 			// 8192 > 4096, there is no need to process pc's bufReader
 		}
-		if uc, ok := conn.(*internet.UnixConnWrapper); ok {
+		if uc, ok := conn.(*internet.UnixConnWrapper); ok && uc != nil {
 			conn = uc.UnixConn
 		}
 	}

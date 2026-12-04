@@ -15,6 +15,7 @@ import (
 	"math/big"
 	"net"
 	"reflect"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -314,7 +315,72 @@ func TestUnwrapRawConnNil(t *testing.T) {
 	}
 }
 
+func TestUnwrapRawConnTypedNilAndZeroValueSafety(t *testing.T) {
+	var (
+		nilReality     *reality.Conn
+		nilRealityU    *reality.UConn
+		nilTLS         *tls.Conn
+		nilTLSU        *tls.UConn
+		nilStat        *stat.CounterConnection
+		nilProxyProto  *proxyproto.Conn
+		zeroReality    = &reality.Conn{}
+		zeroRealityU   = &reality.UConn{}
+		zeroTLS        = &tls.Conn{}
+		zeroTLSU       = &tls.UConn{}
+	)
+
+	cases := []struct {
+		name string
+		conn net.Conn
+	}{
+		{name: "typed_nil_reality", conn: nilReality},
+		{name: "typed_nil_reality_uconn", conn: nilRealityU},
+		{name: "typed_nil_tls", conn: nilTLS},
+		{name: "typed_nil_tls_uconn", conn: nilTLSU},
+		{name: "typed_nil_stat", conn: nilStat},
+		{name: "typed_nil_proxyproto", conn: nilProxyProto},
+		{name: "zero_reality", conn: zeroReality},
+		{name: "zero_reality_uconn", conn: zeroRealityU},
+		{name: "zero_tls", conn: zeroTLS},
+		{name: "zero_tls_uconn", conn: zeroTLSU},
+		{name: "stat_wrapping_typed_nil_reality", conn: &stat.CounterConnection{Connection: nilReality}},
+		{name: "stat_wrapping_typed_nil_tls", conn: &stat.CounterConnection{Connection: nilTLS}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, _, _ := UnwrapRawConn(tc.conn)
+			if _, isTCP := got.(*net.TCPConn); isTCP {
+				t.Fatalf("UnwrapRawConn(%s) unexpectedly returned *net.TCPConn", tc.name)
+			}
+		})
+	}
+}
+
+func TestDisableRealityRecordCapSafety(t *testing.T) {
+	var (
+		nilReality *reality.Conn
+		nilStat    *stat.CounterConnection
+	)
+	DisableRealityRecordCap(nil)
+	DisableRealityRecordCap(nilReality)
+	DisableRealityRecordCap(nilStat)
+	DisableRealityRecordCap(&stat.CounterConnection{Connection: nilReality})
+	DisableRealityRecordCap(&stat.CounterConnection{Connection: &reality.Conn{}})
+	DisableRealityRecordCap(testEOFConn{})
+}
+
+type unitTestCounter struct {
+	v atomic.Int64
+}
+
+func (c *unitTestCounter) Value() int64    { return c.v.Load() }
+func (c *unitTestCounter) Set(v int64) int64 { return c.v.Swap(v) }
+func (c *unitTestCounter) Add(v int64) int64 { return c.v.Add(v) }
+
 func TestUnwrapRawConnRealityPeelsRecordCapAndProxyProto(t *testing.T) {
+	t.Cleanup(reality.OverrideKTLSSupportedForTest(func() bool { return true }))
+
 	priv, _ := base64.RawURLEncoding.DecodeString("aGSYystUbf59_9_6LKRxD27rmSW_-2_nyd9YG_Gwbks")
 	pub, _ := base64.RawURLEncoding.DecodeString("E59WjnvZcQMu7tR7_BgyhycuEdBS-CtKxfImRCdAvFM")
 	shortID := make([]byte, 8)
@@ -375,7 +441,7 @@ func TestUnwrapRawConnRealityPeelsRecordCapAndProxyProto(t *testing.T) {
 		}
 	}()
 
-	handshakeReality := func(st *testing.T, wrapProxyProto bool) (*reality.Conn, net.Conn, func()) {
+	handshakeReality := func(st *testing.T, wrapProxyProto bool) (*reality.Conn, net.Conn, net.Conn, func()) {
 		st.Helper()
 		cli, srv := mustTCPPair(st)
 		deadline := time.Now().Add(5 * time.Second)
@@ -432,14 +498,19 @@ func TestUnwrapRawConnRealityPeelsRecordCapAndProxyProto(t *testing.T) {
 			st.Fatalf("reality.Server failed: %v", sr.err)
 		}
 		rc := sr.c.(*reality.Conn)
-		return rc, srv, func() {
+		if runtime.GOOS == "linux" && reality.UnwrapRecordCapConn(rc.NetConn()) == rc.NetConn() {
+			_ = uConn.Close()
+			_ = rc.Close()
+			st.Fatal("expected rc.NetConn() to be wrapped by recordCapConn on Linux")
+		}
+		return rc, srv, cli, func() {
 			_ = uConn.Close()
 			_ = rc.Close()
 		}
 	}
 
 	t.Run("tcp_recordCapConn_unwraps_to_TCPConn", func(t *testing.T) {
-		rc, srvTCP, cleanup := handshakeReality(t, false)
+		rc, srvTCP, _, cleanup := handshakeReality(t, false)
 		defer cleanup()
 
 		wrapped := &stat.CounterConnection{Connection: rc}
@@ -449,8 +520,38 @@ func TestUnwrapRawConnRealityPeelsRecordCapAndProxyProto(t *testing.T) {
 		}
 	})
 
+	t.Run("disable_record_cap_helper_disarms_active_conn", func(t *testing.T) {
+		rc, _, _, cleanup := handshakeReality(t, false)
+		defer cleanup()
+
+		capField, ok := reflect.TypeOf(rc).Elem().FieldByName("recordCap")
+		if !ok {
+			t.Fatal("reality.Conn missing recordCap field")
+		}
+		capPtr := *(*unsafe.Pointer)(unsafe.Add(unsafe.Pointer(rc), capField.Offset))
+		if runtime.GOOS == "linux" {
+			if capPtr == nil {
+				t.Fatal("expected non-nil recordCap on Linux")
+			}
+			stateField, ok := capField.Type.Elem().FieldByName("state")
+			if !ok {
+				t.Fatal("recordCapConn missing state field")
+			}
+			statePtr := (*atomic.Int32)(unsafe.Add(capPtr, stateField.Offset))
+			if statePtr.Load() != 1 {
+				t.Fatalf("expected capStateActive (1) before DisableRealityRecordCap, got %d", statePtr.Load())
+			}
+			DisableRealityRecordCap(&stat.CounterConnection{Connection: rc})
+			if statePtr.Load() != 2 {
+				t.Fatalf("expected capStateDisabled (2) after DisableRealityRecordCap, got %d", statePtr.Load())
+			}
+		} else {
+			DisableRealityRecordCap(&stat.CounterConnection{Connection: rc})
+		}
+	})
+
 	t.Run("proxyproto_recordCapConn_unwraps_to_TCPConn", func(t *testing.T) {
-		rc, srvTCP, cleanup := handshakeReality(t, true)
+		rc, srvTCP, _, cleanup := handshakeReality(t, true)
 		defer cleanup()
 
 		unwrapped, _, _ := UnwrapRawConn(rc)
@@ -460,7 +561,7 @@ func TestUnwrapRawConnRealityPeelsRecordCapAndProxyProto(t *testing.T) {
 	})
 
 	t.Run("promoted_ktls_returns_realityConn", func(t *testing.T) {
-		rc, _, cleanup := handshakeReality(t, false)
+		rc, _, _, cleanup := handshakeReality(t, false)
 		defer cleanup()
 
 		f, ok := reflect.TypeOf(rc).Elem().FieldByName("ktls")
@@ -477,6 +578,123 @@ func TestUnwrapRawConnRealityPeelsRecordCapAndProxyProto(t *testing.T) {
 			t.Fatalf("UnwrapRawConn with KTLSActive = %T (%p), want *reality.Conn (%p)", unwrapped, unwrapped, rc)
 		}
 	})
+
+	for _, wrapPP := range []bool{false, true} {
+		name := "vision_post_cmd2_raw_splice_tcp"
+		if wrapPP {
+			name = "vision_post_cmd2_raw_splice_proxyproto"
+		}
+		t.Run(name, func(t *testing.T) {
+			rc, srvTCP, cliTCP, cleanup := handshakeReality(t, wrapPP)
+			defer cleanup()
+
+			// Vision path always disarms recordCapConn and never enables kTLS.
+			rc.DisableRecordCap()
+			if rc.KTLSActive() {
+				t.Fatal("Vision path must never have KTLSActive == true")
+			}
+
+			upWriter, upReader := mustTCPPair(t)
+			defer upWriter.Close()
+			defer upReader.Close()
+			deadline := time.Now().Add(5 * time.Second)
+			_ = upWriter.SetDeadline(deadline)
+			_ = upReader.SetDeadline(deadline)
+
+			inWriteCounter := &unitTestCounter{}
+			outReadCounter := &unitTestCounter{}
+			userDownCounter := &unitTestCounter{}
+
+			inboundWrapped := &stat.CounterConnection{
+				Connection:   rc,
+				WriteCounter: inWriteCounter,
+			}
+			outboundWrapped := &stat.CounterConnection{
+				Connection:  upReader,
+				ReadCounter: outReadCounter,
+			}
+
+			ts := NewTrafficState(nil)
+			ts.Inbound.IsPadding = false
+			ts.Inbound.DownlinkWriterDirectCopy = true
+
+			inbound := &session.Inbound{
+				CanSpliceCopy: 2,
+				Conn:          inboundWrapped,
+			}
+			ctx := session.ContextWithInbound(context.Background(), inbound)
+			ctx = session.ContextWithOutbounds(ctx, []*session.Outbound{{CanSpliceCopy: 1}})
+
+			vw := NewVisionWriter(buf.NewWriter(inboundWrapped), ts, false, ctx, inboundWrapped, nil, nil)
+			statWriter := &dispatcher.SizeStatWriter{
+				Counter: userDownCounter,
+				Writer:  vw,
+			}
+
+			firstChunk := []byte("VISION-CMD2-DIRECT-COMMIT-")
+			splicedChunk := bytes.Repeat([]byte("S"), 64*1024)
+			want := append(append([]byte(nil), firstChunk...), splicedChunk...)
+
+			// Write firstChunk to trigger VisionWriter switch -> CanSpliceCopy=1,
+			// then after a brief flush send splicedChunk so CopyRawConnIfExist
+			// hands the bulk transfer to tc.ReadFrom(readerConn) splice(2).
+			sendErrCh := make(chan error, 1)
+			go func() {
+				if _, err := upWriter.Write(firstChunk); err != nil {
+					sendErrCh <- err
+					return
+				}
+				time.Sleep(25 * time.Millisecond)
+				if _, err := upWriter.Write(splicedChunk); err != nil {
+					sendErrCh <- err
+					return
+				}
+				sendErrCh <- upWriter.CloseWrite()
+			}()
+
+			got := make([]byte, len(want))
+			readErrCh := make(chan error, 1)
+			go func() {
+				_, err := io.ReadFull(cliTCP, got)
+				readErrCh <- err
+			}()
+
+			beforeSplice := VisionGoTLSLaneSpliceFlows()
+			if err := CopyRawConnIfExist(ctx, outboundWrapped, inboundWrapped, statWriter, nil, nil); err != nil {
+				t.Fatalf("CopyRawConnIfExist() error = %v", err)
+			}
+			if err := <-sendErrCh; err != nil {
+				t.Fatalf("upstream write error = %v", err)
+			}
+			if err := <-readErrCh; err != nil {
+				t.Fatalf("raw client TCP ReadFull error = %v", err)
+			}
+			if !bytes.Equal(got, want) {
+				t.Fatalf("raw spliced bytes mismatch (len=%d, want=%d)", len(got), len(want))
+			}
+			if inbound.CanSpliceCopy != 1 {
+				t.Fatalf("inbound.CanSpliceCopy = %d, want 1", inbound.CanSpliceCopy)
+			}
+			if runtime.GOOS == "linux" {
+				if delta := VisionGoTLSLaneSpliceFlows() - beforeSplice; delta != 1 {
+					t.Fatalf("VisionGoTLSLaneSpliceFlows delta = %d, want 1", delta)
+				}
+			}
+			if outReadCounter.Value() != int64(len(want)) {
+				t.Fatalf("outbound read counter = %d, want %d", outReadCounter.Value(), len(want))
+			}
+			if inWriteCounter.Value() != int64(len(want)) {
+				t.Fatalf("inbound write counter = %d, want %d", inWriteCounter.Value(), len(want))
+			}
+			if userDownCounter.Value() != int64(len(want)) {
+				t.Fatalf("user downlink counter = %d, want %d", userDownCounter.Value(), len(want))
+			}
+			// Double-check UnwrapRawConn resolved directly to the raw *net.TCPConn.
+			if raw, _, _ := UnwrapRawConn(inboundWrapped); raw != srvTCP {
+				t.Fatalf("UnwrapRawConn = %T (%p), want %p", raw, raw, srvTCP)
+			}
+		})
+	}
 }
 
 // --- VisionWriter / VisionReader CanSpliceCopy transitions ---

@@ -81,15 +81,19 @@ type KTLSKeyUpdateHandler struct {
 	closed           atomic.Bool
 	zeroOnce         sync.Once
 	txBroken         atomic.Bool
+	txHalfClosed     atomic.Bool
 	rxBroken         atomic.Bool
 	socketClosed     atomic.Bool
 	writeRecords     atomic.Uint64
 	rotationFailures atomic.Uint32
+	txReconcileOps   uint64 // guarded by txMu
+	txReconcileBytes int64  // guarded by txMu
 
 	// Injectable hooks for deterministic unit testing.
 	recvRecordFn    func(buf []byte) (recordType byte, n int, err error)
 	sendRecordFn    func(recordType byte, data []byte) (wireSent bool, err error)
 	setCryptoInfoFn func(direction int, version uint16, cipherSuite uint16, key, iv, seq []byte) error
+	getTXRecSeqFn   func() (uint64, error)
 	nowFn           func() time.Time
 }
 
@@ -309,6 +313,12 @@ func (h *KTLSKeyUpdateHandler) handleControlRecordLocked(dst []byte) (int, error
 						h.txMu.Unlock()
 						return 0, net.ErrClosed
 					}
+					if h.txHalfClosed.Load() {
+						// RFC 8446 §4.6.3 / §6.1: after sending close_notify no further
+						// records may be sent; skip KeyUpdate(0) and keep RX open.
+						h.txMu.Unlock()
+						return 0, nil
+					}
 					_, err := h.rotateTXLocked()
 					if err != nil {
 						// RFC 8446 §4.6.3 requires sending KeyUpdate(0) before further TX data.
@@ -439,6 +449,9 @@ func (h *KTLSKeyUpdateHandler) rotateTXLocked() (wireSent bool, err error) {
 	old := h.txSecret
 	h.txSecret = newTxSecret
 	zeroBytes(old)
+	h.writeRecords.Store(0)
+	h.txReconcileOps = 0
+	h.txReconcileBytes = 0
 	return true, nil
 }
 
@@ -450,7 +463,7 @@ func (h *KTLSKeyUpdateHandler) InitiateUpdate() error {
 	}
 	h.txMu.Lock()
 	defer h.txMu.Unlock()
-	if h.closed.Load() || h.txBroken.Load() {
+	if h.closed.Load() || h.txBroken.Load() || h.txHalfClosed.Load() {
 		return fmt.Errorf("ktls: handler closed")
 	}
 	_, err := h.rotateTXLocked()
