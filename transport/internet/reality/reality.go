@@ -158,6 +158,18 @@ func (c *Conn) KTLSActive() bool {
 	return st != nil && (st.TxReady || st.RxReady)
 }
 
+// KTLSState returns the active *tls.KTLSState pointer when kernel TLS is enabled,
+// or nil otherwise.
+func (c *Conn) KTLSState() *tls.KTLSState {
+	if c == nil {
+		return nil
+	}
+	if st := c.ktls.Load(); st != nil && st.Enabled {
+		return st
+	}
+	return nil
+}
+
 // DisableRecordCap disarms record-boundary read capping and scrubs captured keys.
 func (c *Conn) DisableRecordCap() {
 	if c == nil {

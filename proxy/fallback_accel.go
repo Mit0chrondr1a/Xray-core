@@ -3,14 +3,31 @@ package proxy
 import (
 	"context"
 	gonet "net"
+	"os"
+	"strings"
+	"sync/atomic"
 
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/common/signal"
 )
 
-var copyRawConnIfExistFn = CopyRawConnIfExist
-var fallbackRawHandoffEligibleFn = fallbackRawHandoffEligible
+var (
+	copyRawConnIfExistFn       = CopyRawConnIfExist
+	fallbackRawHandoffEligibleFn = fallbackRawHandoffEligible
+	fallbackKTLSSpliceFlows    atomic.Uint64
+)
+
+// FallbackKTLSSpliceFlows returns how many fallback response legs have entered
+// the bounded kTLS TX splice(2) path since process start.
+func FallbackKTLSSpliceFlows() uint64 {
+	return fallbackKTLSSpliceFlows.Load()
+}
+
+func fallbackSpliceDisabled() bool {
+	v := strings.TrimSpace(os.Getenv("XRAY_FALLBACK_SPLICE"))
+	return v == "0" || strings.EqualFold(v, "false") || strings.EqualFold(v, "off")
+}
 
 func fallbackRawHandoffEligible(conn gonet.Conn) bool {
 	return directRawTCPConn(conn, 0)
@@ -76,9 +93,13 @@ func CopyFallbackRequest(ctx context.Context, clientConn, backendConn gonet.Conn
 	return copyRawConnIfExistFn(copyCtx, clientConn, backendConn, writer, timer, nil)
 }
 
-// CopyFallbackResponse hands the steady-state fallback response leg to the
-// shared raw-copy pipeline when the client and backend transports are eligible.
+// CopyFallbackResponse hands the steady-state fallback response leg to either
+// bounded kTLS TX splice(2) (for kTLS-promoted TLS/REALITY clients) or the
+// shared raw-copy pipeline when eligible, falling back to userspace otherwise.
 func CopyFallbackResponse(ctx context.Context, backendConn, clientConn gonet.Conn, reader buf.Reader, writer buf.Writer, timer *signal.ActivityTimer) error {
+	if handled, err := tryCopyFallbackResponseKTLSSplice(ctx, backendConn, clientConn, reader, writer, timer); handled {
+		return err
+	}
 	copyCtx, rawEligible := fallbackRawCopyContext(ctx, clientConn, backendConn)
 	if !rawEligible {
 		if reader == nil {

@@ -583,8 +583,8 @@ func TestRecordCapConn_NonTCPAndUnwrap(t *testing.T) {
 func TestRealityConn_KTLSLifecycle(t *testing.T) {
 	t.Run("nil_and_zero_value_safety", func(t *testing.T) {
 		var nilConn *Conn
-		if nilConn.KTLSActive() {
-			t.Fatal("nil KTLSActive must be false")
+		if nilConn.KTLSActive() || nilConn.KTLSState() != nil {
+			t.Fatal("nil KTLSActive must be false and KTLSState nil")
 		}
 		nilConn.DisableRecordCap()
 		if err := nilConn.EnableKTLS(); err != nil {
@@ -598,8 +598,8 @@ func TestRealityConn_KTLSLifecycle(t *testing.T) {
 		}
 
 		zero := &Conn{}
-		if zero.KTLSActive() {
-			t.Fatal("zero KTLSActive must be false")
+		if zero.KTLSActive() || zero.KTLSState() != nil {
+			t.Fatal("zero KTLSActive must be false and KTLSState nil")
 		}
 		zero.DisableRecordCap()
 		if err := zero.EnableKTLS(); err != nil {
@@ -627,8 +627,8 @@ func TestRealityConn_KTLSLifecycle(t *testing.T) {
 			return &tls.KTLSState{Enabled: true, TxReady: true, RxReady: true}, nil
 		}
 		st1, err := c.enableKTLSWith(fn)
-		if err != nil || st1 == nil || !c.KTLSActive() {
-			t.Fatalf("first enableKTLSWith = (%v, %v), active=%v", st1, err, c.KTLSActive())
+		if err != nil || st1 == nil || !c.KTLSActive() || c.KTLSState() != st1 {
+			t.Fatalf("first enableKTLSWith = (%v, %v), active=%v, state=%p", st1, err, c.KTLSActive(), c.KTLSState())
 		}
 		if capConn.IsCapped() {
 			t.Fatal("expected recordCapConn to be disarmed after promotion")

@@ -3,10 +3,12 @@
 package tls
 
 import (
+	"bytes"
 	"encoding/hex"
 	"errors"
 	"io"
 	"net"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -300,6 +302,153 @@ func TestKTLSStateWithTXLock_SerializationAndAccounting(t *testing.T) {
 		return 0, nil
 	}); !errors.Is(err, net.ErrClosed) || called {
 		t.Fatalf("expected net.ErrClosed and fn skipped, got err=%v called=%v", err, called)
+	}
+}
+
+func TestKTLSState_UDSSpliceInterleavedWithControlRecords(t *testing.T) {
+	var nilConn *Conn
+	if nilConn.KTLSState() != nil {
+		t.Fatal("expected nil KTLSState on nil *Conn")
+	}
+	unpromoted := &Conn{}
+	if unpromoted.KTLSState() != nil {
+		t.Fatal("expected nil KTLSState on unpromoted *Conn")
+	}
+
+	st, peer, h, closes := newTestKTLSState(t)
+	promoted := &Conn{}
+	promoted.ktls.Store(st)
+	if promoted.KTLSState() != st {
+		t.Fatalf("promoted.KTLSState() = %p, want %p", promoted.KTLSState(), st)
+	}
+
+	// Create AF_UNIX stream pair for kernel splice -> st.tcpConn.
+	sockPath := filepath.Join(t.TempDir(), "ktls-ctrl.sock")
+	addr := &net.UnixAddr{Name: sockPath, Net: "unix"}
+	ln, err := net.ListenUnix("unix", addr)
+	if err != nil {
+		t.Fatalf("ListenUnix: %v", err)
+	}
+	defer ln.Close()
+
+	srvCh := make(chan *net.UnixConn, 1)
+	go func() {
+		c, _ := ln.AcceptUnix()
+		srvCh <- c
+	}()
+	udsCli, err := net.DialUnix("unix", nil, addr)
+	if err != nil {
+		t.Fatalf("DialUnix: %v", err)
+	}
+	defer udsCli.Close()
+	udsSrv := <-srvCh
+	if udsSrv == nil {
+		t.Fatal("AcceptUnix returned nil")
+	}
+	defer udsSrv.Close()
+
+	var kuRespCount atomic.Int32
+	var setTXCount atomic.Int32
+	h.sendRecordFn = func(recordType byte, data []byte) (bool, error) {
+		if h.txMu.TryLock() {
+			h.txMu.Unlock()
+			t.Error("txMu must be held when sending KeyUpdate response")
+		}
+		if recordType == recordTypeHandshake && len(data) == 5 && data[0] == typeKeyUpdate {
+			kuRespCount.Add(1)
+		}
+		return true, nil
+	}
+	h.setCryptoInfoFn = func(dir int, ver, suite uint16, key, iv, seq []byte) error {
+		if dir == TLS_TX {
+			setTXCount.Add(1)
+		}
+		return nil
+	}
+
+	// 1. Splice chunk 1 from UDS into kTLS TCPConn under WithTXLock.
+	chunk1 := bytes.Repeat([]byte("A"), 8192)
+	if _, err := udsCli.Write(chunk1); err != nil {
+		t.Fatalf("udsCli.Write chunk1: %v", err)
+	}
+	n1, err := st.WithTXLock(func(tc *net.TCPConn) (int64, error) {
+		return tc.ReadFrom(&io.LimitedReader{R: udsSrv, N: int64(len(chunk1))})
+	})
+	if err != nil || n1 != int64(len(chunk1)) {
+		t.Fatalf("splice chunk1 = (%d, %v), want %d", n1, err, len(chunk1))
+	}
+
+	// 2. Interleave RX control records: NewSessionTicket, KeyUpdate(update_requested=1), close_notify.
+	ctrlMsgs := []struct {
+		recType byte
+		data    []byte
+	}{
+		{recordTypeHandshake, []byte{typeNewSessionTicket, 0, 0, 4, 1, 2, 3, 4}},
+		{recordTypeHandshake, []byte{typeKeyUpdate, 0, 0, 1, 1}},
+		{recordTypeAlert, []byte{alertLevelWarning, alertCloseNotify}},
+	}
+	msgIdx := 0
+	h.recvRecordFn = func(dst []byte) (byte, int, error) {
+		m := ctrlMsgs[msgIdx]
+		msgIdx++
+		copy(dst, m.data)
+		return m.recType, len(m.data), nil
+	}
+
+	// Pump NewSessionTicket + KeyUpdate(update_requested=1) -> EIO -> app data read.
+	calls := 0
+	nRead, rerr := st.readWith(make([]byte, 32), func(b []byte) (int, error) {
+		calls++
+		if calls <= 2 {
+			return 0, unix.EIO
+		}
+		copy(b, []byte("rx-ok"))
+		return 5, nil
+	})
+	if rerr != nil || nRead != 5 {
+		t.Fatalf("readWith after NST + KeyUpdate = (%d, %v)", nRead, rerr)
+	}
+	if kuRespCount.Load() != 1 || setTXCount.Load() != 1 {
+		t.Fatalf("expected 1 KeyUpdate TX response and 1 TX crypto update, got ku=%d tx=%d", kuRespCount.Load(), setTXCount.Load())
+	}
+
+	// 3. Second UDS splice succeeds seamlessly after KeyUpdate.
+	chunk2 := bytes.Repeat([]byte("B"), 4096)
+	if _, err := udsCli.Write(chunk2); err != nil {
+		t.Fatalf("udsCli.Write chunk2: %v", err)
+	}
+	_ = udsCli.CloseWrite()
+	n2, err := st.WithTXLock(func(tc *net.TCPConn) (int64, error) {
+		return tc.ReadFrom(&io.LimitedReader{R: udsSrv, N: int64(len(chunk2))})
+	})
+	if err != nil || n2 != int64(len(chunk2)) {
+		t.Fatalf("splice chunk2 = (%d, %v), want %d", n2, err, len(chunk2))
+	}
+
+	// 4. Verify peer receives exact concatenated spliced bytes (chunk1 + chunk2).
+	_ = st.tcpConn.CloseWrite()
+	gotPeer, err := io.ReadAll(peer)
+	if err != nil {
+		t.Fatalf("peer io.ReadAll: %v", err)
+	}
+	wantPeer := append(append([]byte(nil), chunk1...), chunk2...)
+	if !bytes.Equal(gotPeer, wantPeer) {
+		t.Fatalf("peer bytes mismatch: got %d, want %d", len(gotPeer), len(wantPeer))
+	}
+
+	// 5. Pump peer close_notify -> io.EOF cleanly without spurious socket close.
+	_, eofErr := st.readWith(make([]byte, 16), func([]byte) (int, error) {
+		return 0, unix.EIO
+	})
+	if !errors.Is(eofErr, io.EOF) {
+		t.Fatalf("expected io.EOF on close_notify, got %v", eofErr)
+	}
+	if closes.Load() != 0 {
+		t.Fatalf("unexpected forced socket closes: %d", closes.Load())
+	}
+	// record accounting: 8192 (1) + 4096 (1) = 2 records.
+	if gotRec := h.writeRecords.Load(); gotRec != 2 {
+		t.Fatalf("writeRecords = %d, want 2", gotRec)
 	}
 }
 

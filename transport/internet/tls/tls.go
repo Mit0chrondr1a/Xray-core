@@ -139,8 +139,23 @@ func (c *Conn) Close() error {
 // (either TX or RX direction). Used by VLESS to exclude Vision flow on
 // kTLS connections.
 func (c *Conn) KTLSActive() bool {
+	if c == nil {
+		return false
+	}
 	st := c.ktls.Load()
 	return st != nil && (st.TxReady || st.RxReady)
+}
+
+// KTLSState returns the active *KTLSState pointer when kernel TLS is enabled,
+// or nil otherwise.
+func (c *Conn) KTLSState() *KTLSState {
+	if c == nil {
+		return nil
+	}
+	if st := c.ktls.Load(); st != nil && st.Enabled {
+		return st
+	}
+	return nil
 }
 
 // KTLSKeyUpdateHandler returns the KeyUpdate handler for this connection,
