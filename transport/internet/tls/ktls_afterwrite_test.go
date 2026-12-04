@@ -7,6 +7,8 @@ import (
 	"errors"
 	"sync/atomic"
 	"testing"
+
+	"golang.org/x/sys/unix"
 )
 
 func TestKtlsAfterWrite_NilHandler(t *testing.T) {
@@ -23,7 +25,7 @@ func TestKtlsAfterWrite_RecordCounting(t *testing.T) {
 	// With a real handler, ktlsAfterWrite should count records.
 	// Create a handler that won't actually call setsockopt.
 	secret := make([]byte, 32)
-	handler := newKTLSKeyUpdateHandler(-1, 0x1301, secret, secret)
+	handler := newKTLSKeyUpdateHandler(nil, 0x1301, secret, secret)
 	if handler == nil {
 		t.Fatal("expected non-nil handler for TLS_AES_128_GCM_SHA256")
 	}
@@ -54,7 +56,7 @@ func TestKtlsAfterWrite_RecordCounting(t *testing.T) {
 
 func TestKtlsAfterWrite_ThresholdTriggersRotation(t *testing.T) {
 	secret := make([]byte, 32)
-	handler := newKTLSKeyUpdateHandler(-1, 0x1301, secret, secret)
+	handler := newKTLSKeyUpdateHandler(nil, 0x1301, secret, secret)
 	if handler == nil {
 		t.Fatal("expected non-nil handler")
 	}
@@ -83,7 +85,7 @@ func TestKtlsAfterWrite_ThresholdTriggersRotation(t *testing.T) {
 
 func TestKtlsAfterWrite_MaxRotationFailuresClosesConn(t *testing.T) {
 	secret := make([]byte, 32)
-	handler := newKTLSKeyUpdateHandler(-1, 0x1301, secret, secret)
+	handler := newKTLSKeyUpdateHandler(nil, 0x1301, secret, secret)
 	if handler == nil {
 		t.Fatal("expected non-nil handler")
 	}
@@ -111,7 +113,7 @@ func TestKtlsAfterWrite_MaxRotationFailuresClosesConn(t *testing.T) {
 
 func TestKtlsAfterWrite_SkipsClosedHandler(t *testing.T) {
 	secret := make([]byte, 32)
-	handler := newKTLSKeyUpdateHandler(-1, 0x1301, secret, secret)
+	handler := newKTLSKeyUpdateHandler(nil, 0x1301, secret, secret)
 	if handler == nil {
 		t.Fatal("expected non-nil handler")
 	}
@@ -319,15 +321,16 @@ func TestTlsKeysZero(t *testing.T) {
 func TestIsKTLSCipherSuiteSupported(t *testing.T) {
 	supported := []uint16{
 		0x1301, 0x1302, 0x1303,
-		0xc02f, 0xc030, 0xcca8,
-		0xc02b, 0xc02c, 0xcca9,
 	}
 	for _, s := range supported {
 		if !isKTLSCipherSuiteSupported(s) {
-			t.Fatalf("expected cipher suite 0x%04x to be supported", s)
+			t.Fatalf("expected TLS 1.3 cipher suite 0x%04x to be supported", s)
 		}
 	}
-	unsupported := []uint16{0x0000, 0x002f, 0x1304, 0xFFFF}
+	unsupported := []uint16{
+		0x0000, 0x002f, 0x1304, 0xFFFF,
+		0xc02f, 0xc030, 0xcca8, 0xc02b, 0xc02c, 0xcca9,
+	}
 	for _, s := range unsupported {
 		if isKTLSCipherSuiteSupported(s) {
 			t.Fatalf("expected cipher suite 0x%04x to be unsupported", s)
@@ -344,8 +347,8 @@ func TestKtlsKeyLen(t *testing.T) {
 		{0x1301, 16, true}, // TLS_AES_128_GCM_SHA256
 		{0x1302, 32, true}, // TLS_AES_256_GCM_SHA384
 		{0x1303, 32, true}, // TLS_CHACHA20_POLY1305_SHA256
-		{0xc02f, 16, true}, // TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256
-		{0xc030, 32, true}, // TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384
+		{0xc02f, 0, false}, // TLS 1.2 unsupported
+		{0xc030, 0, false}, // TLS 1.2 unsupported
 		{0xFFFF, 0, false}, // unsupported
 	}
 	for _, tc := range tests {
@@ -353,6 +356,47 @@ func TestKtlsKeyLen(t *testing.T) {
 		if ok != tc.wantOK || kl != tc.wantLen {
 			t.Fatalf("ktlsKeyLen(0x%04x): got (%d, %v), want (%d, %v)", tc.suite, kl, ok, tc.wantLen, tc.wantOK)
 		}
+	}
+}
+
+func TestSetKTLSCryptoInfo_InvalidIVAndSeqLength(t *testing.T) {
+	key := make([]byte, 16)
+	if err := setKTLSCryptoInfo(-1, TLS_TX, TLS_1_3_VERSION, 0x1301, key, make([]byte, 8), make([]byte, 8)); err == nil {
+		t.Fatal("expected error for 8-byte IV")
+	}
+	if err := setKTLSCryptoInfo(-1, TLS_TX, TLS_1_3_VERSION, 0x1301, key, make([]byte, 16), make([]byte, 8)); err == nil {
+		t.Fatal("expected error for 16-byte IV")
+	}
+	if err := setKTLSCryptoInfo(-1, TLS_TX, TLS_1_3_VERSION, 0x1301, key, make([]byte, 12), make([]byte, 4)); err == nil {
+		t.Fatal("expected error for 4-byte RecSeq")
+	}
+}
+
+func TestKtlsAfterWrite_DesyncClosesImmediately(t *testing.T) {
+	secret := make([]byte, 32)
+	handler := newKTLSKeyUpdateHandler(nil, 0x1301, secret, secret)
+	handler.sendRecordFn = func(recordType byte, data []byte) error {
+		return nil
+	}
+	handler.setCryptoInfoFn = func(direction int, version uint16, cipherSuite uint16, key, iv, seq []byte) error {
+		return unix.EBUSY
+	}
+
+	var wr atomic.Uint64
+	var rf atomic.Uint32
+	wr.Store(keyUpdateThreshold - 1)
+
+	var closeCalled atomic.Bool
+	ktlsAfterWrite(maxRecordPayload, handler, &wr, &rf, func() error {
+		closeCalled.Store(true)
+		return nil
+	})
+
+	if !closeCalled.Load() {
+		t.Fatal("expected immediate close on keyRotationDesyncError")
+	}
+	if !handler.txBroken.Load() {
+		t.Fatal("expected handler.txBroken to be marked true")
 	}
 }
 

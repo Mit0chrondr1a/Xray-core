@@ -41,6 +41,12 @@ type Conn struct {
 	suppressCloseNotify atomic.Bool
 }
 
+var _ buf.Writer = (*Conn)(nil)
+
+func (c *Conn) WriteMultiBuffer(mb buf.MultiBuffer) error {
+	return tls.WriteCoalesced(c, mb)
+}
+
 func (c *Conn) SuppressCloseNotify() {
 	c.suppressCloseNotify.Store(true)
 }

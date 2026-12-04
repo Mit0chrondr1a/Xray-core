@@ -252,6 +252,25 @@ func (w *SequentialWriter) WriteMultiBuffer(mb MultiBuffer) error {
 	return err
 }
 
+// statMultiBufferWriter delegates WriteMultiBuffer to an inner buf.Writer
+// while accounting written bytes to a *stat.CounterConnection's WriteCounter.
+// Embedding the original *stat.CounterConnection as io.Writer keeps single
+// Write calls (e.g. from BufferedWriter) accurately counted without double-counting.
+type statMultiBufferWriter struct {
+	io.Writer
+	writer  Writer
+	counter stats.Counter
+}
+
+func (w *statMultiBufferWriter) WriteMultiBuffer(mb MultiBuffer) error {
+	size := int64(mb.Len())
+	err := w.writer.WriteMultiBuffer(mb)
+	if err == nil && w.counter != nil && size > 0 {
+		w.counter.Add(size)
+	}
+	return err
+}
+
 type noOpWriter byte
 
 func (noOpWriter) WriteMultiBuffer(b MultiBuffer) error {

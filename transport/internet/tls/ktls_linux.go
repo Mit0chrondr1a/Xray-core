@@ -1,23 +1,24 @@
-// ktls_linux.go — kernel TLS offload for Linux.
+// ktls_linux.go — kernel TLS offload for Linux (TLS 1.3 only).
 //
-// TLS 1.3 KeyLogWriter capture: The Go TLS config is cloned per-connection with
-// a keyCapture writer that intercepts CLIENT/SERVER_TRAFFIC_SECRET_0 lines.
-// Keys are derived via HKDF-Expand-Label; only sequence numbers use minimal
-// reflection.
+// Key derivation uses KeyLogWriter capture (CLIENT/SERVER_TRAFFIC_SECRET_0) +
+// HKDF-Expand-Label. Socket transition reads {in.seq, out.seq, input, rawInput,
+// hand} via cached layout validation, verifies zero buffered ciphertext before
+// installing TCP_ULP="tls", and enforces all-or-nothing TLS_RX -> TLS_TX setup.
 //
 // Probe caching: kernelKTLSSupportedCached() (basic ULP probe) and
-// probeFullKTLSForSuiteCached() (per-suite TX+RX probe) are cached via
-// sync.Once / sync.Map to avoid repeated loopback socket pairs.
+// probeFullKTLSForSuiteCached() (per-suite RX+TX probe) avoid repeated loopback
+// socket pairs.
 
 //go:build linux
 
 package tls
 
 import (
+	"bytes"
 	"context"
 	"crypto"
+	"crypto/subtle"
 	"crypto/tls"
-	"encoding/binary"
 	"encoding/hex"
 	"fmt"
 	"io"
@@ -39,7 +40,6 @@ const (
 	TLS_TX  = 1
 	TLS_RX  = 2
 
-	TLS_1_2_VERSION = 0x0303
 	TLS_1_3_VERSION = 0x0304
 
 	TLS_CIPHER_AES_GCM_128       = 51
@@ -117,10 +117,7 @@ func (kc *keyCapture) Write(p []byte) (n int, err error) {
 func (kc *keyCapture) secrets() (clientSecret, serverSecret []byte) {
 	kc.mu.Lock()
 	defer kc.mu.Unlock()
-	// Return copies — the caller reads these after releasing the lock, but
-	// clear() may zero the originals concurrently. Without copies, a race
-	// between deriveKeysFromCapture and clear could produce partially-zeroed
-	// key material, potentially configuring kTLS with a known-zero key.
+	// Return copies because clear() zeroes the originals concurrently paths.
 	return append([]byte(nil), kc.clientSecret...), append([]byte(nil), kc.serverSecret...)
 }
 
@@ -134,10 +131,10 @@ func (kc *keyCapture) clear() {
 
 // setupKeyCapture clones the TLS config and installs a KeyLogWriter on the
 // clone to capture traffic secrets for TLS 1.3 kTLS key derivation.
-// Cloning avoids mutating shared listener/client configs across connections.
+// When config is nil or XRAY_KTLS is disabled, no clone or capture is created.
 func setupKeyCapture(config *tls.Config) (*tls.Config, *keyCapture) {
-	if config == nil {
-		return nil, nil
+	if config == nil || KTLSDisabled() {
+		return config, nil
 	}
 	cloned := config.Clone()
 	capture := &keyCapture{
@@ -182,18 +179,32 @@ func deriveKeysFromCapture(capture *keyCapture, cipherSuite uint16, isClient boo
 
 	txKey, err := expandLabel(hashFunc, txSecret, "key", nil, keyLen)
 	if err != nil {
+		zeroBytes(clientSecret)
+		zeroBytes(serverSecret)
 		return nil, fmt.Errorf("HKDF-Expand-Label tx key: %w", err)
 	}
 	txIV, err := expandLabel(hashFunc, txSecret, "iv", nil, 12)
 	if err != nil {
+		zeroBytes(txKey)
+		zeroBytes(clientSecret)
+		zeroBytes(serverSecret)
 		return nil, fmt.Errorf("HKDF-Expand-Label tx iv: %w", err)
 	}
 	rxKey, err := expandLabel(hashFunc, rxSecret, "key", nil, keyLen)
 	if err != nil {
+		zeroBytes(txKey)
+		zeroBytes(txIV)
+		zeroBytes(clientSecret)
+		zeroBytes(serverSecret)
 		return nil, fmt.Errorf("HKDF-Expand-Label rx key: %w", err)
 	}
 	rxIV, err := expandLabel(hashFunc, rxSecret, "iv", nil, 12)
 	if err != nil {
+		zeroBytes(txKey)
+		zeroBytes(txIV)
+		zeroBytes(rxKey)
+		zeroBytes(clientSecret)
+		zeroBytes(serverSecret)
 		return nil, fmt.Errorf("HKDF-Expand-Label rx iv: %w", err)
 	}
 
@@ -209,179 +220,530 @@ func deriveKeysFromCapture(capture *keyCapture, cipherSuite uint16, isClient boo
 	}, nil
 }
 
-// extractSeqOnly extracts only the sequence numbers from a tls.Conn using
-// minimal reflection. This is much more stable than full key extraction
-// because it only accesses the seq field (a simple [8]byte array) from
-// the out and in halfConn structures.
-func extractSeqOnly(conn *tls.Conn) (txSeq, rxSeq []byte, err error) {
-	connVal := reflect.ValueOf(conn).Elem()
+// TLSRecordState holds fail-closed post-handshake record state extracted from
+// crypto/tls.Conn or github.com/xtls/reality.Conn prior to kTLS promotion.
+type TLSRecordState struct {
+	TxSeq            []byte
+	RxSeq            []byte
+	inTrafficSecret  []byte
+	outTrafficSecret []byte
+	inputReader      *bytes.Reader
+}
 
-	outVal := connVal.FieldByName("out")
-	inVal := connVal.FieldByName("in")
-	if !outVal.IsValid() || !inVal.IsValid() {
-		return nil, nil, fmt.Errorf("cannot access tls.Conn out/in fields")
+func (s TLSRecordState) drainInput() []byte {
+	if s.inputReader == nil || s.inputReader.Len() == 0 {
+		return nil
+	}
+	b, _ := io.ReadAll(s.inputReader)
+	if len(b) == 0 {
+		return nil
+	}
+	return b
+}
+
+type tlsRecordLayout struct {
+	err           error
+	inSeqOff      uintptr
+	outSeqOff     uintptr
+	inputOff      uintptr
+	rawInputOff   uintptr
+	rawInputPtr   bool
+	handOff       uintptr
+	handPtr       bool
+	hasSmallInput bool
+	smallInputOff uintptr
+	hasBuffering  bool
+	bufferingOff  uintptr
+	hasSendBuf    bool
+	sendBufOff    uintptr
+	hasInSecret   bool
+	inSecretOff   uintptr
+	hasOutSecret  bool
+	outSecretOff  uintptr
+}
+
+var (
+	tlsRecordLayoutCache sync.Map // reflect.Type -> *tlsRecordLayout
+
+	seqArrayType      = reflect.TypeOf([8]byte{})
+	bytesReaderType   = reflect.TypeOf(bytes.Reader{})
+	bytesBufferType   = reflect.TypeOf(bytes.Buffer{})
+	bytesBufferPtrTyp = reflect.TypeOf((*bytes.Buffer)(nil))
+	boolType          = reflect.TypeOf(false)
+	byteSliceType     = reflect.TypeOf([]byte(nil))
+)
+
+func getTLSRecordLayout(structType reflect.Type) *tlsRecordLayout {
+	if cached, ok := tlsRecordLayoutCache.Load(structType); ok {
+		return cached.(*tlsRecordLayout)
+	}
+	layout := computeTLSRecordLayout(structType)
+	actual, _ := tlsRecordLayoutCache.LoadOrStore(structType, layout)
+	return actual.(*tlsRecordLayout)
+}
+
+func computeTLSRecordLayout(t reflect.Type) *tlsRecordLayout {
+	layout := &tlsRecordLayout{}
+	inField, ok := t.FieldByName("in")
+	if !ok || inField.Type.Kind() != reflect.Struct {
+		layout.err = fmt.Errorf("ktls: %s missing halfConn struct field in", t)
+		return layout
+	}
+	outField, ok := t.FieldByName("out")
+	if !ok || outField.Type.Kind() != reflect.Struct {
+		layout.err = fmt.Errorf("ktls: %s missing halfConn struct field out", t)
+		return layout
+	}
+	inSeqField, ok := inField.Type.FieldByName("seq")
+	if !ok || inSeqField.Type != seqArrayType {
+		layout.err = fmt.Errorf("ktls: %s invalid in.seq field", t)
+		return layout
+	}
+	outSeqField, ok := outField.Type.FieldByName("seq")
+	if !ok || outSeqField.Type != seqArrayType {
+		layout.err = fmt.Errorf("ktls: %s invalid out.seq field", t)
+		return layout
+	}
+	layout.inSeqOff = inField.Offset + inSeqField.Offset
+	layout.outSeqOff = outField.Offset + outSeqField.Offset
+
+	if tsField, ok := inField.Type.FieldByName("trafficSecret"); ok {
+		if tsField.Type != byteSliceType {
+			layout.err = fmt.Errorf("ktls: %s unexpected in.trafficSecret type %s", t, tsField.Type)
+			return layout
+		}
+		layout.hasInSecret = true
+		layout.inSecretOff = inField.Offset + tsField.Offset
+	}
+	if tsField, ok := outField.Type.FieldByName("trafficSecret"); ok {
+		if tsField.Type != byteSliceType {
+			layout.err = fmt.Errorf("ktls: %s unexpected out.trafficSecret type %s", t, tsField.Type)
+			return layout
+		}
+		layout.hasOutSecret = true
+		layout.outSecretOff = outField.Offset + tsField.Offset
 	}
 
-	txSeqField := outVal.FieldByName("seq")
-	rxSeqField := inVal.FieldByName("seq")
-	if !txSeqField.IsValid() || !rxSeqField.IsValid() {
-		return nil, nil, fmt.Errorf("cannot access halfConn.seq fields")
+	inputField, ok := t.FieldByName("input")
+	if !ok || inputField.Type != bytesReaderType {
+		layout.err = fmt.Errorf("ktls: %s missing/invalid input field", t)
+		return layout
+	}
+	layout.inputOff = inputField.Offset
+
+	rawInputField, ok := t.FieldByName("rawInput")
+	if !ok {
+		layout.err = fmt.Errorf("ktls: %s missing rawInput field", t)
+		return layout
+	}
+	switch rawInputField.Type {
+	case bytesBufferType:
+		layout.rawInputPtr = false
+	case bytesBufferPtrTyp:
+		layout.rawInputPtr = true
+	default:
+		layout.err = fmt.Errorf("ktls: %s unexpected rawInput type %s", t, rawInputField.Type)
+		return layout
+	}
+	layout.rawInputOff = rawInputField.Offset
+
+	handField, ok := t.FieldByName("hand")
+	if !ok {
+		layout.err = fmt.Errorf("ktls: %s missing hand field", t)
+		return layout
+	}
+	switch handField.Type {
+	case bytesBufferType:
+		layout.handPtr = false
+	case bytesBufferPtrTyp:
+		layout.handPtr = true
+	default:
+		layout.err = fmt.Errorf("ktls: %s unexpected hand type %s", t, handField.Type)
+		return layout
+	}
+	layout.handOff = handField.Offset
+
+	if siField, ok := t.FieldByName("smallInput"); ok {
+		if siField.Type != bytesBufferPtrTyp {
+			layout.err = fmt.Errorf("ktls: %s unexpected smallInput type %s", t, siField.Type)
+			return layout
+		}
+		layout.hasSmallInput = true
+		layout.smallInputOff = siField.Offset
+	}
+	if bufField, ok := t.FieldByName("buffering"); ok {
+		if bufField.Type != boolType {
+			layout.err = fmt.Errorf("ktls: %s unexpected buffering type %s", t, bufField.Type)
+			return layout
+		}
+		layout.hasBuffering = true
+		layout.bufferingOff = bufField.Offset
+	}
+	if sbField, ok := t.FieldByName("sendBuf"); ok {
+		if sbField.Type != byteSliceType {
+			layout.err = fmt.Errorf("ktls: %s unexpected sendBuf type %s", t, sbField.Type)
+			return layout
+		}
+		layout.hasSendBuf = true
+		layout.sendBufOff = sbField.Offset
 	}
 
-	txSeq = make([]byte, txSeqField.Len())
-	rxSeq = make([]byte, rxSeqField.Len())
-	for i := 0; i < txSeqField.Len(); i++ {
-		txSeq[i] = byte(txSeqField.Index(i).Uint())
+	return layout
+}
+
+// ExtractTLSRecordState inspects a post-handshake *tls.Conn or *reality.Conn
+// and fails closed if layout assumptions fail or unread ciphertext/handshake/send
+// bytes remain buffered.
+func ExtractTLSRecordState(conn any) (TLSRecordState, error) {
+	if conn == nil {
+		return TLSRecordState{}, fmt.Errorf("ktls: nil TLS connection")
 	}
-	for i := 0; i < rxSeqField.Len(); i++ {
-		rxSeq[i] = byte(rxSeqField.Index(i).Uint())
+	rv := reflect.ValueOf(conn)
+	if rv.Kind() != reflect.Ptr || rv.IsNil() || rv.Elem().Kind() != reflect.Struct {
+		return TLSRecordState{}, fmt.Errorf("ktls: expected pointer to TLS conn struct, got %T", conn)
 	}
 
-	return txSeq, rxSeq, nil
+	layout := getTLSRecordLayout(rv.Elem().Type())
+	if layout.err != nil {
+		return TLSRecordState{}, layout.err
+	}
+
+	base := rv.UnsafePointer()
+
+	var rawInputBuf *bytes.Buffer
+	if layout.rawInputPtr {
+		rawInputBuf = *(*(*bytes.Buffer))(unsafe.Add(base, layout.rawInputOff))
+	} else {
+		rawInputBuf = (*bytes.Buffer)(unsafe.Add(base, layout.rawInputOff))
+	}
+	if rawInputBuf != nil && rawInputBuf.Len() != 0 {
+		return TLSRecordState{}, fmt.Errorf("ktls: unread ciphertext in rawInput (%d bytes)", rawInputBuf.Len())
+	}
+
+	if layout.hasSmallInput {
+		smallInputBuf := *(*(*bytes.Buffer))(unsafe.Add(base, layout.smallInputOff))
+		if smallInputBuf != nil && smallInputBuf.Len() != 0 {
+			return TLSRecordState{}, fmt.Errorf("ktls: unread ciphertext in smallInput (%d bytes)", smallInputBuf.Len())
+		}
+	}
+
+	var handBuf *bytes.Buffer
+	if layout.handPtr {
+		handBuf = *(*(*bytes.Buffer))(unsafe.Add(base, layout.handOff))
+	} else {
+		handBuf = (*bytes.Buffer)(unsafe.Add(base, layout.handOff))
+	}
+	if handBuf != nil && handBuf.Len() != 0 {
+		return TLSRecordState{}, fmt.Errorf("ktls: unread bytes in hand buffer (%d bytes)", handBuf.Len())
+	}
+
+	if layout.hasBuffering && *(*bool)(unsafe.Add(base, layout.bufferingOff)) {
+		return TLSRecordState{}, fmt.Errorf("ktls: TLS conn still has buffering=true")
+	}
+	if layout.hasSendBuf && len(*(*[]byte)(unsafe.Add(base, layout.sendBufOff))) != 0 {
+		return TLSRecordState{}, fmt.Errorf("ktls: TLS conn has unsent sendBuf bytes")
+	}
+
+	rxSeqArr := (*[8]byte)(unsafe.Add(base, layout.inSeqOff))
+	txSeqArr := (*[8]byte)(unsafe.Add(base, layout.outSeqOff))
+	rxSeq := make([]byte, 8)
+	txSeq := make([]byte, 8)
+	copy(rxSeq, rxSeqArr[:])
+	copy(txSeq, txSeqArr[:])
+
+	var inSecret, outSecret []byte
+	if layout.hasInSecret {
+		if s := *(*[]byte)(unsafe.Add(base, layout.inSecretOff)); len(s) > 0 {
+			inSecret = append([]byte(nil), s...)
+		}
+	}
+	if layout.hasOutSecret {
+		if s := *(*[]byte)(unsafe.Add(base, layout.outSecretOff)); len(s) > 0 {
+			outSecret = append([]byte(nil), s...)
+		}
+	}
+
+	return TLSRecordState{
+		TxSeq:            txSeq,
+		RxSeq:            rxSeq,
+		inTrafficSecret:  inSecret,
+		outTrafficSecret: outSecret,
+		inputReader:      (*bytes.Reader)(unsafe.Add(base, layout.inputOff)),
+	}, nil
 }
 
 // KTLSState tracks the kTLS state for a connection.
+// Values must remain trivially copyable (no embedded mutexes).
 type KTLSState struct {
 	Enabled          bool
 	TxReady          bool
 	RxReady          bool
+	tcpConn          *net.TCPConn
 	keyUpdateHandler *KTLSKeyUpdateHandler
 }
 
-// TryEnableKTLS attempts to enable kernel TLS on the given connection.
-// It extracts the TLS keys after handshake and configures the kernel.
-// Returns the kTLS state (which may be partially enabled if only TX or RX succeeded).
-//
-// Requirements:
-// - Linux 4.13+ for TLS_TX
-// - Linux 4.17+ for TLS_RX
-// - Standard crypto/tls connection (not uTLS or REALITY)
-// - TLS 1.2 or 1.3
-// - AES-128-GCM, AES-256-GCM, or ChaCha20-Poly1305
-func TryEnableKTLS(conn *Conn) KTLSState {
-	state := KTLSState{}
+func (s *KTLSState) read(b []byte) (int, error) {
+	if s == nil || s.tcpConn == nil || s.keyUpdateHandler == nil {
+		return 0, net.ErrClosed
+	}
+	h := s.keyUpdateHandler
+	h.rxMu.Lock()
+	defer h.rxMu.Unlock()
 
-	// Ensure captured traffic secrets are always zeroed, regardless of
-	// which return path is taken (early error, partial setup, success).
+	if len(h.pendingPlaintext) > 0 {
+		if len(b) == 0 {
+			return 0, nil
+		}
+		n := copy(b, h.pendingPlaintext)
+		if n == len(h.pendingPlaintext) {
+			zeroBytes(h.pendingPlaintext)
+			h.pendingPlaintext = nil
+		} else {
+			copy(h.pendingPlaintext, h.pendingPlaintext[n:])
+			tailStart := len(h.pendingPlaintext) - n
+			zeroBytes(h.pendingPlaintext[tailStart:])
+			h.pendingPlaintext = h.pendingPlaintext[:tailStart]
+		}
+		return n, nil
+	}
+
+	if len(b) == 0 {
+		if len(h.handBuf) > 0 {
+			return 0, nil
+		}
+		return s.tcpConn.Read(b)
+	}
+
+	for range maxConsecutiveControlRecords {
+		if h.closed.Load() {
+			return 0, net.ErrClosed
+		}
+		if len(h.handBuf) > 0 {
+			cn, cerr := h.handleControlRecordLocked(b)
+			if cerr != nil {
+				return 0, cerr
+			}
+			if cn > 0 {
+				return cn, nil
+			}
+			continue
+		}
+
+		n, err := s.tcpConn.Read(b)
+		if err == nil {
+			return n, nil
+		}
+		if isEIO(err) || isKeyExpired(err) {
+			if n > 0 {
+				return n, nil
+			}
+			cn, cerr := h.handleControlRecordLocked(b)
+			if cerr != nil {
+				return 0, cerr
+			}
+			if cn > 0 {
+				return cn, nil
+			}
+			continue
+		}
+		return n, err
+	}
+
+	return 0, fmt.Errorf("ktls: exceeded %d consecutive control records", maxConsecutiveControlRecords)
+}
+
+func (s *KTLSState) write(b []byte, writeRecords *atomic.Uint64, rotationFailures *atomic.Uint32) (int, error) {
+	if s == nil || s.tcpConn == nil || s.keyUpdateHandler == nil {
+		return 0, net.ErrClosed
+	}
+	h := s.keyUpdateHandler
+	h.txMu.Lock()
+	defer h.txMu.Unlock()
+
+	if h.closed.Load() || h.txBroken.Load() {
+		return 0, net.ErrClosed
+	}
+
+	n, err := s.tcpConn.Write(b)
+	if err == nil && n > 0 && !h.IsClosed() {
+		records := uint64((n + maxRecordPayload - 1) / maxRecordPayload)
+		total := writeRecords.Add(records)
+		if total >= keyUpdateThreshold {
+			writeRecords.Store(0)
+			wireSent, rerr := h.rotateTXLocked()
+			if rerr == nil {
+				rotationFailures.Store(0)
+			} else if wireSent {
+				xerrors.LogError(context.Background(), "ktls: TX key rotation failed after wire KeyUpdate, closing connection: ", rerr)
+				return n, rerr
+			} else {
+				writeRecords.Add(total)
+				if rotationFailures.Add(1) >= maxRotationFailures {
+					h.txBroken.Store(true)
+					xerrors.LogError(context.Background(), "ktls: TX key rotation failed ", maxRotationFailures, " times, closing connection: ", rerr)
+					if cerr := s.tcpConn.Close(); cerr != nil {
+						xerrors.LogWarning(context.Background(), "ktls: failed to close connection after key exhaustion: ", cerr)
+					}
+				} else {
+					xerrors.LogWarning(context.Background(), "ktls: TX key rotation failed: ", rerr)
+				}
+			}
+		}
+	}
+	return n, err
+}
+
+func (s *KTLSState) close(fallback net.Conn) error {
+	if s == nil {
+		return nil
+	}
+	if s.keyUpdateHandler != nil {
+		s.keyUpdateHandler.markClosed()
+	}
+	var err error
+	if s.tcpConn != nil {
+		err = s.tcpConn.Close()
+	} else if fallback != nil {
+		err = fallback.Close()
+	}
+	if s.keyUpdateHandler != nil {
+		s.keyUpdateHandler.Close()
+	}
+	return err
+}
+
+func installKTLSDirections(setULP, setRX, setTX func() error) (rxInstalled bool, err error) {
+	if err := setULP(); err != nil {
+		return false, err
+	}
+	if err := setRX(); err != nil {
+		return false, err
+	}
+	if err := setTX(); err != nil {
+		return true, err
+	}
+	return true, nil
+}
+
+// TryEnableKTLS attempts to enable bidirectional TLS 1.3 kernel TLS offload.
+// Pre-promotion failures (kernel unsupported, buffered rawInput, or TLS_RX
+// setup error) return an empty KTLSState so callers degrade to userspace TLS.
+func TryEnableKTLS(conn *Conn) KTLSState {
+	state, _ := enableKTLS(conn)
+	return state
+}
+
+func enableKTLS(conn *Conn) (KTLSState, error) {
+	var empty KTLSState
+	if conn == nil || conn.Conn == nil {
+		return empty, nil
+	}
 	if conn.capture != nil {
 		defer conn.capture.clear()
 	}
+	if KTLSDisabled() {
+		return empty, nil
+	}
 
-	// Get the underlying TCP connection
-	tcpConn, ok := conn.NetConn().(*net.TCPConn)
+	tcpConn, ok := UnwrapTCPConn(conn.NetConn())
 	if !ok {
-		return state
+		return empty, nil
 	}
 
-	// Get the TLS connection state
 	cs := conn.ConnectionState()
-
-	// Only support TLS 1.3 with KeyLogWriter capture
 	if cs.Version != tls.VersionTLS13 || conn.capture == nil {
-		return state
+		return empty, nil
 	}
-	tlsVersion := uint16(TLS_1_3_VERSION)
 	if !isKTLSCipherSuiteSupported(cs.CipherSuite) {
-		return state
+		return empty, nil
 	}
-	if !kernelKTLSSupportedCached() {
-		return state
+	if !kernelKTLSSupportedCached() || !probeFullKTLSForSuiteCached(TLS_1_3_VERSION, cs.CipherSuite) {
+		return empty, nil
 	}
 
 	keys, err := deriveKeysFromCapture(conn.capture, cs.CipherSuite, conn.isClient)
 	if err != nil {
-		return state
+		return empty, nil
 	}
-	// Get actual sequence numbers via minimal reflection; fail closed if unavailable
-	// so we never program zeroed sequences onto an already-active TLS socket.
-	txSeq, rxSeq, seqErr := extractSeqOnly(conn.Conn)
-	if seqErr != nil {
-		keys.zero()
-		return state
-	}
-	keys.txSeq = txSeq
-	keys.rxSeq = rxSeq
+	defer keys.zero()
 
-	// Get the file descriptor
+	recState, err := ExtractTLSRecordState(conn.Conn)
+	if err != nil {
+		xerrors.LogDebug(context.Background(), "ktls: record state check failed, staying in userspace: ", err)
+		return empty, nil
+	}
+	defer func() {
+		zeroBytes(recState.inTrafficSecret)
+		zeroBytes(recState.outTrafficSecret)
+	}()
+
+	// Reject promotion if peer rotated keys before EnableKTLS (capture holds generation-0 secrets).
+	if len(recState.inTrafficSecret) > 0 && subtle.ConstantTimeCompare(recState.inTrafficSecret, keys.rxSecret) != 1 {
+		xerrors.LogDebug(context.Background(), "ktls: rx traffic secret diverged from captured secret, staying in userspace")
+		return empty, nil
+	}
+	if len(recState.outTrafficSecret) > 0 && subtle.ConstantTimeCompare(recState.outTrafficSecret, keys.txSecret) != 1 {
+		xerrors.LogDebug(context.Background(), "ktls: tx traffic secret diverged from captured secret, staying in userspace")
+		return empty, nil
+	}
+
 	rawConn, err := tcpConn.SyscallConn()
 	if err != nil {
-		return state
+		return empty, nil
 	}
 
-	// Perform all kTLS setup in a single Control call to minimize
-	// runtime fd-lock acquisitions (3 → 1).
-	var setupErr error
-	var txErr error
-	var rxErr error
-	if err := rawConn.Control(func(fd uintptr) {
+	var rxInstalled bool
+	var installErr error
+	if controlErr := rawConn.Control(func(fd uintptr) {
 		intFD := int(fd)
-
-		// Set TCP_ULP to "tls"
-		if err := syscall.SetsockoptString(intFD, syscall.SOL_TCP, unix.TCP_ULP, "tls"); err != nil {
-			setupErr = fmt.Errorf("setsockopt TCP_ULP=tls: %w", err)
-			return
+		rxInstalled, installErr = installKTLSDirections(
+			func() error {
+				return syscall.SetsockoptString(intFD, syscall.SOL_TCP, unix.TCP_ULP, "tls")
+			},
+			func() error {
+				return setKTLSCryptoInfo(intFD, TLS_RX, TLS_1_3_VERSION, cs.CipherSuite, keys.rxKey, keys.rxIV, recState.RxSeq)
+			},
+			func() error {
+				return setKTLSCryptoInfo(intFD, TLS_TX, TLS_1_3_VERSION, cs.CipherSuite, keys.txKey, keys.txIV, recState.TxSeq)
+			},
+		)
+	}); controlErr != nil {
+		if rxInstalled {
+			_ = tcpConn.Close()
+			return empty, fmt.Errorf("ktls: SyscallConn control failed after TLS_RX was installed: %w", controlErr)
 		}
-
-		state.Enabled = true
-
-		// Configure TX (send direction)
-		if err := setKTLSCryptoInfo(intFD, TLS_TX, tlsVersion, cs.CipherSuite, keys.txKey, keys.txIV, keys.txSeq); err == nil {
-			state.TxReady = true
-		} else {
-			txErr = err
-		}
-
-		// Configure RX (receive direction)
-		if err := setKTLSCryptoInfo(intFD, TLS_RX, tlsVersion, cs.CipherSuite, keys.rxKey, keys.rxIV, keys.rxSeq); err == nil {
-			state.RxReady = true
-		} else {
-			rxErr = err
-		}
-
-		// Only report as enabled if at least one direction succeeded.
-		// ULP installation alone is a no-op without crypto info.
-		if !state.TxReady && !state.RxReady {
-			state.Enabled = false
-			if setupErr == nil && txErr != nil && rxErr != nil {
-				setupErr = fmt.Errorf("kTLS TX+RX setup failed (tx=%v, rx=%v)", txErr, rxErr)
-			}
-		}
-
-		// For TLS 1.3 with RX offload, create a KeyUpdate handler so we can
-		// process EKEYEXPIRED errors when the peer rotates traffic keys.
-		if state.RxReady && cs.Version == tls.VersionTLS13 && keys.rxSecret != nil {
-			state.keyUpdateHandler = newKTLSKeyUpdateHandler(
-				intFD, cs.CipherSuite, keys.rxSecret, keys.txSecret,
-			)
-		}
-	}); err != nil {
-		keys.zero()
-		return state
+		return empty, nil
 	}
 
-	if setupErr != nil {
-		xerrors.LogWarning(
-			context.Background(),
-			"ktls: setup failed version=", cs.Version,
-			" cipherSuite=0x", fmt.Sprintf("%04x", cs.CipherSuite),
-			": ", setupErr,
-		)
-	} else if txErr != nil || rxErr != nil {
-		xerrors.LogWarning(
-			context.Background(),
-			"ktls: partial setup version=", cs.Version,
-			" cipherSuite=0x", fmt.Sprintf("%04x", cs.CipherSuite),
-			" txReady=", state.TxReady,
-			" rxReady=", state.RxReady,
-			" txErr=", txErr,
-			" rxErr=", rxErr,
-		)
+	if installErr != nil {
+		if rxInstalled {
+			_ = tcpConn.Close()
+			xerrors.LogError(context.Background(), "ktls: TLS_TX setup failed after TLS_RX succeeded; closing socket: ", installErr)
+			return empty, fmt.Errorf("ktls: TLS_TX setup failed after TLS_RX succeeded: %w", installErr)
+		}
+		xerrors.LogWarning(context.Background(), "ktls: setup failed before TLS_RX commit (staying in userspace): ", installErr)
+		return empty, nil
 	}
 
-	// Zero key material now that it's been handed to the kernel / KeyUpdate handler.
-	keys.zero()
+	// Only drain post-handshake buffered plaintext after BOTH TLS_RX and TLS_TX succeed.
+	drained := recState.drainInput()
 
-	return state
+	handler := newKTLSKeyUpdateHandler(rawConn, cs.CipherSuite, keys.rxSecret, keys.txSecret)
+	if handler == nil {
+		_ = tcpConn.Close()
+		zeroBytes(drained)
+		return empty, fmt.Errorf("ktls: failed to initialize key update handler for suite 0x%04x", cs.CipherSuite)
+	}
+	handler.pendingPlaintext = drained
+	handler.closeConn = tcpConn.Close
+
+	return KTLSState{
+		Enabled:          true,
+		TxReady:          true,
+		RxReady:          true,
+		tcpConn:          tcpConn,
+		keyUpdateHandler: handler,
+	}, nil
 }
 
 var (
@@ -447,7 +809,7 @@ func probeFullKTLSForSuiteCached(version uint16, cipherSuite uint16) bool {
 
 func probeFullKTLSForSuite(version uint16, cipherSuite uint16) bool {
 	keyLen, ok := ktlsKeyLen(cipherSuite)
-	if !ok {
+	if !ok || version != TLS_1_3_VERSION {
 		return false
 	}
 
@@ -492,38 +854,37 @@ func probeFullKTLSForSuite(version uint16, cipherSuite uint16) bool {
 		return false
 	}
 
-	var txErr error
-	var rxErr error
+	var rxInstalled bool
+	var probeErr error
 	if err := rawConn.Control(func(fd uintptr) {
 		intFD := int(fd)
-		if ulpErr := syscall.SetsockoptString(intFD, syscall.SOL_TCP, unix.TCP_ULP, "tls"); ulpErr != nil {
-			txErr = ulpErr
-			return
-		}
 		key := make([]byte, keyLen)
 		iv := make([]byte, 12)
 		seq := make([]byte, 8)
-		txErr = setKTLSCryptoInfo(intFD, TLS_TX, version, cipherSuite, key, iv, seq)
-		rxErr = setKTLSCryptoInfo(intFD, TLS_RX, version, cipherSuite, key, iv, seq)
+		rxInstalled, probeErr = installKTLSDirections(
+			func() error {
+				return syscall.SetsockoptString(intFD, syscall.SOL_TCP, unix.TCP_ULP, "tls")
+			},
+			func() error {
+				return setKTLSCryptoInfo(intFD, TLS_RX, version, cipherSuite, key, iv, seq)
+			},
+			func() error {
+				return setKTLSCryptoInfo(intFD, TLS_TX, version, cipherSuite, key, iv, seq)
+			},
+		)
 	}); err != nil {
 		return false
 	}
 
-	return txErr == nil && rxErr == nil
+	return rxInstalled && probeErr == nil
 }
 
 func ktlsKeyLen(cipherSuite uint16) (int, bool) {
 	switch cipherSuite {
-	case tls.TLS_AES_128_GCM_SHA256,
-		tls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
-		tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256:
+	case tls.TLS_AES_128_GCM_SHA256:
 		return 16, true
 	case tls.TLS_AES_256_GCM_SHA384,
-		tls.TLS_CHACHA20_POLY1305_SHA256,
-		tls.TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
-		tls.TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
-		tls.TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
-		tls.TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256:
+		tls.TLS_CHACHA20_POLY1305_SHA256:
 		return 32, true
 	default:
 		return 0, false
@@ -566,10 +927,15 @@ func setKTLSSockopt(fd int, direction int, info unsafe.Pointer, size uintptr) er
 
 // setKTLSCryptoInfo configures kTLS for one direction (TX or RX).
 func setKTLSCryptoInfo(fd int, direction int, version uint16, cipherSuite uint16, key, iv, seq []byte) error {
+	if len(iv) != 12 {
+		return fmt.Errorf("invalid IV length for TLS 1.3 kTLS: %d", len(iv))
+	}
+	if seq != nil && len(seq) != 8 {
+		return fmt.Errorf("invalid RecSeq length for TLS 1.3 kTLS: %d", len(seq))
+	}
+
 	switch cipherSuite {
-	case tls.TLS_AES_128_GCM_SHA256,
-		tls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
-		tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256:
+	case tls.TLS_AES_128_GCM_SHA256:
 		if len(key) != 16 {
 			return fmt.Errorf("invalid key length for AES-128-GCM: %d", len(key))
 		}
@@ -578,12 +944,8 @@ func setKTLSCryptoInfo(fd int, direction int, version uint16, cipherSuite uint16
 			CipherType: TLS_CIPHER_AES_GCM_128,
 		}
 		copy(info.Key[:], key)
-		if len(iv) >= 12 {
-			copy(info.Salt[:], iv[:4])
-			copy(info.IV[:], iv[4:12])
-		} else if len(iv) >= 4 {
-			copy(info.Salt[:], iv[:4])
-		}
+		copy(info.Salt[:], iv[:4])
+		copy(info.IV[:], iv[4:12])
 		if seq != nil {
 			copy(info.RecSeq[:], seq)
 		}
@@ -591,9 +953,7 @@ func setKTLSCryptoInfo(fd int, direction int, version uint16, cipherSuite uint16
 		zeroCryptoInfo(unsafe.Pointer(&info), unsafe.Sizeof(info))
 		return err
 
-	case tls.TLS_AES_256_GCM_SHA384,
-		tls.TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
-		tls.TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384:
+	case tls.TLS_AES_256_GCM_SHA384:
 		if len(key) != 32 {
 			return fmt.Errorf("invalid key length for AES-256-GCM: %d", len(key))
 		}
@@ -602,12 +962,8 @@ func setKTLSCryptoInfo(fd int, direction int, version uint16, cipherSuite uint16
 			CipherType: TLS_CIPHER_AES_GCM_256,
 		}
 		copy(info.Key[:], key)
-		if len(iv) >= 12 {
-			copy(info.Salt[:], iv[:4])
-			copy(info.IV[:], iv[4:12])
-		} else if len(iv) >= 4 {
-			copy(info.Salt[:], iv[:4])
-		}
+		copy(info.Salt[:], iv[:4])
+		copy(info.IV[:], iv[4:12])
 		if seq != nil {
 			copy(info.RecSeq[:], seq)
 		}
@@ -615,9 +971,7 @@ func setKTLSCryptoInfo(fd int, direction int, version uint16, cipherSuite uint16
 		zeroCryptoInfo(unsafe.Pointer(&info), unsafe.Sizeof(info))
 		return err
 
-	case tls.TLS_CHACHA20_POLY1305_SHA256,
-		tls.TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
-		tls.TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256:
+	case tls.TLS_CHACHA20_POLY1305_SHA256:
 		if len(key) != 32 {
 			return fmt.Errorf("invalid key length for ChaCha20-Poly1305: %d", len(key))
 		}
@@ -626,9 +980,7 @@ func setKTLSCryptoInfo(fd int, direction int, version uint16, cipherSuite uint16
 			CipherType: TLS_CIPHER_CHACHA20_POLY1305,
 		}
 		copy(info.Key[:], key)
-		if len(iv) >= 12 {
-			copy(info.IV[:], iv[:12])
-		}
+		copy(info.IV[:], iv[:12])
 		if seq != nil {
 			copy(info.RecSeq[:], seq)
 		}
@@ -641,66 +993,13 @@ func setKTLSCryptoInfo(fd int, direction int, version uint16, cipherSuite uint16
 	}
 }
 
-// getRecordSeq reads the current TLS record sequence number from the kernel
-// via getsockopt(SOL_TLS, direction). The rec_seq field is an 8-byte big-endian
-// counter at a cipher-dependent offset within the tls_crypto_info struct.
-func getRecordSeq(fd int, direction int, cipherSuiteID uint16) (uint64, error) {
-	var size uint32
-	var recSeqOffset int
-	switch cipherSuiteID {
-	case tls.TLS_AES_128_GCM_SHA256:
-		size = uint32(unsafe.Sizeof(cryptoInfoAESGCM128{}))
-		recSeqOffset = 32
-	case tls.TLS_AES_256_GCM_SHA384:
-		size = uint32(unsafe.Sizeof(cryptoInfoAESGCM256{}))
-		recSeqOffset = 48
-	case tls.TLS_CHACHA20_POLY1305_SHA256:
-		size = uint32(unsafe.Sizeof(cryptoInfoChaCha20Poly1305{}))
-		recSeqOffset = 48
-	default:
-		return 0, fmt.Errorf("unsupported cipher suite for getRecordSeq: 0x%04x", cipherSuiteID)
-	}
-
-	buf := make([]byte, int(size))
-	_, _, errno := syscall.Syscall6(
-		syscall.SYS_GETSOCKOPT,
-		uintptr(fd),
-		uintptr(SOL_TLS),
-		uintptr(direction),
-		uintptr(unsafe.Pointer(&buf[0])),
-		uintptr(unsafe.Pointer(&size)),
-		0,
-	)
-	if errno != 0 {
-		return 0, errno
-	}
-	if int(size) < recSeqOffset+8 {
-		return 0, fmt.Errorf("short SOL_TLS getsockopt payload: got %d bytes", size)
-	}
-
-	seq := binary.BigEndian.Uint64(buf[recSeqOffset : recSeqOffset+8])
-	zeroBytes(buf) // zero full crypto_info (contains key material from kernel)
-	return seq, nil
-}
-
 // zeroBytes overwrites b with zeros using the memzero assembly routine.
-//
-// Why not clear(b): Go 1.26's compiler eliminates clear() on dead buffers
-// (verified: a function that fills a stack buffer then calls clear() compiles
-// to a bare RET).  memzero is implemented in assembly with //go:noescape,
-// making it immune to dead-store elimination.  See memzero_asm.go for the
-// full analysis and the migration checklist for when a stdlib secure-zero
-// API (crypto/subtle.Zero or stable runtime/secret) becomes available.
 func zeroBytes(b []byte) {
 	memzero(b)
 }
 
 // zeroCryptoInfo zeroes a stack-allocated crypto info struct after setsockopt
-// copies it to kernel space, preventing key material from lingering on the
-// stack.  Uses memzero (assembly, DSE-immune) via unsafe.Slice.
-//
-// Migrate to crypto/subtle.Zero or runtime/secret when available — see
-// memzero_asm.go for the checklist.
+// copies it to kernel space.
 func zeroCryptoInfo(ptr unsafe.Pointer, size uintptr) {
 	memzero(unsafe.Slice((*byte)(ptr), size))
 }

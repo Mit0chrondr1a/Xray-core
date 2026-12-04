@@ -171,8 +171,20 @@ func NewWriter(writer io.Writer) Writer {
 	}
 
 	iConn := writer
-	if statConn, ok := writer.(*stat.CounterConnection); ok {
+	var counter stats.Counter
+	if statConn, ok := writer.(*stat.CounterConnection); ok && statConn != nil {
 		iConn = statConn.Connection
+		counter = statConn.WriteCounter
+		if mw, ok := iConn.(Writer); ok {
+			if counter == nil {
+				return mw
+			}
+			return &statMultiBufferWriter{
+				Writer:  statConn,
+				writer:  mw,
+				counter: counter,
+			}
+		}
 	}
 
 	if isPacketWriter(iConn) {
@@ -181,11 +193,6 @@ func NewWriter(writer io.Writer) Writer {
 		}
 	}
 
-	var counter stats.Counter
-
-	if statConn, ok := writer.(*stat.CounterConnection); ok {
-		counter = statConn.WriteCounter
-	}
 	return &BufferToBytesWriter{
 		Writer:  iConn,
 		counter: counter,

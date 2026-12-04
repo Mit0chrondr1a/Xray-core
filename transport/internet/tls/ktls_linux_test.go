@@ -466,7 +466,7 @@ func TestNewKTLSKeyUpdateHandler(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			h := newKTLSKeyUpdateHandler(0, tc.suite, secret, secret)
+			h := newKTLSKeyUpdateHandler(nil, tc.suite, secret, secret)
 			if tc.wantNil && h != nil {
 				t.Fatal("expected nil handler for unsupported suite")
 			}
