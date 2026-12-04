@@ -322,6 +322,9 @@ func (*Handler) Network() []net.Network {
 // Process implements proxy.Inbound.Process().
 func (h *Handler) Process(ctx context.Context, network net.Network, connection stat.Connection, dispatch routing.Dispatcher) error {
 	iConn := stat.TryUnwrapStatsConn(connection)
+	if realityConn, ok := iConn.(*reality.Conn); ok && realityConn != nil {
+		defer realityConn.DisableRecordCap()
+	}
 
 	if h.decryption != nil {
 		var err error
@@ -480,6 +483,10 @@ func (h *Handler) Process(ctx context.Context, network net.Network, connection s
 			}
 			defer conn.Close()
 
+			if err := promoteFallbackKTLS(ctx, iConn); err != nil {
+				return err
+			}
+
 			serverReader := buf.NewReader(conn)
 			serverWriter := buf.NewWriter(conn)
 
@@ -604,6 +611,9 @@ func (h *Handler) Process(ctx context.Context, network net.Network, connection s
 	var rawInput **bytes.Buffer
 	switch requestAddons.Flow {
 	case vless.XRV:
+		if realityConn, ok := iConn.(*reality.Conn); ok {
+			realityConn.DisableRecordCap()
+		}
 		if account.Flow == requestAddons.Flow {
 			inbound.CanSpliceCopy = 2
 			switch request.Command {
@@ -648,12 +658,8 @@ func (h *Handler) Process(ctx context.Context, network net.Network, connection s
 			(request.Command == protocol.RequestCommandTCP || isMuxAndNotXUDP(request, first)) {
 			return errors.New("account " + account.ID.String() + " is rejected since the client flow is empty. Note that the pure TLS proxy has certain TLS in TLS characters.")
 		}
-		if request.Command != protocol.RequestCommandMux && request.Command != protocol.RequestCommandRvs {
-			if tlsConn, ok := iConn.(*tls.Conn); ok {
-				if err := tlsConn.HandshakeAndEnableKTLS(context.Background()); err != nil {
-					return errors.New("kTLS enable failed for non-Vision VLESS TLS connection").Base(err)
-				}
-			}
+		if err := promoteNonVisionKTLS(iConn, request.Command); err != nil {
+			return err
 		}
 	default:
 		return errors.New("unknown request flow " + requestAddons.Flow)
@@ -701,6 +707,56 @@ func (h *Handler) Process(ctx context.Context, network net.Network, connection s
 
 	if err := dispatch.DispatchLink(ctx, request.Destination(), link); err != nil {
 		return errors.New("failed to dispatch request").Base(err)
+	}
+	return nil
+}
+
+func shouldPromoteRealityNonVision(cmd protocol.RequestCommand) bool {
+	return cmd == protocol.RequestCommandTCP
+}
+
+func promoteFallbackKTLS(ctx context.Context, iConn net.Conn) error {
+	switch c := iConn.(type) {
+	case *reality.Conn:
+		if c == nil {
+			return nil
+		}
+		if err := c.EnableKTLS(); err != nil {
+			return errors.New("kTLS enable failed for VLESS REALITY fallback connection").Base(err)
+		}
+	case *tls.Conn:
+		if c == nil {
+			return nil
+		}
+		if err := c.HandshakeAndEnableKTLS(ctx); err != nil {
+			return errors.New("kTLS enable failed for VLESS TLS fallback connection").Base(err)
+		}
+	}
+	return nil
+}
+
+func promoteNonVisionKTLS(iConn net.Conn, cmd protocol.RequestCommand) error {
+	switch c := iConn.(type) {
+	case *tls.Conn:
+		if c == nil {
+			return nil
+		}
+		if cmd != protocol.RequestCommandMux && cmd != protocol.RequestCommandRvs {
+			if err := c.HandshakeAndEnableKTLS(context.Background()); err != nil {
+				return errors.New("kTLS enable failed for non-Vision VLESS TLS connection").Base(err)
+			}
+		}
+	case *reality.Conn:
+		if c == nil {
+			return nil
+		}
+		if shouldPromoteRealityNonVision(cmd) {
+			if err := c.EnableKTLS(); err != nil {
+				return errors.New("kTLS enable failed for non-Vision VLESS REALITY connection").Base(err)
+			}
+		} else {
+			c.DisableRecordCap()
+		}
 	}
 	return nil
 }

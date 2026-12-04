@@ -725,12 +725,16 @@ func UnwrapRawConn(conn net.Conn) (net.Conn, stats.Counter, stats.Counter) {
 			} else if utlsConn, ok := conn.(*tls.UConn); ok {
 				conn = utlsConn.NetConn()
 			} else if realityConn, ok := conn.(*reality.Conn); ok {
+				if realityConn.KTLSActive() {
+					return realityConn, readCounter, writerCounter
+				}
 				conn = realityConn.NetConn()
 			} else if realityUConn, ok := conn.(*reality.UConn); ok {
 				conn = realityUConn.NetConn()
 			}
 		}
 
+		conn = reality.UnwrapRecordCapConn(conn)
 		conn = finalmask.UnwrapTcpMask(conn)
 
 		if pc, ok := conn.(*proxyproto.Conn); ok {

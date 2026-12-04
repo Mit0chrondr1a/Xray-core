@@ -15,9 +15,11 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	gonet "net"
 	"net/http"
 	"reflect"
 	"regexp"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -38,8 +40,17 @@ import (
 
 type Conn struct {
 	*reality.Conn
+	ktls                atomic.Pointer[tls.KTLSState]
+	promoteMu           sync.Mutex
+	promoting           atomic.Bool
+	closed              atomic.Bool
+	writeClosed         atomic.Bool
+	capture             *tls.KeyCapture
+	recordCap           *recordCapConn
 	suppressCloseNotify atomic.Bool
 }
+
+const tlsCloseTimeout = 250 * time.Millisecond
 
 var _ buf.Writer = (*Conn)(nil)
 
@@ -47,15 +58,213 @@ func (c *Conn) WriteMultiBuffer(mb buf.MultiBuffer) error {
 	return tls.WriteCoalesced(c, mb)
 }
 
+// Read overrides reality.Conn.Read to route through kernel TLS RX once promoted.
+func (c *Conn) Read(b []byte) (int, error) {
+	if st := c.ktls.Load(); st != nil && st.Enabled {
+		return st.Read(b)
+	}
+	return c.Conn.Read(b)
+}
+
+// Write overrides reality.Conn.Write to route through kernel TLS TX once promoted.
+func (c *Conn) Write(b []byte) (int, error) {
+	if st := c.ktls.Load(); st != nil && st.Enabled {
+		return st.Write(b)
+	}
+	return c.Conn.Write(b)
+}
+
+// CloseWrite half-closes the write side safely whether in userspace or kTLS.
+func (c *Conn) CloseWrite() error {
+	if c == nil {
+		return gonet.ErrClosed
+	}
+	if st := c.ktls.Load(); st != nil && st.Enabled {
+		return st.CloseWrite(c.suppressCloseNotify.Load())
+	}
+	c.writeClosed.Store(true)
+	if st := c.ktls.Load(); st != nil && st.Enabled {
+		return st.CloseWrite(c.suppressCloseNotify.Load())
+	}
+	if c.promoting.Load() {
+		c.promoteMu.Lock()
+		st := c.ktls.Load()
+		c.promoteMu.Unlock()
+		if st != nil && st.Enabled {
+			return st.CloseWrite(c.suppressCloseNotify.Load())
+		}
+	}
+	// Re-check ktls after observing promoting==false in case promotion stored
+	// ktls and cleared promoting between the loads above.
+	if st := c.ktls.Load(); st != nil && st.Enabled {
+		return st.CloseWrite(c.suppressCloseNotify.Load())
+	}
+	if c.closed.Load() || c.Conn == nil {
+		return gonet.ErrClosed
+	}
+	return c.Conn.CloseWrite()
+}
+
 func (c *Conn) SuppressCloseNotify() {
 	c.suppressCloseNotify.Store(true)
 }
 
+// Close closes the connection safely across userspace and kTLS states and scrubs
+// any captured session secrets.
 func (c *Conn) Close() error {
+	if c == nil {
+		return nil
+	}
+	c.closed.Store(true)
+	c.DisableRecordCap()
+	if st := c.ktls.Load(); st != nil && st.Enabled {
+		return st.Close(c.suppressCloseNotify.Load())
+	}
+	if c.Conn == nil {
+		return nil
+	}
+	raw := c.Conn.NetConn()
+	if c.promoting.Load() {
+		if raw != nil {
+			return raw.Close()
+		}
+		return nil
+	}
+	// Re-check ktls after observing promoting==false in case promotion stored
+	// ktls and cleared promoting between the two loads above.
+	if st := c.ktls.Load(); st != nil && st.Enabled {
+		return st.Close(c.suppressCloseNotify.Load())
+	}
 	if c.suppressCloseNotify.Load() {
-		return c.Conn.NetConn().Close()
+		if raw != nil {
+			return raw.Close()
+		}
+		return nil
+	}
+	if raw != nil {
+		if err := raw.SetWriteDeadline(time.Now().Add(tlsCloseTimeout)); err != nil {
+			return raw.Close()
+		}
 	}
 	return c.Conn.Close()
+}
+
+// KTLSActive reports whether kernel TLS is active on this REALITY connection.
+func (c *Conn) KTLSActive() bool {
+	if c == nil {
+		return false
+	}
+	st := c.ktls.Load()
+	return st != nil && (st.TxReady || st.RxReady)
+}
+
+// DisableRecordCap disarms record-boundary read capping and scrubs captured keys.
+func (c *Conn) DisableRecordCap() {
+	if c == nil {
+		return
+	}
+	if c.recordCap != nil {
+		c.recordCap.DisableCap()
+	}
+	c.capture.Clear()
+}
+
+func promoteRealityKTLS(c *Conn) (*tls.KTLSState, error) {
+	if c == nil || c.Conn == nil {
+		return nil, nil
+	}
+	if c.capture != nil {
+		defer c.capture.Clear()
+	}
+	cs := c.ConnectionState()
+	if !cs.HandshakeComplete || cs.Version != gotls.VersionTLS13 || c.capture == nil {
+		return nil, nil
+	}
+	return tls.PromoteTLS13Conn(c.Conn, c.Conn.NetConn(), cs.CipherSuite, false, c.capture)
+}
+
+func (c *Conn) enableKTLSWith(promoteFn func(*Conn) (*tls.KTLSState, error)) (*tls.KTLSState, error) {
+	c.promoteMu.Lock()
+	defer c.promoteMu.Unlock()
+	defer c.DisableRecordCap()
+
+	if st := c.ktls.Load(); st != nil && st.Enabled {
+		return st, nil
+	}
+	if c.closed.Load() {
+		return nil, gonet.ErrClosed
+	}
+	if c.writeClosed.Load() {
+		return nil, nil
+	}
+
+	c.promoting.Store(true)
+	if c.closed.Load() {
+		c.promoting.Store(false)
+		return nil, gonet.ErrClosed
+	}
+	if c.writeClosed.Load() {
+		c.promoting.Store(false)
+		return nil, nil
+	}
+
+	state, err := promoteFn(c)
+	if err != nil {
+		c.promoting.Store(false)
+		return nil, err
+	}
+	if state != nil && state.Enabled {
+		c.ktls.Store(state)
+		c.promoting.Store(false)
+		if c.closed.Load() {
+			_ = state.Close(true)
+			return nil, gonet.ErrClosed
+		}
+		return state, nil
+	}
+
+	c.promoting.Store(false)
+	if c.closed.Load() {
+		return nil, gonet.ErrClosed
+	}
+	return nil, nil
+}
+
+// EnableKTLS attempts to promote a completed REALITY TLS 1.3 connection to
+// all-or-nothing bidirectional kernel TLS. Record-boundary capping and captured
+// keys are always disarmed before returning.
+func (c *Conn) EnableKTLS() error {
+	if c == nil {
+		return nil
+	}
+	state, err := c.enableKTLSWith(promoteRealityKTLS)
+	if err != nil {
+		return err
+	}
+	if state != nil && state.Enabled {
+		return nil
+	}
+	if c.Conn == nil {
+		return nil
+	}
+	logCtx := context.Background()
+	cs := c.ConnectionState()
+	switch {
+	case tls.KTLSDisabled():
+		errors.LogDebug(logCtx, "REALITY kTLS not enabled: disabled via XRAY_KTLS")
+	case cs.Version != gotls.VersionTLS13:
+		errors.LogDebug(logCtx, "REALITY kTLS not enabled: unsupported TLS version ", cs.Version)
+	case !isUnderlyingTCPConn(c.Conn.NetConn()):
+		errors.LogDebug(logCtx, "REALITY kTLS not enabled: underlying transport is not TCP")
+	default:
+		errors.LogDebug(logCtx, "REALITY kTLS not enabled: kernel/suite/permission/key extraction constraints")
+	}
+	return nil
+}
+
+func isUnderlyingTCPConn(conn net.Conn) bool {
+	_, ok := tls.UnwrapTCPConn(conn)
+	return ok
 }
 
 var (
@@ -96,8 +305,30 @@ func (c *Conn) HandshakeAddress() net.Address {
 }
 
 func Server(c net.Conn, config *reality.Config) (net.Conn, error) {
+	if runtime.GOOS == "linux" && config != nil && !tls.KTLSDisabled() {
+		if capConn := newRecordCapConn(c); capConn != nil {
+			capture := tls.NewKeyCapture(capConn.EnableCap)
+			capConn.onAutoDisable = capture.Clear
+			cloned := config.Clone()
+			cloned.KeyLogWriter = capture.WrapKeyLogWriter(cloned.KeyLogWriter)
+			realityConn, err := reality.Server(context.Background(), capConn, cloned)
+			if err != nil {
+				capConn.DisableCap()
+				capture.Clear()
+				return nil, err
+			}
+			return &Conn{
+				Conn:      realityConn,
+				capture:   capture,
+				recordCap: capConn,
+			}, nil
+		}
+	}
 	realityConn, err := reality.Server(context.Background(), c, config)
-	return &Conn{Conn: realityConn}, err
+	if err != nil {
+		return nil, err
+	}
+	return &Conn{Conn: realityConn}, nil
 }
 
 type UConn struct {

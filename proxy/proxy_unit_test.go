@@ -3,11 +3,29 @@ package proxy
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	gotls "crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/base64"
+	"encoding/hex"
 	"io"
+	"math/big"
+	"net"
+	"reflect"
+	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
+	"unsafe"
 
+	"github.com/pires/go-proxyproto"
+	goreality "github.com/xtls/reality"
 	"github.com/xtls/xray-core/app/dispatcher"
 	"github.com/xtls/xray-core/common/buf"
+	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/transport/internet/reality"
 	"github.com/xtls/xray-core/transport/internet/stat"
@@ -294,6 +312,171 @@ func TestUnwrapRawConnNil(t *testing.T) {
 	if writeCounter != nil {
 		t.Fatal("expected nil writeCounter for nil input")
 	}
+}
+
+func TestUnwrapRawConnRealityPeelsRecordCapAndProxyProto(t *testing.T) {
+	priv, _ := base64.RawURLEncoding.DecodeString("aGSYystUbf59_9_6LKRxD27rmSW_-2_nyd9YG_Gwbks")
+	pub, _ := base64.RawURLEncoding.DecodeString("E59WjnvZcQMu7tR7_BgyhycuEdBS-CtKxfImRCdAvFM")
+	shortID := make([]byte, 8)
+	_, _ = hex.Decode(shortID, []byte("0123456789abcdef"))
+
+	certPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("ecdsa.GenerateKey: %v", err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject: pkix.Name{
+			CommonName:   "example.com",
+			Organization: []string{strings.Repeat("x", 512)},
+		},
+		DNSNames:    []string{"example.com"},
+		NotBefore:   time.Now().Add(-time.Hour),
+		NotAfter:    time.Now().Add(time.Hour),
+		KeyUsage:    x509.KeyUsageDigitalSignature,
+		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &certPriv.PublicKey, certPriv)
+	if err != nil {
+		t.Fatalf("x509.CreateCertificate: %v", err)
+	}
+	cert := gotls.Certificate{Certificate: [][]byte{der}, PrivateKey: certPriv}
+
+	destLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("Listen dummy dest: %v", err)
+	}
+	destAddr := destLn.Addr().String()
+	for _, alpnKey := range []string{"0", "1", "2"} {
+		k := destAddr + " example.com " + alpnKey
+		goreality.GlobalPostHandshakeRecordsLens.Store(k, []int{})
+		t.Cleanup(func() { goreality.GlobalPostHandshakeRecordsLens.Delete(k) })
+	}
+	defer destLn.Close()
+	go func() {
+		for {
+			c, aerr := destLn.Accept()
+			if aerr != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+				tlsConn := gotls.Server(conn, &gotls.Config{
+					Certificates:           []gotls.Certificate{cert},
+					MinVersion:             gotls.VersionTLS13,
+					MaxVersion:             gotls.VersionTLS13,
+					NextProtos:             []string{"h2", "http/1.1"},
+					SessionTicketsDisabled: true,
+				})
+				_ = tlsConn.Handshake()
+				_, _ = io.Copy(io.Discard, tlsConn)
+			}(c)
+		}
+	}()
+
+	handshakeReality := func(st *testing.T, wrapProxyProto bool) (*reality.Conn, net.Conn, func()) {
+		st.Helper()
+		cli, srv := mustTCPPair(st)
+		deadline := time.Now().Add(5 * time.Second)
+		_ = cli.SetDeadline(deadline)
+		_ = srv.SetDeadline(deadline)
+		srvWrap := net.Conn(srv)
+		if wrapProxyProto {
+			srvWrap = proxyproto.NewConn(srv)
+		}
+
+		srvCfg := (&reality.Config{
+			Type:        "tcp",
+			Dest:        destAddr,
+			ServerNames: []string{"example.com"},
+			PrivateKey:  priv,
+			ShortIds:    [][]byte{shortID},
+		}).GetREALITYConfig()
+
+		cliCfg := &reality.Config{
+			Fingerprint: "chrome",
+			ServerName:  "example.com",
+			PublicKey:   pub,
+			ShortId:     shortID,
+		}
+
+		if wrapProxyProto {
+			if _, werr := cli.Write([]byte("PROXY TCP4 198.51.100.1 203.0.113.2 44444 443\r\n")); werr != nil {
+				_ = cli.Close()
+				_ = srv.Close()
+				st.Fatalf("cli.Write PROXY header failed: %v", werr)
+			}
+		}
+
+		type srvRes struct {
+			c   net.Conn
+			err error
+		}
+		srvCh := make(chan srvRes, 1)
+		go func() {
+			c, err := reality.Server(srvWrap, srvCfg)
+			srvCh <- srvRes{c: c, err: err}
+		}()
+
+		uConn, err := reality.UClient(cli, cliCfg, st.Context(), xnet.TCPDestination(xnet.LocalHostIP, 443))
+		if err != nil {
+			_ = cli.Close()
+			_ = srv.Close()
+			st.Fatalf("UClient failed: %v", err)
+		}
+		sr := <-srvCh
+		if sr.err != nil {
+			_ = uConn.Close()
+			_ = srv.Close()
+			st.Fatalf("reality.Server failed: %v", sr.err)
+		}
+		rc := sr.c.(*reality.Conn)
+		return rc, srv, func() {
+			_ = uConn.Close()
+			_ = rc.Close()
+		}
+	}
+
+	t.Run("tcp_recordCapConn_unwraps_to_TCPConn", func(t *testing.T) {
+		rc, srvTCP, cleanup := handshakeReality(t, false)
+		defer cleanup()
+
+		wrapped := &stat.CounterConnection{Connection: rc}
+		unwrapped, _, _ := UnwrapRawConn(wrapped)
+		if unwrapped != srvTCP {
+			t.Fatalf("UnwrapRawConn = %T (%p), want raw *net.TCPConn (%p)", unwrapped, unwrapped, srvTCP)
+		}
+	})
+
+	t.Run("proxyproto_recordCapConn_unwraps_to_TCPConn", func(t *testing.T) {
+		rc, srvTCP, cleanup := handshakeReality(t, true)
+		defer cleanup()
+
+		unwrapped, _, _ := UnwrapRawConn(rc)
+		if unwrapped != srvTCP {
+			t.Fatalf("UnwrapRawConn over proxyproto = %T (%p), want raw *net.TCPConn (%p)", unwrapped, unwrapped, srvTCP)
+		}
+	})
+
+	t.Run("promoted_ktls_returns_realityConn", func(t *testing.T) {
+		rc, _, cleanup := handshakeReality(t, false)
+		defer cleanup()
+
+		f, ok := reflect.TypeOf(rc).Elem().FieldByName("ktls")
+		if !ok || f.Type != reflect.TypeOf(atomic.Pointer[tls.KTLSState]{}) {
+			t.Fatalf("unexpected reality.Conn.ktls field layout: ok=%v type=%v", ok, f.Type)
+		}
+		ktlsPtr := (*atomic.Pointer[tls.KTLSState])(unsafe.Add(unsafe.Pointer(rc), f.Offset))
+		ktlsPtr.Store(&tls.KTLSState{Enabled: true, TxReady: true, RxReady: true})
+		defer ktlsPtr.Store(nil)
+
+		wrapped := &stat.CounterConnection{Connection: rc}
+		unwrapped, _, _ := UnwrapRawConn(wrapped)
+		if unwrapped != rc {
+			t.Fatalf("UnwrapRawConn with KTLSActive = %T (%p), want *reality.Conn (%p)", unwrapped, unwrapped, rc)
+		}
+	})
 }
 
 // --- VisionWriter / VisionReader CanSpliceCopy transitions ---
