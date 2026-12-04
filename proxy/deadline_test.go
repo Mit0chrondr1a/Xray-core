@@ -2,12 +2,29 @@ package proxy
 
 import (
 	goerrors "errors"
+	"io"
 	"net"
 	"testing"
 	"time"
 
 	"github.com/xtls/xray-core/transport/internet/splithttp"
 )
+
+type testDummyAddr string
+
+func (a testDummyAddr) Network() string { return "tcp" }
+func (a testDummyAddr) String() string  { return string(a) }
+
+type testEOFConn struct{}
+
+func (testEOFConn) Read([]byte) (int, error)         { return 0, io.EOF }
+func (testEOFConn) Write(b []byte) (int, error)      { return len(b), nil }
+func (testEOFConn) Close() error                     { return nil }
+func (testEOFConn) LocalAddr() net.Addr              { return testDummyAddr("eof-local") }
+func (testEOFConn) RemoteAddr() net.Addr             { return testDummyAddr("eof-remote") }
+func (testEOFConn) SetDeadline(time.Time) error      { return nil }
+func (testEOFConn) SetReadDeadline(time.Time) error  { return nil }
+func (testEOFConn) SetWriteDeadline(time.Time) error { return nil }
 
 type deadlineTestConn struct {
 	testEOFConn

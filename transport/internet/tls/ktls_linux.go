@@ -1,19 +1,9 @@
 // ktls_linux.go — kernel TLS offload for Linux.
 //
-// Two paths for kTLS key extraction:
-//
-//  1. KeyLogWriter capture (preferred for TLS 1.3): The Go TLS config is
-//     cloned per-connection with a keyCapture writer that intercepts
-//     CLIENT/SERVER_TRAFFIC_SECRET_0 lines. Keys are derived via
-//     HKDF-Expand-Label; only sequence numbers need reflection.
-//
-//  2. Full reflection (fallback, required for TLS 1.2): Walks unexported
-//     crypto/tls.halfConn fields to extract key, IV, and seq. This is
-//     fragile across Go versions; maxTestedGoVersion gates the warning.
-//
-// Rust native path (RustConn): When native.Available() is true, rustls
-// drives the handshake and installs kTLS directly from Rust. This file's
-// TryEnableKTLS is only used for the Go TLS path.
+// TLS 1.3 KeyLogWriter capture: The Go TLS config is cloned per-connection with
+// a keyCapture writer that intercepts CLIENT/SERVER_TRAFFIC_SECRET_0 lines.
+// Keys are derived via HKDF-Expand-Label; only sequence numbers use minimal
+// reflection.
 //
 // Probe caching: kernelKTLSSupportedCached() (basic ULP probe) and
 // probeFullKTLSForSuiteCached() (per-suite TX+RX probe) are cached via
@@ -33,7 +23,6 @@ import (
 	"io"
 	"net"
 	"reflect"
-	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -44,8 +33,6 @@ import (
 	xerrors "github.com/xtls/xray-core/common/errors"
 	"golang.org/x/sys/unix"
 )
-
-var extractKeysVersionWarnOnce sync.Once
 
 const (
 	SOL_TLS = 282
@@ -161,8 +148,7 @@ func setupKeyCapture(config *tls.Config) (*tls.Config, *keyCapture) {
 }
 
 // deriveKeysFromCapture derives kTLS keys from TLS 1.3 traffic secrets
-// captured via KeyLogWriter. This avoids the deep reflection needed by
-// extractTLSKeys for TLS 1.3 connections.
+// captured via KeyLogWriter.
 func deriveKeysFromCapture(capture *keyCapture, cipherSuite uint16, isClient bool) (*tlsKeys, error) {
 	clientSecret, serverSecret := capture.secrets()
 	if len(clientSecret) == 0 || len(serverSecret) == 0 {
@@ -290,16 +276,11 @@ func TryEnableKTLS(conn *Conn) KTLSState {
 	// Get the TLS connection state
 	cs := conn.ConnectionState()
 
-	// Only support TLS 1.2 and 1.3
-	var tlsVersion uint16
-	switch cs.Version {
-	case tls.VersionTLS12:
-		tlsVersion = TLS_1_2_VERSION
-	case tls.VersionTLS13:
-		tlsVersion = TLS_1_3_VERSION
-	default:
+	// Only support TLS 1.3 with KeyLogWriter capture
+	if cs.Version != tls.VersionTLS13 || conn.capture == nil {
 		return state
 	}
+	tlsVersion := uint16(TLS_1_3_VERSION)
 	if !isKTLSCipherSuiteSupported(cs.CipherSuite) {
 		return state
 	}
@@ -307,31 +288,19 @@ func TryEnableKTLS(conn *Conn) KTLSState {
 		return state
 	}
 
-	var keys *tlsKeys
-	var err error
-
-	// For TLS 1.3: try KeyLogWriter capture path first (more stable)
-	if cs.Version == tls.VersionTLS13 && conn.capture != nil {
-		keys, err = deriveKeysFromCapture(conn.capture, cs.CipherSuite, conn.isClient)
-		if err == nil {
-			// Get actual sequence numbers via minimal reflection
-			txSeq, rxSeq, seqErr := extractSeqOnly(conn.Conn)
-			if seqErr == nil {
-				keys.txSeq = txSeq
-				keys.rxSeq = rxSeq
-			}
-			// If seq extraction fails, keys still have zero sequences
-			// which may work if called immediately after handshake
-		}
+	keys, err := deriveKeysFromCapture(conn.capture, cs.CipherSuite, conn.isClient)
+	if err != nil {
+		return state
 	}
-
-	// Fallback: full reflection (always works for TLS 1.2, fallback for TLS 1.3)
-	if keys == nil {
-		keys, err = extractTLSKeys(conn.Conn)
-		if err != nil {
-			return state
-		}
+	// Get actual sequence numbers via minimal reflection; fail closed if unavailable
+	// so we never program zeroed sequences onto an already-active TLS socket.
+	txSeq, rxSeq, seqErr := extractSeqOnly(conn.Conn)
+	if seqErr != nil {
+		keys.zero()
+		return state
 	}
+	keys.txSeq = txSeq
+	keys.rxSeq = rxSeq
 
 	// Get the file descriptor
 	rawConn, err := tcpConn.SyscallConn()
@@ -418,8 +387,6 @@ func TryEnableKTLS(conn *Conn) KTLSState {
 var (
 	ktlsSupportOnce         sync.Once
 	ktlsSupportOK           atomic.Bool
-	fullKTLSOnce            sync.Once
-	fullKTLSOK              atomic.Bool
 	ktlsProbeCache          sync.Map
 	ktlsProbeRefreshes      atomic.Uint64
 	ktlsProbeRefreshSuccess atomic.Uint64
@@ -443,103 +410,6 @@ func kernelKTLSSupportedCachedLocked() bool {
 	return ktlsSupportOK.Load()
 }
 
-// NativeFullKTLSSupported reports whether this host supports full bidirectional
-// kTLS for the TLS 1.3 cipher suites used by native REALITY/TLS paths.
-// Suite probes run concurrently to reduce startup latency on throttled VPSes.
-func NativeFullKTLSSupported() bool {
-	ktlsProbeMu.Lock()
-	defer ktlsProbeMu.Unlock()
-	if fullKTLSOK.Load() {
-		return true
-	}
-	fullKTLSOnce.Do(func() {
-		fullKTLSOK.Store(probeFullKTLSAllSuitesLocked())
-	})
-	return fullKTLSOK.Load()
-}
-
-// probeFullKTLSAllSuites runs the suite probes and returns true only if all required suites pass.
-func probeFullKTLSAllSuites() bool {
-	ktlsProbeMu.Lock()
-	defer ktlsProbeMu.Unlock()
-	return probeFullKTLSAllSuitesLocked()
-}
-
-// probeFullKTLSAllSuitesLocked requires ktlsProbeMu.
-func probeFullKTLSAllSuitesLocked() bool {
-	if !kernelKTLSSupportedCachedLocked() {
-		xerrors.LogDebug(context.Background(), "kTLS full probe: kernel kTLS unavailable")
-		return false
-	}
-	suites := []uint16{
-		tls.TLS_AES_128_GCM_SHA256,
-		tls.TLS_AES_256_GCM_SHA384,
-		tls.TLS_CHACHA20_POLY1305_SHA256,
-	}
-	type probeResult struct {
-		suite uint16
-		ok    bool
-	}
-	ch := make(chan probeResult, len(suites))
-	for _, suite := range suites {
-		go func(s uint16) {
-			ch <- probeResult{suite: s, ok: probeFullKTLSForSuiteCached(TLS_1_3_VERSION, s)}
-		}(suite)
-	}
-	allOK := true
-	for range suites {
-		r := <-ch
-		if !r.ok {
-			xerrors.LogDebug(context.Background(), "kTLS full probe failed for TLS1.3 suite ", tls.CipherSuiteName(r.suite), " (", r.suite, ")")
-			allOK = false
-		}
-	}
-	if allOK {
-		xerrors.LogDebug(context.Background(), "kTLS full probe passed for required TLS1.3 suites")
-	}
-	return allOK
-}
-
-// NativeFullKTLSSupportedForTLSConfig reports whether native Rust TLS can be
-// safely used for this server TLS config without risking handshake-time hard
-// failures due to missing full bidirectional kTLS support.
-func NativeFullKTLSSupportedForTLSConfig(config *Config) bool {
-	// Re-probe if previous full probe failed to allow module autoloads to recover.
-	if !kernelKTLSSupportedCached() && !forceRefreshKTLSSupport() {
-		return false
-	}
-	tls12Enabled, tls13Enabled := nativeTLSConfigVersions(config)
-	if !tls12Enabled && !tls13Enabled {
-		// No natively supported protocol versions remain after applying explicit
-		// bounds; caller should fall back to the Go TLS path.
-		return false
-	}
-
-	if tls12Enabled {
-		for _, suite := range []uint16{
-			tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
-			tls.TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
-			tls.TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
-		} {
-			if !probeFullKTLSForSuiteCached(TLS_1_2_VERSION, suite) {
-				return false
-			}
-		}
-	}
-	if tls13Enabled {
-		for _, suite := range []uint16{
-			tls.TLS_AES_128_GCM_SHA256,
-			tls.TLS_AES_256_GCM_SHA384,
-			tls.TLS_CHACHA20_POLY1305_SHA256,
-		} {
-			if !probeFullKTLSForSuiteCached(TLS_1_3_VERSION, suite) && !forceRefreshFullKTLSProbe() {
-				return false
-			}
-		}
-	}
-	return true
-}
-
 // forceRefreshKTLSSupport clears cached kTLS kernel support and reprobes once.
 func forceRefreshKTLSSupport() bool {
 	ktlsProbeMu.Lock()
@@ -553,19 +423,6 @@ func forceRefreshKTLSSupport() bool {
 		ktlsProbeRefreshSuccess.Add(1)
 	}
 	return ok
-}
-
-// forceRefreshFullKTLSProbe clears cached full-suite probe and reruns it.
-func forceRefreshFullKTLSProbe() bool {
-	ktlsProbeMu.Lock()
-	defer ktlsProbeMu.Unlock()
-	fullKTLSOnce = sync.Once{}
-	fullKTLSOK.Store(probeFullKTLSAllSuitesLocked())
-	ktlsProbeRefreshes.Add(1)
-	if fullKTLSOK.Load() {
-		ktlsProbeRefreshSuccess.Add(1)
-	}
-	return fullKTLSOK.Load()
 }
 
 // KTLSProbeRefreshEpoch reports the number of forced kTLS capability refreshes.
@@ -586,37 +443,6 @@ func probeFullKTLSForSuiteCached(version uint16, cipherSuite uint16) bool {
 		entry.ok = probeFullKTLSForSuite(version, cipherSuite)
 	})
 	return entry.ok
-}
-
-func nativeTLSConfigVersions(config *Config) (tls12Enabled bool, tls13Enabled bool) {
-	lo := uint16(tls.VersionTLS12)
-	hi := uint16(tls.VersionTLS13)
-	if config != nil {
-		if v, ok := parseNativeTLSVersion(config.MinVersion); ok {
-			lo = v
-		}
-		if v, ok := parseNativeTLSVersion(config.MaxVersion); ok {
-			hi = v
-		}
-	}
-	tls12Enabled = lo <= tls.VersionTLS12 && hi >= tls.VersionTLS12
-	tls13Enabled = lo <= tls.VersionTLS13 && hi >= tls.VersionTLS13
-	return
-}
-
-func parseNativeTLSVersion(v string) (uint16, bool) {
-	switch v {
-	case "1.0":
-		return tls.VersionTLS10, true
-	case "1.1":
-		return tls.VersionTLS11, true
-	case "1.2":
-		return tls.VersionTLS12, true
-	case "1.3":
-		return tls.VersionTLS13, true
-	default:
-		return 0, false
-	}
 }
 
 func probeFullKTLSForSuite(version uint16, cipherSuite uint16) bool {
@@ -719,219 +545,6 @@ func (k *tlsKeys) zero() {
 	zeroBytes(k.rxIV)
 	zeroBytes(k.txSecret)
 	zeroBytes(k.rxSecret)
-}
-
-// maxTestedGoVersion is the newest Go version against which reflective key
-// extraction has been verified. Bump after confirming crypto/tls internals
-// are unchanged in a new Go release.
-const maxTestedGoVersion = "go1.26"
-
-// extractTLSKeys extracts TLS keys from a tls.Conn using reflection.
-// This is necessarily fragile and depends on Go's internal tls.Conn structure.
-func extractTLSKeys(conn *tls.Conn) (*tlsKeys, error) {
-	if !strings.HasPrefix(runtime.Version(), maxTestedGoVersion) {
-		// Log once per new Go version so operators know reflection may break.
-		extractKeysVersionWarnOnce.Do(func() {
-			xerrors.LogWarning(context.Background(),
-				"ktls: extractTLSKeys tested up to ", maxTestedGoVersion,
-				", running ", runtime.Version(), " — monitor for failures")
-		})
-	}
-	// Access the unexported fields via reflection
-	connVal := reflect.ValueOf(conn).Elem()
-
-	// Get the "out" (tx) and "in" (rx) half-connections
-	outVal := connVal.FieldByName("out")
-	inVal := connVal.FieldByName("in")
-
-	if !outVal.IsValid() || !inVal.IsValid() {
-		return nil, fmt.Errorf("cannot access tls.Conn internal fields")
-	}
-
-	keys := &tlsKeys{}
-
-	// Extract keys from halfConn structures
-	var err error
-	keys.txKey, keys.txIV, keys.txSeq, keys.txSecret, err = extractHalfConnKeys(outVal)
-	if err != nil {
-		return nil, fmt.Errorf("extract TX keys: %w", err)
-	}
-
-	keys.rxKey, keys.rxIV, keys.rxSeq, keys.rxSecret, err = extractHalfConnKeys(inVal)
-	if err != nil {
-		return nil, fmt.Errorf("extract RX keys: %w", err)
-	}
-
-	return keys, nil
-}
-
-// extractHalfConnKeys extracts key, IV, sequence number, and traffic secret from a halfConn.
-func extractHalfConnKeys(halfConn reflect.Value) (key, iv, seq, secret []byte, err error) {
-	// Get the sequence number
-	seqField := halfConn.FieldByName("seq")
-	if seqField.IsValid() && seqField.Kind() == reflect.Array {
-		seqBytes := make([]byte, seqField.Len())
-		for i := 0; i < seqField.Len(); i++ {
-			seqBytes[i] = byte(seqField.Index(i).Uint())
-		}
-		seq = seqBytes
-	}
-
-	// Extract traffic secret (TLS 1.3 only; nil for TLS 1.2)
-	secretField := halfConn.FieldByName("trafficSecret")
-	if secretField.IsValid() && secretField.Kind() == reflect.Slice {
-		secret = fieldToBytes(secretField)
-	}
-
-	// Get the cipher (which is an AEAD interface)
-	cipherField := halfConn.FieldByName("cipher")
-	if !cipherField.IsValid() || cipherField.IsNil() {
-		return nil, nil, nil, nil, fmt.Errorf("cipher field not found or nil")
-	}
-
-	// The cipher is wrapped in a struct that contains the key and nonce.
-	// For TLS 1.3, it's a *tls.cipherSuiteTLS13 with an AEAD.
-	// For TLS 1.2, it's a crypto/cipher.AEAD directly.
-	// We need to dig into the implementation to find the key.
-	cipherVal := cipherField
-	if cipherVal.Kind() == reflect.Interface || cipherVal.Kind() == reflect.Ptr {
-		cipherVal = cipherVal.Elem()
-	}
-	if !cipherVal.IsValid() {
-		return nil, nil, nil, nil, fmt.Errorf("cipher value not valid")
-	}
-
-	// Try to find key and nonce fields
-	if keyField := findField(cipherVal, "key"); keyField.IsValid() {
-		key = fieldToBytes(keyField)
-	}
-	if key == nil {
-		// AES-GCM implementations often expose only expanded round keys.
-		key = extractExpandedAESKey(cipherVal)
-	}
-	if ivField := findField(cipherVal, "nonceMask"); ivField.IsValid() {
-		iv = fieldToBytes(ivField)
-	} else if ivField := findField(cipherVal, "fixedNonce"); ivField.IsValid() {
-		iv = fieldToBytes(ivField)
-	} else if ivField := findField(cipherVal, "nonce"); ivField.IsValid() {
-		iv = fieldToBytes(ivField)
-	}
-
-	if key == nil || iv == nil {
-		return nil, nil, nil, nil, fmt.Errorf("could not extract key or IV from cipher")
-	}
-
-	return key, iv, seq, secret, nil
-}
-
-// findField recursively searches for a named field in a reflect.Value.
-func findField(v reflect.Value, name string) reflect.Value {
-	return findFieldRecursive(v, name, 0)
-}
-
-func findFieldRecursive(v reflect.Value, name string, depth int) reflect.Value {
-	if depth > 16 || !v.IsValid() {
-		return reflect.Value{}
-	}
-	if v.Kind() == reflect.Interface || v.Kind() == reflect.Ptr {
-		if v.IsNil() {
-			return reflect.Value{}
-		}
-		return findFieldRecursive(v.Elem(), name, depth+1)
-	}
-	if v.Kind() != reflect.Struct {
-		return reflect.Value{}
-	}
-
-	// Direct field
-	if f := v.FieldByName(name); f.IsValid() {
-		return f
-	}
-
-	// Search nested fields
-	for i := 0; i < v.NumField(); i++ {
-		field := v.Field(i)
-		if result := findFieldRecursive(field, name, depth+1); result.IsValid() {
-			return result
-		}
-	}
-
-	return reflect.Value{}
-}
-
-// fieldToBytes converts a reflect.Value to a byte slice.
-func fieldToBytes(v reflect.Value) []byte {
-	switch v.Kind() {
-	case reflect.Slice:
-		if v.Type().Elem().Kind() == reflect.Uint8 {
-			return append([]byte(nil), v.Bytes()...)
-		}
-	case reflect.Array:
-		bytes := make([]byte, v.Len())
-		for i := 0; i < v.Len(); i++ {
-			bytes[i] = byte(v.Index(i).Uint())
-		}
-		return bytes
-	}
-	return nil
-}
-
-// extractExpandedAESKey extracts the original AES key from expanded round keys.
-func extractExpandedAESKey(v reflect.Value) []byte {
-	return extractExpandedAESKeyRecursive(v, 0)
-}
-
-func extractExpandedAESKeyRecursive(v reflect.Value, depth int) []byte {
-	if depth > 16 || !v.IsValid() {
-		return nil
-	}
-	if v.Kind() == reflect.Interface || v.Kind() == reflect.Ptr {
-		if v.IsNil() {
-			return nil
-		}
-		return extractExpandedAESKeyRecursive(v.Elem(), depth+1)
-	}
-	if v.Kind() != reflect.Struct {
-		return nil
-	}
-
-	roundsField := v.FieldByName("rounds")
-	encField := v.FieldByName("enc")
-	if roundsField.IsValid() && encField.IsValid() {
-		rounds := -1
-		switch roundsField.Kind() {
-		case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
-			rounds = int(roundsField.Int())
-		case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
-			rounds = int(roundsField.Uint())
-		}
-		keyWords := 0
-		switch rounds {
-		case 10:
-			keyWords = 4 // AES-128
-		case 12:
-			keyWords = 6 // AES-192
-		case 14:
-			keyWords = 8 // AES-256
-		}
-		if keyWords > 0 && (encField.Kind() == reflect.Array || encField.Kind() == reflect.Slice) {
-			if encField.Type().Elem().Kind() == reflect.Uint32 && encField.Len() >= keyWords {
-				key := make([]byte, keyWords*4)
-				for i := 0; i < keyWords; i++ {
-					binary.BigEndian.PutUint32(key[i*4:], uint32(encField.Index(i).Uint()))
-				}
-				return key
-			}
-		}
-	}
-
-	for i := 0; i < v.NumField(); i++ {
-		if key := extractExpandedAESKeyRecursive(v.Field(i), depth+1); key != nil {
-			return key
-		}
-	}
-
-	return nil
 }
 
 // setKTLSSockopt performs the setsockopt syscall for kTLS crypto info.

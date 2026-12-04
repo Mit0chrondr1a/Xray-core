@@ -26,13 +26,8 @@ const (
 	fullHandlerKey            ctx.SessionKey = 10 // outbound gets full handler
 	mitmAlpn11Key             ctx.SessionKey = 11 // used by TLS dialer
 	mitmServerNameKey         ctx.SessionKey = 12 // used by TLS dialer
-	visionFlowKey             ctx.SessionKey = 13 // VLESS Vision flow active — skip kTLS-producing Rust paths
-	visionSharedParentKey     ctx.SessionKey = 14 // main-compatible Vision lane for shared mux/rvs parents
-	visionSignalKey           ctx.SessionKey = 16 // per-flow Vision command signal channel
-	visionTimestampsKey       ctx.SessionKey = 17 // per-flow Vision timestamp storage
-	flowTimingsKey            ctx.SessionKey = 18 // per-flow latency timing storage
-	visionRawWriterProofKey   ctx.SessionKey = 19 // per-flow physical writer commit proof
-	streamSettingsKey         ctx.SessionKey = 20 // inbound stream settings (upstream key 13 is taken by visionFlowKey)
+
+	streamSettingsKey ctx.SessionKey = 13
 )
 
 func ContextWithInbound(ctx context.Context, inbound *Inbound) context.Context {
@@ -202,82 +197,6 @@ func MitmServerNameFromContext(ctx context.Context) string {
 		return val
 	}
 	return ""
-}
-
-// ContextWithVisionFlow marks the context as carrying a VLESS Vision flow.
-// Transport layers check this to skip kTLS-producing Rust native paths,
-// since Vision strips outer TLS and kTLS is incompatible.
-func ContextWithVisionFlow(ctx context.Context, vision bool) context.Context {
-	return context.WithValue(ctx, visionFlowKey, vision)
-}
-
-// VisionFlowFromContext reports whether the context carries a Vision flow.
-func VisionFlowFromContext(ctx context.Context) bool {
-	if val, ok := ctx.Value(visionFlowKey).(bool); ok {
-		return val
-	}
-	return false
-}
-
-// ContextWithVisionSharedParent marks the context as using main-compatible
-// Vision behavior for shared mux/rvs parents.
-func ContextWithVisionSharedParent(ctx context.Context, shared bool) context.Context {
-	return context.WithValue(ctx, visionSharedParentKey, shared)
-}
-
-// VisionSharedParentFromContext reports whether the context should keep Vision
-// handling on the main-compatible shared-parent lane.
-func VisionSharedParentFromContext(ctx context.Context) bool {
-	if val, ok := ctx.Value(visionSharedParentKey).(bool); ok {
-		return val
-	}
-	return false
-}
-
-// ContextWithVisionSignal stores the per-flow Vision command channel.
-func ContextWithVisionSignal(ctx context.Context, ch chan VisionSignal) context.Context {
-	return context.WithValue(ctx, visionSignalKey, ch)
-}
-
-// VisionSignalFromContext returns the per-flow Vision command channel if present.
-func VisionSignalFromContext(ctx context.Context) chan VisionSignal {
-	if val, ok := ctx.Value(visionSignalKey).(chan VisionSignal); ok {
-		return val
-	}
-	return nil
-}
-
-func ContextWithVisionTimestamps(ctx context.Context, timestamps *VisionTimestamps) context.Context {
-	return context.WithValue(ctx, visionTimestampsKey, timestamps)
-}
-
-func VisionTimestampsFromContext(ctx context.Context) *VisionTimestamps {
-	if val, ok := ctx.Value(visionTimestampsKey).(*VisionTimestamps); ok {
-		return val
-	}
-	return nil
-}
-
-func ContextWithVisionRawWriterProof(ctx context.Context, proof *VisionRawWriterProof) context.Context {
-	return context.WithValue(ctx, visionRawWriterProofKey, proof)
-}
-
-func VisionRawWriterProofFromContext(ctx context.Context) *VisionRawWriterProof {
-	if val, ok := ctx.Value(visionRawWriterProofKey).(*VisionRawWriterProof); ok {
-		return val
-	}
-	return nil
-}
-
-func ContextWithFlowTimings(ctx context.Context, timings *FlowTimings) context.Context {
-	return context.WithValue(ctx, flowTimingsKey, timings)
-}
-
-func FlowTimingsFromContext(ctx context.Context) *FlowTimings {
-	if val, ok := ctx.Value(flowTimingsKey).(*FlowTimings); ok {
-		return val
-	}
-	return nil
 }
 
 func ContextWithStreamSettings(ctx context.Context, streamSettings any) context.Context {

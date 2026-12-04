@@ -29,9 +29,7 @@ import (
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/crypto"
 	"github.com/xtls/xray-core/common/errors"
-	"github.com/xtls/xray-core/common/native"
 	"github.com/xtls/xray-core/common/net"
-	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/common/utils"
 	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/transport/internet/tls"
@@ -250,68 +248,6 @@ func UClient(c net.Conn, config *Config, ctx context.Context, dest net.Destinati
 		}
 		aead.Seal(hello.SessionId[:0], hello.Random[20:], hello.SessionId[:16], hello.Raw)
 		copy(hello.Raw[39:], hello.SessionId)
-	}
-	// Try Rust native path only when full bidirectional kTLS is available and
-	// no extra ML-DSA verification is configured.
-	fullKTLS := tls.NativeFullKTLSSupported()
-	nativePathEligible := native.Available() && fullKTLS &&
-		len(config.Mldsa65Verify) == 0 &&
-		!session.VisionFlowFromContext(ctx) // Vision strips outer TLS — kTLS incompatible
-	if !nativePathEligible {
-		errors.LogDebug(ctx,
-			"REALITY native client path disabled: nativeAvailable=", native.Available(),
-			" fullKTLS=", fullKTLS,
-			" hasMldsa65Verify=", len(config.Mldsa65Verify) > 0,
-		)
-	}
-	if nativePathEligible {
-		ecdhe := uConn.HandshakeState.State13.KeyShareKeys.Ecdhe
-		if ecdhe == nil {
-			ecdhe = uConn.HandshakeState.State13.KeyShareKeys.MlkemEcdhe
-		}
-		if ecdhe != nil {
-			fd, fdErr := tls.ExtractFd(c)
-			if fdErr == nil {
-				realityCfg := native.RealityConfigNew(true)
-				if realityCfg != nil {
-					defer native.RealityConfigFree(realityCfg)
-					native.RealityConfigSetServerPubkey(realityCfg, config.PublicKey)
-					native.RealityConfigSetShortId(realityCfg, config.ShortId)
-					native.RealityConfigSetVersion(realityCfg, core.Version_x, core.Version_y, core.Version_z)
-					ecdhPriv := ecdhe.Bytes()
-					if len(ecdhPriv) == 32 {
-						result, rustErr := native.RealityClientConnect(fd, uConn.HandshakeState.Hello.Raw, ecdhPriv, realityCfg)
-						if rustErr == nil {
-							if result != nil && result.KtlsTx && result.KtlsRx {
-								errors.LogDebug(ctx,
-									"[kind=reality.ktls_seq] native client kTLS install: rx_seq_start=", result.RxSeqStart,
-									" cipher_suite=", result.CipherSuite,
-									" tx=", result.KtlsTx, " rx=", result.KtlsRx,
-								)
-								errors.LogDebug(ctx, "REALITY native client path active: wrapped as *tls.RustConn")
-								return tls.NewRustConnChecked(c, result, uConn.ServerName)
-							}
-							// Handshake succeeded but kTLS incomplete — socket data
-							// already consumed by Rust TLS engine, Go/uTLS fallback
-							// would attempt a second handshake and fail.
-							if result != nil && result.StateHandle != nil {
-								native.TlsStateFree(result.StateHandle)
-							}
-							return nil, errors.New("REALITY: Rust handshake succeeded but kTLS incomplete")
-						}
-						// Rust native client path may have already consumed socket bytes.
-						// Do not fall back to Go/uTLS on this same connection.
-						return nil, rustErr
-					}
-					errors.LogDebug(ctx, "REALITY native client path skipped: unsupported ECDHE private key length ", len(ecdhPriv))
-				}
-				errors.LogDebug(ctx, "REALITY native client path skipped: failed to allocate native reality config")
-			} else {
-				errors.LogDebugInner(ctx, fdErr, "REALITY native client path skipped: failed to extract fd")
-			}
-		} else {
-			errors.LogDebug(ctx, "REALITY native client path skipped: missing ECDHE keyshare")
-		}
 	}
 	if err := uConn.HandshakeContext(ctx); err != nil {
 		return nil, err

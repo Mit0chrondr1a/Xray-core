@@ -227,13 +227,12 @@ func (t *Handler) HandleConnection(conn net.Conn, destination net.Destination) {
 	inbound := session.Inbound{
 		Name:          "tun",
 		Tag:           t.tag,
-		CanSpliceCopy: int32(session.CopyGateForcedUserspace),
+		CanSpliceCopy: 3,
 		Source:        source,
 		User: &protocol.MemoryUser{
 			Level: t.config.UserLevel,
 		},
 	}
-	inbound.SetCopyGateReason(session.CopyGateReasonSecurityGuard)
 
 	ctx = session.ContextWithInbound(ctx, &inbound)
 	ctx = session.ContextWithContent(ctx, &session.Content{

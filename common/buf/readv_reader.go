@@ -35,12 +35,12 @@ func (s *allocStrategy) Adjust(n uint32) {
 	}
 }
 
-func (s *allocStrategy) Alloc(bufs *[8]*Buffer) []*Buffer {
-	n := s.current
-	for i := uint32(0); i < n; i++ {
-		bufs[i] = New()
+func (s *allocStrategy) Alloc() []*Buffer {
+	bs := make([]*Buffer, s.current)
+	for i := range bs {
+		bs[i] = New()
 	}
-	return bufs[:n]
+	return bs
 }
 
 type multiReader interface {
@@ -56,7 +56,6 @@ type ReadVReader struct {
 	mr      multiReader
 	alloc   allocStrategy
 	counter stats.Counter
-	bufs    [8]*Buffer // pre-allocated array to avoid per-read slice allocation
 }
 
 // NewReadVReader creates a new ReadVReader.
@@ -73,7 +72,7 @@ func NewReadVReader(reader io.Reader, rawConn syscall.RawConn, counter stats.Cou
 }
 
 func (r *ReadVReader) readMulti() (MultiBuffer, error) {
-	bs := r.alloc.Alloc(&r.bufs)
+	bs := r.alloc.Alloc()
 
 	r.mr.Init(bs)
 	var nBytes int32
@@ -117,14 +116,7 @@ func (r *ReadVReader) readMulti() (MultiBuffer, error) {
 		bs[i] = nil
 	}
 
-	// Return an owned slice so callers can retain/release it safely.
-	// bs points to r.bufs backing array, which is reused on next read.
-	mb := make(MultiBuffer, nBuf)
-	copy(mb, bs[:nBuf])
-	for i := 0; i < nBuf; i++ {
-		bs[i] = nil
-	}
-	return mb, nil
+	return MultiBuffer(bs[:nBuf]), nil
 }
 
 // ReadMultiBuffer implements Reader.

@@ -8,11 +8,6 @@ import (
 	"github.com/xtls/xray-core/common/serial"
 )
 
-// GetMultiBuffer returns a fresh MultiBuffer with a reasonable default capacity.
-func GetMultiBuffer() MultiBuffer {
-	return make(MultiBuffer, 0, 16)
-}
-
 // ReadAllToBytes reads all content from the reader into a byte array, until EOF.
 func ReadAllToBytes(reader io.Reader) ([]byte, error) {
 	mb, err := ReadFrom(reader)
@@ -107,7 +102,7 @@ const maxReadFromBytes = 64 * 1024 * 1024 // 64 MiB
 // ReadFrom reads all content from reader until EOF.
 // It returns an error if the total data exceeds maxReadFromBytes (64 MiB).
 func ReadFrom(reader io.Reader) (MultiBuffer, error) {
-	mb := GetMultiBuffer()
+	mb := make(MultiBuffer, 0, 16)
 	totalBytes := int32(0)
 	for {
 		b := New()
@@ -176,7 +171,7 @@ func Compact(mb MultiBuffer) MultiBuffer {
 		return mb
 	}
 
-	mb2 := GetMultiBuffer()
+	mb2 := make(MultiBuffer, 0, len(mb))
 	last := mb[0]
 
 	for i := 1; i < len(mb); i++ {
@@ -242,7 +237,7 @@ func SplitSize(mb MultiBuffer, size int32) (MultiBuffer, MultiBuffer) {
 
 // SplitMulti splits the beginning of the MultiBuffer into first one, the index i and after into second one
 func SplitMulti(mb MultiBuffer, i int) (MultiBuffer, MultiBuffer) {
-	mb2 := GetMultiBuffer()
+	mb2 := make(MultiBuffer, 0, len(mb))
 	if i < len(mb) && i >= 0 {
 		mb2 = append(mb2, mb[i:]...)
 		for j := i; j < len(mb); j++ {

@@ -1,15 +1,12 @@
 package freedom
 
 import (
-	"context"
 	goerrors "errors"
 	"io"
 	"syscall"
 	"testing"
 
 	"github.com/xtls/xray-core/common/buf"
-	"github.com/xtls/xray-core/common/net"
-	"github.com/xtls/xray-core/common/session"
 )
 
 type errReader struct {
@@ -90,89 +87,5 @@ func TestIsExpectedRequestReadErrorWriteStreamCancel(t *testing.T) {
 	}
 	if isExpectedRequestReadError(err) {
 		t.Fatal("write-side stream CANCEL must not be treated as request-closure")
-	}
-}
-
-func TestClassifyEgressDialFailureTimeout(t *testing.T) {
-	class, ok := classifyEgressDialFailure(goerrors.New("dial tcp 1.1.1.1:443: connect: connection timed out"))
-	if !ok {
-		t.Fatal("expected timeout failure to be classified")
-	}
-	if class != "timeout" {
-		t.Fatalf("expected timeout class, got %q", class)
-	}
-}
-
-func TestClassifyEgressDialFailureNoRoute(t *testing.T) {
-	class, ok := classifyEgressDialFailure(goerrors.New("dial tcp 1.1.1.1:443: connect: no route to host"))
-	if !ok {
-		t.Fatal("expected no_route failure to be classified")
-	}
-	if class != "no_route" {
-		t.Fatalf("expected no_route class, got %q", class)
-	}
-}
-
-func TestClassifyEgressDialFailureRefused(t *testing.T) {
-	class, ok := classifyEgressDialFailure(goerrors.New("dial tcp 1.1.1.1:443: connect: connection refused"))
-	if !ok {
-		t.Fatal("expected refused failure to be classified")
-	}
-	if class != "refused" {
-		t.Fatalf("expected refused class, got %q", class)
-	}
-}
-
-func TestClassifyEgressDialFailureContextCancelled(t *testing.T) {
-	if class, ok := classifyEgressDialFailure(context.Canceled); ok {
-		t.Fatalf("expected context cancel to be ignored, got %q", class)
-	}
-}
-
-func TestShouldBypassEgressFastFail(t *testing.T) {
-	tests := []struct {
-		name   string
-		ctx    context.Context
-		dest   net.Destination
-		expect bool
-	}{
-		{
-			name:   "dns_control_always_single_shot",
-			ctx:    context.Background(),
-			dest:   net.TCPDestination(net.IPAddress([]byte{1, 1, 1, 1}), net.Port(53)),
-			expect: true,
-		},
-		{
-			name:   "vision_literal_ip_tcp_single_shot",
-			ctx:    session.ContextWithVisionFlow(context.Background(), true),
-			dest:   net.TCPDestination(net.IPAddress([]byte{173, 252, 108, 21}), net.Port(5222)),
-			expect: true,
-		},
-		{
-			name:   "vision_domain_tcp_keeps_retry_path",
-			ctx:    session.ContextWithVisionFlow(context.Background(), true),
-			dest:   net.TCPDestination(net.DomainAddress("i.instagram.com"), net.Port(443)),
-			expect: false,
-		},
-		{
-			name:   "non_vision_literal_ip_tcp_keeps_retry_path",
-			ctx:    context.Background(),
-			dest:   net.TCPDestination(net.IPAddress([]byte{173, 252, 108, 21}), net.Port(5222)),
-			expect: false,
-		},
-		{
-			name:   "vision_literal_ip_udp_keeps_retry_path",
-			ctx:    session.ContextWithVisionFlow(context.Background(), true),
-			dest:   net.UDPDestination(net.IPAddress([]byte{173, 252, 108, 21}), net.Port(5222)),
-			expect: false,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			if got := shouldBypassEgressFastFail(tt.ctx, tt.dest); got != tt.expect {
-				t.Fatalf("shouldBypassEgressFastFail() = %v, want %v", got, tt.expect)
-			}
-		})
 	}
 }

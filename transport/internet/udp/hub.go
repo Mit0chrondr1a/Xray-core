@@ -71,11 +71,7 @@ func ListenUDP(ctx context.Context, address net.Address, port net.Port, streamSe
 	hub.udpConn, _ = hub.conn.(*net.UDPConn)
 	hub.cache = make(chan *udp.Packet, hub.capacity)
 
-	if hub.udpConn != nil && canUseBatchRead() {
-		go hub.startBatch()
-	} else {
-		go hub.start()
-	}
+	go hub.start()
 	return hub, nil
 }
 
@@ -93,14 +89,8 @@ func (h *Hub) WriteTo(payload []byte, dest net.Destination) (int, error) {
 }
 
 func (h *Hub) start() {
-	h.startSingle(true)
-}
-
-func (h *Hub) startSingle(closeCache bool) {
 	c := h.cache
-	if closeCache {
-		defer close(c)
-	}
+	defer close(c)
 
 	oobBytes := make([]byte, 256)
 

@@ -30,16 +30,6 @@ func KTLSSupported() bool {
 	return false
 }
 
-// NativeFullKTLSSupported returns false on non-Linux platforms.
-func NativeFullKTLSSupported() bool {
-	return false
-}
-
-// NativeFullKTLSSupportedForTLSConfig returns false on non-Linux platforms.
-func NativeFullKTLSSupportedForTLSConfig(*Config) bool {
-	return false
-}
-
 // KTLSProbeRefreshEpoch returns zero on non-Linux platforms.
 func KTLSProbeRefreshEpoch() uint64 {
 	return 0

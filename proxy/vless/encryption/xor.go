@@ -5,12 +5,12 @@ import (
 	"crypto/cipher"
 	"net"
 
-	"github.com/xtls/xray-core/common/native"
+	"lukechampine.com/blake3"
 )
 
 func NewCTR(key, iv []byte) cipher.Stream {
 	k := make([]byte, 32)
-	native.Blake3DeriveKey(k, "VLESS", key) // avoids using key directly
+	blake3.DeriveKey(k, "VLESS", key) // avoids using key directly
 	block, _ := aes.NewCipher(k)
 	return cipher.NewCTR(block, iv)
 	//chacha20.NewUnauthenticatedCipher()

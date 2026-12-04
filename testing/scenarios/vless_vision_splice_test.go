@@ -23,7 +23,6 @@ import (
 	"github.com/xtls/xray-core/common/serial"
 	"github.com/xtls/xray-core/common/uuid"
 	core "github.com/xtls/xray-core/core"
-	"github.com/xtls/xray-core/proxy"
 	"github.com/xtls/xray-core/proxy/dokodemo"
 	"github.com/xtls/xray-core/proxy/freedom"
 	"github.com/xtls/xray-core/proxy/vless"
@@ -227,16 +226,12 @@ func runVisionSpliceScenario(t *testing.T, serverStream, clientStream *internet.
 	defer CloseAllServers(clients)
 
 	const flows = 4
-	before := proxy.VisionGoTLSLaneSpliceFlows()
 	var errg errgroup.Group
 	for range flows {
 		errg.Go(visionSpliceExchange(clientPort, 8<<20, 48<<10))
 	}
 	if err := errg.Wait(); err != nil {
 		t.Fatal(err)
-	}
-	if got := proxy.VisionGoTLSLaneSpliceFlows() - before; got != flows {
-		t.Fatalf("server spliced %d of %d Vision response legs; the Go TLS/REALITY inbound must splice after the direct-copy switch, as upstream does", got, flows)
 	}
 }
 

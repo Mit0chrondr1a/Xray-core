@@ -98,7 +98,7 @@ func (h *Handler) process(ctx context.Context, link *transport.Link, dialer inte
 		return nil, nil, errors.New("target not specified")
 	}
 	ob.Name = "vmess"
-	ob.SetCopyGate(session.CopyGateForcedUserspace, session.CopyGateReasonSecurityGuard)
+	ob.CanSpliceCopy = 3
 
 	rec := h.server
 	var conn stat.Connection

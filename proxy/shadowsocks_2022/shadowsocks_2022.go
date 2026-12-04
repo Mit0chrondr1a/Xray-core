@@ -110,7 +110,7 @@ func (s *ServerUDPSession) EnsureLink(
 // ResetTCPConn sets SO_LINGER to 0 per SIP022 §3.1.4 to consistently send RST on close
 // when handshake or header validation fails.
 func ResetTCPConn(conn net.Conn) {
-	rawConn, _, _, _ := proxy.UnwrapRawConn(conn)
+	rawConn, _, _ := proxy.UnwrapRawConn(conn)
 	if tcpConn, ok := rawConn.(*net.TCPConn); ok {
 		_ = tcpConn.SetLinger(0)
 	}

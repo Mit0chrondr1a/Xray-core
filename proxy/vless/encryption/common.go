@@ -15,8 +15,8 @@ import (
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/crypto"
 	"github.com/xtls/xray-core/common/errors"
-	"github.com/xtls/xray-core/common/native"
 	"golang.org/x/crypto/chacha20poly1305"
+	"lukechampine.com/blake3"
 )
 
 var OutBytesPool = sync.Pool{
@@ -159,7 +159,7 @@ const MaxPaddingLength = 20000
 
 func NewAEAD(ctx, key []byte, useAES bool) *AEAD {
 	k := make([]byte, 32)
-	native.Blake3DeriveKey(k, string(ctx), key)
+	blake3.DeriveKey(k, string(ctx), key)
 	var aead cipher.AEAD
 	if useAES {
 		block := common.Must2(aes.NewCipher(k))

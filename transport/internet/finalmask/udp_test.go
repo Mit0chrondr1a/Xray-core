@@ -1014,7 +1014,7 @@ func TestSudokuBDD(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		unwrapped, readCounter, writeCounter, _ := proxy.UnwrapRawConn(clientConn)
+		unwrapped, readCounter, writeCounter := proxy.UnwrapRawConn(clientConn)
 		if readCounter != nil || writeCounter != nil {
 			t.Fatal("unexpected stat counters while unwrapping sudoku conn")
 		}
@@ -1038,7 +1038,7 @@ func TestSudokuBDD(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		unwrapped, readCounter, writeCounter, _ := proxy.UnwrapRawConn(clientConn)
+		unwrapped, readCounter, writeCounter := proxy.UnwrapRawConn(clientConn)
 		if readCounter != nil || writeCounter != nil {
 			t.Fatal("unexpected stat counters while unwrapping sudoku conn")
 		}

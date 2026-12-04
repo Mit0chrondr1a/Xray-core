@@ -3,19 +3,15 @@ package tcp
 import (
 	"context"
 	gotls "crypto/tls"
-	stderrors "errors"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"time"
 
 	goreality "github.com/xtls/reality"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/errors"
-	"github.com/xtls/xray-core/common/native"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/transport/internet"
-	"github.com/xtls/xray-core/transport/internet/ebpf"
 	"github.com/xtls/xray-core/transport/internet/reality"
 	"github.com/xtls/xray-core/transport/internet/stat"
 	"github.com/xtls/xray-core/transport/internet/tls"
@@ -24,213 +20,18 @@ import (
 // maxConcurrentHandshakes is the maximum number of concurrent TLS/REALITY
 // handshakes per TCP listener. Once the handshake completes, the semaphore
 // is released so it only gates CPU-intensive handshake work, not session
-// lifetime. The worker-level semaphore in app/proxyman/inbound gates total
-// concurrent sessions.
+// lifetime.
 const maxConcurrentHandshakes = 32768
 
 // Listener is an internet.Listener that listens for TCP connections.
 type Listener struct {
-	listener          net.Listener
-	tlsConfig         *gotls.Config
-	tlsXrayConfig     *tls.Config
-	realityConfig     *goreality.Config
-	realityXrayConfig *reality.Config
-	authConfig        internet.ConnectionAuthenticator
-	config            *Config
-	inboundTag        string
-	addConn           internet.ConnHandler
-	connSemaphore     chan struct{}
-}
-
-const tlsHandshakeTimeout = 8 * time.Second
-const tcpRealityMarkerLogInterval = 30 * time.Second
-
-var (
-	realityBlacklist     *ebpf.BlacklistManager
-	realityBlacklistOnce sync.Once
-
-	tcpRealityMarkerLastLogUnix atomic.Int64
-
-	tcpRealityMarkerRustAttempt             atomic.Uint64
-	tcpRealityMarkerRustSuccess             atomic.Uint64
-	tcpRealityMarkerRustPathIneligible      atomic.Uint64
-	tcpRealityMarkerNativeSkipPolicy        atomic.Uint64
-	tcpRealityMarkerNativeSkipBreaker       atomic.Uint64
-	tcpRealityMarkerRustFDExtractFailed     atomic.Uint64
-	tcpRealityMarkerRustAuthFallback        atomic.Uint64
-	tcpRealityMarkerRustPeekTimeoutFallback atomic.Uint64
-	tcpRealityMarkerRustWrapFailed          atomic.Uint64
-	tcpRealityMarkerRustHandshakeFailed     atomic.Uint64
-	tcpRealityMarkerRustDurationNanosTotal  atomic.Uint64
-	tcpRealityMarkerRustDurationSamples     atomic.Uint64
-
-	tcpRealityMarkerGoFallbackAttempt    atomic.Uint64
-	tcpRealityMarkerGoFallbackSuccess    atomic.Uint64
-	tcpRealityMarkerGoFallbackFailed     atomic.Uint64
-	tcpRealityMarkerGoFallbackNanosTotal atomic.Uint64
-	tcpRealityMarkerGoFallbackSamples    atomic.Uint64
-
-	tcpRealityMarkerLastRustAttempt             atomic.Uint64
-	tcpRealityMarkerLastRustSuccess             atomic.Uint64
-	tcpRealityMarkerLastRustPathIneligible      atomic.Uint64
-	tcpRealityMarkerLastNativeSkipPolicy        atomic.Uint64
-	tcpRealityMarkerLastNativeSkipBreaker       atomic.Uint64
-	tcpRealityMarkerLastRustFDExtractFailed     atomic.Uint64
-	tcpRealityMarkerLastRustAuthFallback        atomic.Uint64
-	tcpRealityMarkerLastRustPeekTimeoutFallback atomic.Uint64
-	tcpRealityMarkerLastRustWrapFailed          atomic.Uint64
-	tcpRealityMarkerLastRustHandshakeFailed     atomic.Uint64
-	tcpRealityMarkerLastRustDurationNanosTotal  atomic.Uint64
-	tcpRealityMarkerLastRustDurationSamples     atomic.Uint64
-	tcpRealityMarkerLastGoFallbackAttempt       atomic.Uint64
-	tcpRealityMarkerLastGoFallbackSuccess       atomic.Uint64
-	tcpRealityMarkerLastGoFallbackFailed        atomic.Uint64
-	tcpRealityMarkerLastGoFallbackNanosTotal    atomic.Uint64
-	tcpRealityMarkerLastGoFallbackSamples       atomic.Uint64
-
-	getRealityBlacklistFn   = getRealityBlacklist
-	realityServerFn         = reality.Server
-	doRustRealityDeferredFn = func(v *Listener, fd int) (*native.DeferredResult, error) {
-		return v.doRustRealityDeferred(fd)
-	}
-	// Rust REALITY server path with deferred kTLS: the TLS handshake completes
-	// via rustls but kTLS is NOT installed yet. The VLESS handler decides:
-	// Vision flows keep rustls (no kTLS), non-Vision flows call EnableKTLS()
-	// to install kTLS in-place.
-	//
-	// Camouflage scope, precisely:
-	//   - Unauthenticated connections are untouched. Auth uses MSG_PEEK, and
-	//     anything that cannot authenticate (wrong key, non-TLS bytes, an
-	//     oversized record, an early close) is handed to Go REALITY with the
-	//     bytes intact, which mirrors it to the real Dest as upstream does.
-	//   - Authenticated connections are NOT equivalent to upstream on the
-	//     wire. Go REALITY shapes its handshake after the Dest (ServerHello
-	//     template, handshake record lengths, post-handshake records); the
-	//     rustls handshake does not, and every on-path observer sees that
-	//     ServerHello, not only our own clients.
-	// That is why the native path is opt-in (PREFER_NATIVE / FORCE_NATIVE) and
-	// AUTO keeps Go REALITY. See reality.NativeServerHandshakeOptedIn.
-	useNativeRealityServerFn = nativeRealityServerEligible
-)
-
-func nativeRealityServerEligible(v *Listener) bool {
-	ok, _ := nativePathEligibility(v)
-	return ok
-}
-
-func nativeRealityServerEligibleInternal(v *Listener, nativeAvailable, fullKTLS bool) bool {
-	ok, _ := nativePathEligibilityWith(v, nativeAvailable, fullKTLS)
-	return ok
-}
-
-func finalizeTerminalDecision(decision nativeAttemptDecision, terminalDecision string) string {
-	if terminalDecision != "" {
-		return terminalDecision
-	}
-	if decision.TelemetryEnforce {
-		return "native_failstop"
-	}
-	return "native_failed_with_fallback"
-}
-
-func tcpMarkerSnapshot(total *atomic.Uint64, last *atomic.Uint64) (current uint64, delta uint64) {
-	current = total.Load()
-	previous := last.Swap(current)
-	return current, current - previous
-}
-
-func maybeLogTCPRealityHandoverMarkers(ctx context.Context) {
-	now := time.Now().UnixNano()
-	last := tcpRealityMarkerLastLogUnix.Load()
-	if last != 0 && now-last < int64(tcpRealityMarkerLogInterval) {
-		return
-	}
-	if !tcpRealityMarkerLastLogUnix.CompareAndSwap(last, now) {
-		return
-	}
-
-	rustAttempt, rustAttemptDelta := tcpMarkerSnapshot(&tcpRealityMarkerRustAttempt, &tcpRealityMarkerLastRustAttempt)
-	rustSuccess, rustSuccessDelta := tcpMarkerSnapshot(&tcpRealityMarkerRustSuccess, &tcpRealityMarkerLastRustSuccess)
-	rustPathIneligible, rustPathIneligibleDelta := tcpMarkerSnapshot(&tcpRealityMarkerRustPathIneligible, &tcpRealityMarkerLastRustPathIneligible)
-	nativeSkipPolicy, nativeSkipPolicyDelta := tcpMarkerSnapshot(&tcpRealityMarkerNativeSkipPolicy, &tcpRealityMarkerLastNativeSkipPolicy)
-	nativeSkipBreaker, nativeSkipBreakerDelta := tcpMarkerSnapshot(&tcpRealityMarkerNativeSkipBreaker, &tcpRealityMarkerLastNativeSkipBreaker)
-	rustFDExtractFailed, rustFDExtractFailedDelta := tcpMarkerSnapshot(&tcpRealityMarkerRustFDExtractFailed, &tcpRealityMarkerLastRustFDExtractFailed)
-	rustAuthFallback, rustAuthFallbackDelta := tcpMarkerSnapshot(&tcpRealityMarkerRustAuthFallback, &tcpRealityMarkerLastRustAuthFallback)
-	rustPeekFallback, rustPeekFallbackDelta := tcpMarkerSnapshot(&tcpRealityMarkerRustPeekTimeoutFallback, &tcpRealityMarkerLastRustPeekTimeoutFallback)
-	rustWrapFailed, rustWrapFailedDelta := tcpMarkerSnapshot(&tcpRealityMarkerRustWrapFailed, &tcpRealityMarkerLastRustWrapFailed)
-	rustHandshakeFailed, rustHandshakeFailedDelta := tcpMarkerSnapshot(&tcpRealityMarkerRustHandshakeFailed, &tcpRealityMarkerLastRustHandshakeFailed)
-	rustNanos, rustNanosDelta := tcpMarkerSnapshot(&tcpRealityMarkerRustDurationNanosTotal, &tcpRealityMarkerLastRustDurationNanosTotal)
-	rustSamples, rustSamplesDelta := tcpMarkerSnapshot(&tcpRealityMarkerRustDurationSamples, &tcpRealityMarkerLastRustDurationSamples)
-
-	goFallbackAttempt, goFallbackAttemptDelta := tcpMarkerSnapshot(&tcpRealityMarkerGoFallbackAttempt, &tcpRealityMarkerLastGoFallbackAttempt)
-	goFallbackSuccess, goFallbackSuccessDelta := tcpMarkerSnapshot(&tcpRealityMarkerGoFallbackSuccess, &tcpRealityMarkerLastGoFallbackSuccess)
-	goFallbackFailed, goFallbackFailedDelta := tcpMarkerSnapshot(&tcpRealityMarkerGoFallbackFailed, &tcpRealityMarkerLastGoFallbackFailed)
-	goFallbackNanos, goFallbackNanosDelta := tcpMarkerSnapshot(&tcpRealityMarkerGoFallbackNanosTotal, &tcpRealityMarkerLastGoFallbackNanosTotal)
-	goFallbackSamples, goFallbackSamplesDelta := tcpMarkerSnapshot(&tcpRealityMarkerGoFallbackSamples, &tcpRealityMarkerLastGoFallbackSamples)
-
-	var rustAvgNs uint64
-	if rustSamples > 0 {
-		rustAvgNs = rustNanos / rustSamples
-	}
-	var rustAvgNsDelta uint64
-	if rustSamplesDelta > 0 {
-		rustAvgNsDelta = rustNanosDelta / rustSamplesDelta
-	}
-	var goFallbackAvgNs uint64
-	if goFallbackSamples > 0 {
-		goFallbackAvgNs = goFallbackNanos / goFallbackSamples
-	}
-	var goFallbackAvgNsDelta uint64
-	if goFallbackSamplesDelta > 0 {
-		goFallbackAvgNsDelta = goFallbackNanosDelta / goFallbackSamplesDelta
-	}
-
-	errors.LogInfo(ctx, "reality markers[kind=tcp-handover]: ",
-		"rust_attempt=", rustAttempt, "(+", rustAttemptDelta, ") ",
-		"rust_success=", rustSuccess, "(+", rustSuccessDelta, ") ",
-		"rust_path_ineligible=", rustPathIneligible, "(+", rustPathIneligibleDelta, ") ",
-		"native_skip_policy=", nativeSkipPolicy, "(+", nativeSkipPolicyDelta, ") ",
-		"native_skip_breaker=", nativeSkipBreaker, "(+", nativeSkipBreakerDelta, ") ",
-		"rust_fd_extract_failed=", rustFDExtractFailed, "(+", rustFDExtractFailedDelta, ") ",
-		"rust_auth_fallback=", rustAuthFallback, "(+", rustAuthFallbackDelta, ") ",
-		"rust_peek_timeout_fallback=", rustPeekFallback, "(+", rustPeekFallbackDelta, ") ",
-		"rust_wrap_failed=", rustWrapFailed, "(+", rustWrapFailedDelta, ") ",
-		"rust_handshake_failed=", rustHandshakeFailed, "(+", rustHandshakeFailedDelta, ") ",
-		"rust_duration_ns=", rustNanos, "(+", rustNanosDelta, ") ",
-		"rust_samples=", rustSamples, "(+", rustSamplesDelta, ") ",
-		"rust_avg_ns=", rustAvgNs, "(+", rustAvgNsDelta, ") ",
-		"go_fallback_attempt=", goFallbackAttempt, "(+", goFallbackAttemptDelta, ") ",
-		"go_fallback_success=", goFallbackSuccess, "(+", goFallbackSuccessDelta, ") ",
-		"go_fallback_failed=", goFallbackFailed, "(+", goFallbackFailedDelta, ") ",
-		"go_fallback_duration_ns=", goFallbackNanos, "(+", goFallbackNanosDelta, ") ",
-		"go_fallback_samples=", goFallbackSamples, "(+", goFallbackSamplesDelta, ") ",
-		"go_fallback_avg_ns=", goFallbackAvgNs, "(+", goFallbackAvgNsDelta, ")",
-	)
-}
-
-// getRealityBlacklist returns the global REALITY auth blacklist manager,
-// lazily initialized on first call.
-func getRealityBlacklist() *ebpf.BlacklistManager {
-	realityBlacklistOnce.Do(func() {
-		realityBlacklist = ebpf.NewBlacklistManager(ebpf.DefaultBlacklistConfig())
-	})
-	return realityBlacklist
-}
-
-// extractIP extracts the IP address from a net.Addr.
-func extractIP(addr net.Addr) net.IP {
-	switch a := addr.(type) {
-	case *net.TCPAddr:
-		return a.IP
-	case *net.UDPAddr:
-		return a.IP
-	}
-	// Try parsing as "host:port" string.
-	host, _, err := net.SplitHostPort(addr.String())
-	if err != nil {
-		return nil
-	}
-	return net.ParseAddress(host).IP()
+	listener      net.Listener
+	tlsConfig     *gotls.Config
+	realityConfig *goreality.Config
+	authConfig    internet.ConnectionAuthenticator
+	config        *Config
+	addConn       internet.ConnHandler
+	connSemaphore chan struct{}
 }
 
 // ListenTCP creates a new Listener based on configurations.
@@ -273,14 +74,11 @@ func ListenTCP(ctx context.Context, address net.Address, port net.Port, streamSe
 
 	if config := tls.ConfigFromStreamSettings(streamSettings); config != nil {
 		l.tlsConfig = config.GetTLSConfig()
-		l.tlsXrayConfig = config
 	}
 	if config := reality.ConfigFromStreamSettings(streamSettings); config != nil {
 		l.realityConfig = config.GetREALITYConfig()
-		l.realityXrayConfig = config
 		go goreality.DetectPostHandshakeRecordsLens(l.realityConfig)
 	}
-	l.inboundTag = streamSettings.InboundTag
 
 	if tcpSettings.HeaderSettings != nil {
 		headerConfig, err := tcpSettings.HeaderSettings.GetInstance()
@@ -312,33 +110,23 @@ func (v *Listener) keepAccepting() {
 			}
 			continue
 		}
-		acceptStartUnixNano := time.Now().UnixNano()
-		select {
-		case v.connSemaphore <- struct{}{}:
-		default:
-			errors.LogWarning(context.Background(), "TCP connection limit reached (", maxConcurrentHandshakes, "), rejecting connection from ", conn.RemoteAddr())
-			_ = conn.Close()
-			continue
-		}
-		go func(rawConn net.Conn, acceptStartUnixNano int64) {
-			var handshakeReleased atomic.Bool
-			var realityFailureRecorded atomic.Bool
-			releaseHandshake := func() {
-				if handshakeReleased.CompareAndSwap(false, true) {
-					<-v.connSemaphore
-				}
+
+		if v.connSemaphore != nil {
+			select {
+			case v.connSemaphore <- struct{}{}:
+			default:
+				errors.LogWarning(context.Background(), "TCP connection limit reached (", maxConcurrentHandshakes, "), rejecting connection from ", conn.RemoteAddr())
+				_ = conn.Close()
+				continue
 			}
-			// conn tracks the current connection — starts as rawConn, may be
-			// reassigned to a TLS/REALITY wrapper during handshake. Declared
-			// before the panic handler so the closure captures the variable
-			// (not the initial value), ensuring we close the correct object.
+		}
+
+		go func(rawConn net.Conn) {
 			conn := rawConn
-			recordRealityFailureOnce := func() {
-				if !realityFailureRecorded.CompareAndSwap(false, true) {
-					return
-				}
-				if bl := getRealityBlacklistFn(); bl != nil {
-					bl.RecordFailure(extractIP(conn.RemoteAddr()))
+			var handshakeReleased atomic.Bool
+			releaseHandshake := func() {
+				if handshakeReleased.CompareAndSwap(false, true) && v.connSemaphore != nil {
+					<-v.connSemaphore
 				}
 			}
 			defer releaseHandshake()
@@ -349,338 +137,20 @@ func (v *Listener) keepAccepting() {
 				}
 			}()
 			if v.tlsConfig != nil {
-				// Complete the TLS handshake first and defer any kTLS decision
-				// to protocol-layer logic (for example, VLESS flow handling).
-				// This avoids eager kTLS state transitions before the protocol
-				// decides whether direct-copy stripping is required.
-				tlsConn := tls.Server(conn, v.tlsConfig)
-				// Reassign conn immediately so the panic handler's defer
-				// closes the TLS wrapper (not just rawConn) on panic.
-				conn = tlsConn
-				if err := conn.SetDeadline(time.Now().Add(tlsHandshakeTimeout)); err != nil {
-					errors.LogWarningInner(context.Background(), err, "failed to set TLS handshake deadline on accepted connection")
-					_ = conn.Close()
-					return
-				}
-				hsCtx, cancel := context.WithTimeout(context.Background(), tlsHandshakeTimeout)
-				hsErr := conn.(*tls.Conn).HandshakeContext(hsCtx)
-				cancel()
-				if err := conn.SetDeadline(time.Time{}); err != nil {
-					errors.LogWarningInner(context.Background(), err, "failed to clear TLS handshake deadline on accepted connection")
-				}
-				if hsErr != nil {
-					errors.LogWarningInner(context.Background(), hsErr, "failed TLS handshake on accepted connection")
-					_ = conn.Close()
-					return
-				}
+				conn = tls.Server(conn, v.tlsConfig)
 			} else if v.realityConfig != nil {
-				rustDone := false
-				defer maybeLogTCPRealityHandoverMarkers(context.Background())
-				decision := shouldAttemptNativeRealityForAddr(v, conn.LocalAddr())
-				nativeAttempted := decision.Attempt
-				nativeSkipReason := decision.SkipReason
-				if nativeSkipReason == "" {
-					nativeSkipReason = "none"
-				}
-				terminalDecision := ""
-				switch {
-				case decision.SkipByPolicy:
-					terminalDecision = "native_skipped_by_policy"
-				case decision.SkipByBreaker:
-					terminalDecision = "native_skipped_by_circuit_breaker"
-				}
-				defer func() {
-					terminalDecision = finalizeTerminalDecision(decision, terminalDecision)
-					logMsg := "[kind=tcp-handover.native_decision]"
-					if decision.TelemetryEnforce && terminalDecision == "native_failstop" {
-						errors.LogWarning(context.Background(), logMsg,
-							" native_policy_mode=", decision.PolicyMode,
-							" native_allow_fallback=", decision.AllowFallback,
-							" native_force_native=", decision.ForceNative,
-							" native_failstop=", decision.FailStop,
-							" native_breaker_state=", decision.BreakerState,
-							" native_breaker_cause=", decision.BreakerCause,
-							" native_skip_reason=", nativeSkipReason,
-							" native_attempted=", nativeAttempted,
-							" native_terminal=", terminalDecision,
-							" local=", conn.LocalAddr(),
-							" remote=", conn.RemoteAddr(),
-						)
-					} else {
-						errors.LogInfo(context.Background(), logMsg,
-							" native_policy_mode=", decision.PolicyMode,
-							" native_allow_fallback=", decision.AllowFallback,
-							" native_force_native=", decision.ForceNative,
-							" native_failstop=", decision.FailStop,
-							" native_breaker_state=", decision.BreakerState,
-							" native_breaker_cause=", decision.BreakerCause,
-							" native_skip_reason=", nativeSkipReason,
-							" native_attempted=", nativeAttempted,
-							" native_terminal=", terminalDecision,
-							" local=", conn.LocalAddr(),
-							" remote=", conn.RemoteAddr(),
-						)
-					}
-				}()
-
-				if decision.SkipByPolicy {
-					tcpRealityMarkerRustPathIneligible.Add(1)
-					tcpRealityMarkerNativeSkipPolicy.Add(1)
-					errors.LogDebug(context.Background(), "[kind=tcp-handover.native_skip_policy] skip Rust REALITY: reason=", decision.SkipReason)
-					if decision.ForceNative || decision.FailStop {
-						errors.LogWarning(context.Background(), "[kind=tcp-handover.native_failstop] native path ineligible; closing connection (force=", decision.ForceNative, " allowFallback=", decision.AllowFallback, ")")
-						_ = conn.Close()
-						terminalDecision = "native_failstop"
-						return
-					}
-				}
-				if decision.SkipByBreaker {
-					tcpRealityMarkerNativeSkipBreaker.Add(1)
-					errors.LogDebug(context.Background(), "[kind=tcp-handover.native_skip_breaker] skip Rust REALITY: state=", decision.BreakerState, " reason=", decision.SkipReason)
-					if decision.ForceNative || decision.FailStop {
-						errors.LogWarning(context.Background(), "[kind=tcp-handover.native_failstop] breaker open; closing connection (force=", decision.ForceNative, " allowFallback=", decision.AllowFallback, ")")
-						_ = conn.Close()
-						terminalDecision = "native_failstop"
-						return
-					}
-				}
-
-				if decision.Attempt {
-					tcpRealityMarkerRustAttempt.Add(1)
-					fd, fdErr := tls.ExtractFd(conn)
-					if fdErr == nil {
-						if err := conn.SetDeadline(time.Now().Add(tlsHandshakeTimeout)); err != nil {
-							errors.LogWarningInner(context.Background(), err, "failed to set REALITY handshake deadline")
-							_ = conn.Close()
-							terminalDecision = "native_failstop"
-							return
-						}
-						rustStart := time.Now()
-						deferredResult, deferredErr := doRustRealityDeferredFn(v, fd)
-						tcpRealityMarkerRustDurationNanosTotal.Add(uint64(time.Since(rustStart).Nanoseconds()))
-						tcpRealityMarkerRustDurationSamples.Add(1)
-						if err := conn.SetDeadline(time.Time{}); err != nil {
-							errors.LogWarningInner(context.Background(), err, "failed to clear REALITY handshake deadline")
-						}
-						if deferredErr == nil {
-							deferredConn, wrapErr := tls.NewDeferredRustConn(conn, deferredResult)
-							if wrapErr != nil {
-								tcpRealityMarkerRustWrapFailed.Add(1)
-								if decision.Breaker != nil {
-									decision.Breaker.recordOutcome(time.Now(), nativeAttemptOutcomeInternalFail)
-								}
-								errors.LogWarningInner(context.Background(), wrapErr, "[kind=tcp-handover.rust_wrap_failed] Rust REALITY deferred handshake succeeded but wrap failed")
-								if deferredResult.Handle != nil {
-									native.DeferredFree(deferredResult.Handle)
-								}
-								_ = conn.Close()
-								terminalDecision = "native_failstop"
-								return
-							}
-							if la := conn.LocalAddr(); la != nil {
-								deferredConn.SetKTLSPromotionScope("vision:" + la.String())
-							}
-							tcpRealityMarkerRustSuccess.Add(1)
-							if decision.Breaker != nil {
-								decision.Breaker.recordOutcome(time.Now(), nativeAttemptOutcomeSuccess)
-							}
-							terminalDecision = "native_success"
-							conn = deferredConn
-							rustDone = true
-							errors.LogDebug(context.Background(), "Rust REALITY deferred path active: wrapped as *tls.DeferredRustConn (kTLS deferred)")
-						} else if stderrors.Is(deferredErr, native.ErrRealityAuthFailed) {
-							tcpRealityMarkerRustAuthFallback.Add(1)
-							if decision.Breaker != nil {
-								decision.Breaker.recordOutcome(time.Now(), nativeAttemptOutcomeAuthFailed)
-							}
-							recordRealityFailureOnce()
-							errors.LogInfo(context.Background(), "[kind=tcp-handover.rust_auth_fallback] Rust REALITY auth failed, falling back to camouflage")
-							errors.LogDebug(context.Background(), "REALITY auth detail: ", deferredErr)
-							if !decision.AllowFallback {
-								errors.LogWarning(context.Background(), "[kind=tcp-handover.native_failstop] auth fallback disabled by policy")
-								_ = conn.Close()
-								terminalDecision = "native_failstop"
-								return
-							}
-							terminalDecision = "native_failed_with_fallback"
-							// Fall through — MSG_PEEK left socket data unconsumed,
-							// Go reality.Server() will read it and handle spider crawl.
-						} else if isDeferredRealityPeekTimeout(deferredErr) {
-							tcpRealityMarkerRustPeekTimeoutFallback.Add(1)
-							if decision.Breaker != nil {
-								decision.Breaker.recordOutcome(time.Now(), nativeAttemptOutcomePeekTimeout)
-							}
-							// Timeout happened before auth/handshake consumed bytes.
-							// Try Go REALITY path for better compatibility on slow paths
-							// unless policy explicitly disables fallback.
-							errors.LogDebugInner(context.Background(), deferredErr, "[kind=tcp-handover.rust_peek_timeout] Rust REALITY deferred peek timed out")
-							if !decision.AllowFallback {
-								errors.LogWarning(context.Background(), "[kind=tcp-handover.native_failstop] timeout fallback disabled by policy")
-								_ = conn.Close()
-								terminalDecision = "native_failstop"
-								return
-							}
-							terminalDecision = "native_failed_with_fallback"
-						} else if isDeferredRealityPeerAbort(deferredErr) {
-							tcpRealityMarkerRustHandshakeFailed.Add(1)
-							if decision.Breaker != nil {
-								decision.Breaker.recordOutcome(time.Now(), nativeAttemptOutcomePeerAbort)
-							}
-							errors.LogInfoInner(context.Background(), deferredErr, "[kind=tcp-handover.rust_peer_abort] Rust REALITY deferred handshake aborted after consuming handshake bytes; closing connection without breaker penalty")
-							_ = conn.Close()
-							terminalDecision = "native_failstop"
-							return
-						} else {
-							tcpRealityMarkerRustHandshakeFailed.Add(1)
-							if decision.Breaker != nil {
-								decision.Breaker.recordOutcome(time.Now(), nativeAttemptOutcomeInternalFail)
-							}
-							errors.LogWarningInner(context.Background(), deferredErr, "[kind=tcp-handover.rust_deferred_failed] Rust REALITY deferred handshake failed")
-							_ = conn.Close()
-							terminalDecision = "native_failstop"
-							return
-						}
-					} else {
-						tcpRealityMarkerRustFDExtractFailed.Add(1)
-						if decision.Breaker != nil {
-							decision.Breaker.recordOutcome(time.Now(), nativeAttemptOutcomeInternalFail)
-						}
-						errors.LogDebugInner(context.Background(), fdErr, "[kind=tcp-handover.rust_fd_extract_failed] Rust REALITY server path skipped: failed to extract fd")
-						if !decision.AllowFallback {
-							errors.LogWarning(context.Background(), "[kind=tcp-handover.native_failstop] fd-extract fallback disabled by policy")
-							_ = conn.Close()
-							terminalDecision = "native_failstop"
-							return
-						}
-						terminalDecision = "native_failed_with_fallback"
-					}
-				}
-				if !rustDone {
-					if decision.ForceNative || decision.FailStop {
-						errors.LogWarning(context.Background(), "[kind=tcp-handover.native_failstop] fallback prohibited; closing connection (force=", decision.ForceNative, " allowFallback=", decision.AllowFallback, ")")
-						_ = conn.Close()
-						terminalDecision = "native_failstop"
-						return
-					}
-					tcpRealityMarkerGoFallbackAttempt.Add(1)
-					// Keep fallback behavior aligned with upstream Go REALITY
-					// listener: do not wrap reality.Server() with an external
-					// deadline, so camouflage flow/timing remains unchanged.
-					goFallbackStart := time.Now()
-					realityConn, serveErr := realityServerFn(conn, v.realityConfig)
-					tcpRealityMarkerGoFallbackNanosTotal.Add(uint64(time.Since(goFallbackStart).Nanoseconds()))
-					tcpRealityMarkerGoFallbackSamples.Add(1)
-					if serveErr != nil {
-						tcpRealityMarkerGoFallbackFailed.Add(1)
-						recordRealityFailureOnce()
-						errors.LogInfo(context.Background(), "[kind=tcp-handover.go_fallback_failed] ", serveErr.Error())
-						_ = conn.Close()
-						terminalDecision = "native_failstop"
-						return
-					}
-					tcpRealityMarkerGoFallbackSuccess.Add(1)
-					if nativeAttempted {
-						terminalDecision = "native_failed_with_fallback"
-					}
-					conn = realityConn
+				if conn, err = reality.Server(conn, v.realityConfig); err != nil {
+					errors.LogInfo(context.Background(), err.Error())
+					return
 				}
 			}
-
-			// Release handshake semaphore BEFORE session begins.
-			// The semaphore gates concurrent handshake work (TLS, Rust REALITY
-			// deferred path, and Go REALITY fallback), not session lifetime.
-			// The worker semaphore gates total sessions.
 			releaseHandshake()
-
 			if v.authConfig != nil {
 				conn = v.authConfig.Server(conn)
 			}
-			recordAcceptStartUnixNano(conn, acceptStartUnixNano)
 			v.addConn(stat.Connection(conn))
-		}(conn, acceptStartUnixNano)
+		}(conn)
 	}
-}
-
-func (v *Listener) doRustRealityDeferred(fd int) (*native.DeferredResult, error) {
-	cfg := native.RealityConfigNew(false)
-	if cfg == nil {
-		return nil, errors.New("failed to create native REALITY server config")
-	}
-	defer native.RealityConfigFree(cfg)
-
-	rc := v.realityXrayConfig
-	native.RealityConfigSetPrivateKey(cfg, rc.PrivateKey)
-
-	// Use the same SNI allowlist policy as Go REALITY.
-	if serverNames := encodeRealityServerNames(rc.ServerNames); len(serverNames) > 0 {
-		native.RealityConfigSetServerNames(cfg, serverNames)
-	}
-
-	// Set short IDs (each may contain null bytes, so add individually)
-	for _, sid := range rc.ShortIds {
-		if len(sid) > 0 {
-			native.RealityConfigAddShortId(cfg, sid)
-		}
-	}
-
-	// Set max time diff (protobuf field is in milliseconds)
-	native.RealityConfigSetMaxTimeDiff(cfg, rc.MaxTimeDiff)
-
-	// Apply min/max bounds even when only one side is configured.
-	if hasVersionRange, minVer, maxVer := realityVersionRange(rc.MinClientVer, rc.MaxClientVer); hasVersionRange {
-		native.RealityConfigSetVersionRange(cfg,
-			minVer[0], minVer[1], minVer[2],
-			maxVer[0], maxVer[1], maxVer[2])
-	}
-
-	return native.RealityServerDeferred(fd, cfg, tlsHandshakeTimeout)
-}
-
-func encodeRealityServerNames(serverNames []string) []byte {
-	totalLen := 0
-	for _, name := range serverNames {
-		if len(name) > 0 {
-			totalLen += len(name) + 1 // null separator expected by native parser
-		}
-	}
-	if totalLen == 0 {
-		return nil
-	}
-
-	encoded := make([]byte, 0, totalLen)
-	for _, name := range serverNames {
-		if len(name) == 0 {
-			continue
-		}
-		encoded = append(encoded, name...)
-		encoded = append(encoded, 0)
-	}
-	return encoded
-}
-
-func realityVersionRange(minClientVer, maxClientVer []byte) (bool, [3]uint8, [3]uint8) {
-	minVer := [3]uint8{}
-	maxVer := [3]uint8{255, 255, 255}
-	hasVersionRange := false
-
-	if len(minClientVer) > 0 {
-		hasVersionRange = true
-		copy(minVer[:], minClientVer)
-	}
-	if len(maxClientVer) > 0 {
-		hasVersionRange = true
-		copy(maxVer[:], maxClientVer)
-	}
-
-	return hasVersionRange, minVer, maxVer
-}
-
-func isDeferredRealityPeekTimeout(err error) bool {
-	return native.IsRealityDeferredPeekTimeout(err)
-}
-
-func isDeferredRealityPeerAbort(err error) bool {
-	return native.IsRealityDeferredHandshakePeerAbort(err)
 }
 
 // Addr implements internet.Listener.Addr.

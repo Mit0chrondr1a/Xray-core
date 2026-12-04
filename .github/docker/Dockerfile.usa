@@ -8,7 +8,7 @@ ARG TARGETOS
 ARG TARGETARCH
 RUN GOAMD64=$( [ "$TARGETARCH" = "amd64" ] && echo "v3" || echo "" ) \
     GOOS=$TARGETOS GOARCH=$TARGETARCH CGO_ENABLED=0 \
-    go build -o xray -trimpath -buildvcs=false -pgo=main/default.pgo -gcflags="all=-l=4" -ldflags "-s -w -buildid=" ./main
+    go build -o xray -trimpath -buildvcs=false -pgo=auto -gcflags="all=-l=4" -ldflags "-s -w -buildid=" ./main
 
 # Download geodat into a staging directory
 ADD https://github.com/XTLS/Xray-rules-dat/releases/latest/download/geoip-full.dat /tmp/geodat/geoip.dat

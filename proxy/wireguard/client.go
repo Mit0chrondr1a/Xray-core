@@ -212,7 +212,7 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 		return errors.New("target not specified")
 	}
 	ob.Name = "wireguard"
-	ob.SetCopyGate(session.CopyGateForcedUserspace, session.CopyGateReasonSecurityGuard)
+	ob.CanSpliceCopy = 3
 	dialer.SetOutboundGateway(ctx, ob)
 
 	if err := h.up(ctx); err != nil {

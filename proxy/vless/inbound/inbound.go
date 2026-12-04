@@ -6,7 +6,6 @@ import (
 	gotls "crypto/tls"
 	"encoding/base64"
 	"io"
-	"os"
 	"reflect"
 	"strconv"
 	"strings"
@@ -41,7 +40,6 @@ import (
 	"github.com/xtls/xray-core/transport"
 	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/reality"
-	"github.com/xtls/xray-core/transport/internet/splithttp"
 	"github.com/xtls/xray-core/transport/internet/stat"
 	"github.com/xtls/xray-core/transport/internet/tls"
 )
@@ -84,46 +82,6 @@ func resolveVisionInternalReaders(t reflect.Type, base unsafe.Pointer) (*bytes.R
 	}
 	rawInput := (*bytes.Buffer)(unsafe.Add(base, rawInputField.Offset))
 	return input, &rawInput, nil
-}
-
-func isSharedParentRequest(request *protocol.RequestHeader) bool {
-	if request == nil {
-		return false
-	}
-	switch request.Command {
-	case protocol.RequestCommandMux, protocol.RequestCommandRvs:
-		return true
-	default:
-		return false
-	}
-}
-
-func applyVisionExecutionGate(inbound *session.Inbound, request *protocol.RequestHeader, deferredVisionPath bool) {
-	if inbound == nil {
-		return
-	}
-	if isSharedParentRequest(request) {
-		// Shared parent connections are control-plane spine links with outsized
-		// blast radius. Keep them on the userspace copy path even under Vision;
-		// they do not follow the ordinary command=2 detach model.
-		inbound.SetCopyGate(session.CopyGateForcedUserspace, session.CopyGateReasonSecurityGuard)
-		return
-	}
-	if deferredVisionPath {
-		inbound.SetCanSpliceCopy(session.CopyGatePendingDetach)
-		return
-	}
-	if inbound.CopyGateState() == session.CopyGateForcedUserspace {
-		// A security guard (full-random XorConn, non-RAW transport, nested
-		// security conn) already pinned this flow to userspace. Never widen it.
-		return
-	}
-	// Go TLS / Go REALITY: same contract as upstream. The flow starts in
-	// pending-detach and becomes splice-eligible once Vision switches to direct
-	// copy. The response leg runs the upstream copy algorithm for these flows
-	// (see proxy.copyVisionUpstreamLane), not the deferred-rustls prediction loop,
-	// so no detach signal boundary has to be inferred.
-	inbound.SetCanSpliceCopy(session.CopyGatePendingDetach)
 }
 
 func init() {
@@ -265,53 +223,6 @@ func isMuxAndNotXUDP(request *protocol.RequestHeader, first *buf.Buffer) bool {
 	return !(firstBytes[2] == 0 && // ID high
 		firstBytes[3] == 0 && // ID low
 		firstBytes[6] == 2) // Network type: UDP
-}
-
-func shouldSkipKTLSPromotionForParentRequest(request *protocol.RequestHeader) bool {
-	if !isSharedParentRequest(request) {
-		return false
-	}
-	// Non-Vision parent links stay on the existing userspace-TLS path. Vision
-	// parent links are handled separately so they can escape DeferredRustConn
-	// residency without becoming fast-path copy candidates.
-	return true
-}
-
-type visionParentKTLSPromoter interface {
-	EnableKTLSOutcome() (tls.KTLSPromotionOutcome, error)
-}
-
-func maybeEnableVisionParentKTLS(ctx context.Context, request *protocol.RequestHeader, conn any) (bool, error) {
-	if !isSharedParentRequest(request) {
-		return false, nil
-	}
-	if request.Command == protocol.RequestCommandMux {
-		// Keep Vision mux parents on the same userspace transport shape as main.
-		// XUDP/DoQ control traffic is especially sensitive to branch-local kTLS
-		// behavior here, while this parent link never participates in the
-		// ordinary Vision detach/direct-copy path anyway.
-		errors.LogDebug(ctx, "Vision parent: mux control connection stays on main-compatible userspace path")
-		return false, nil
-	}
-	promoter, ok := conn.(visionParentKTLSPromoter)
-	if !ok {
-		return false, nil
-	}
-	outcome, err := promoter.EnableKTLSOutcome()
-	if err != nil {
-		return false, err
-	}
-	switch outcome.Status {
-	case tls.KTLSPromotionEnabled:
-		errors.LogDebug(ctx, "Vision parent: kTLS enabled on DeferredRustConn; escaping deferred rustls path")
-		return true, nil
-	case tls.KTLSPromotionCooldown, tls.KTLSPromotionUnsupported:
-		errors.LogWarning(ctx, "Vision parent: kTLS not enabled (", outcome.Status, "); continuing with deferred rustls path")
-		return false, nil
-	default:
-		errors.LogWarning(ctx, "Vision parent: kTLS promotion outcome=", outcome.Status, "; continuing with deferred rustls path")
-		return false, nil
-	}
 }
 
 func (h *Handler) GetReverse(a *vless.MemoryAccount) (*reverse.PublicEndpoint, error) {
@@ -471,46 +382,6 @@ func (h *Handler) Process(ctx context.Context, network net.Network, connection s
 				alpn = cs.NegotiatedProtocol
 				errors.LogInfo(ctx, "realName = "+name)
 				errors.LogInfo(ctx, "realAlpn = "+alpn)
-			} else if dc, ok := iConn.(*tls.DeferredRustConn); ok {
-				cs := dc.ConnectionState()
-				name = cs.ServerName
-				alpn = cs.NegotiatedProtocol
-				errors.LogInfo(ctx, "realName = "+name)
-				errors.LogInfo(ctx, "realAlpn = "+alpn)
-				inbound := session.InboundFromContext(ctx)
-				tag := ""
-				if inbound != nil {
-					tag = inbound.Tag
-				}
-				if outcome, ktlsErr := dc.EnableKTLSOutcome(); ktlsErr != nil {
-					return errors.New("deferred kTLS enable failed in fallback").Base(ktlsErr)
-				} else if outcome.Status == tls.KTLSPromotionEnabled {
-					errors.LogInfo(
-						ctx,
-						"[kind=fallback.ktls_enabled] tag=",
-						tag,
-						" transport=deferred_rust status=",
-						outcome.Status.String(),
-						" server_name=",
-						name,
-						" alpn=",
-						alpn,
-					)
-				} else if outcome.Status != tls.KTLSPromotionEnabled {
-					errors.LogWarning(
-						ctx,
-						"[kind=fallback.ktls_status] tag=",
-						tag,
-						" transport=deferred_rust status=",
-						outcome.Status.String(),
-						" server_name=",
-						name,
-						" alpn=",
-						alpn,
-					)
-					errors.LogWarning(ctx, "deferred kTLS not enabled in fallback path: ", outcome.Status)
-					// Continue on rustls; handle is still valid.
-				}
 			}
 			name = strings.ToLower(name)
 			alpn = strings.ToLower(alpn)
@@ -678,13 +549,11 @@ func (h *Handler) Process(ctx context.Context, network net.Network, connection s
 
 			getResponse := func() error {
 				defer timer.SetTimeout(sessionPolicy.Timeouts.UplinkOnly)
-				if err := proxy.CopyFallbackResponse(ctx, conn, connection, writer, timer); err != nil {
+				if err := proxy.CopyFallbackResponse(ctx, conn, connection, serverReader, writer, timer); err != nil {
 					return errors.New("failed to deliver response payload").Base(err)
 				}
 				return nil
 			}
-
-			ctx = proxy.WithFallbackRuntimeRecoveryContext(ctx, connection)
 
 			if err := task.Run(ctx, task.OnSuccess(postRequest, task.Close(serverWriter)), task.OnSuccess(getResponse, task.Close(writer))); err != nil {
 				common.Interrupt(serverReader)
@@ -708,11 +577,6 @@ func (h *Handler) Process(ctx context.Context, network net.Network, connection s
 
 	if err := proxy.ClearHandshakeReadDeadline(connection); err != nil {
 		errors.LogWarningInner(ctx, err, "unable to set back read deadline")
-	}
-	if flowTimings := session.FlowTimingsFromContext(ctx); flowTimings != nil {
-		nowUnix := time.Now().UnixNano()
-		flowTimings.StoreRequestParsed(nowUnix)
-		flowTimings.StoreRequestStart(nowUnix)
 	}
 	errors.LogInfo(ctx, "received request for ", request.Destination())
 
@@ -738,22 +602,22 @@ func (h *Handler) Process(ctx context.Context, network net.Network, connection s
 
 	var input *bytes.Reader
 	var rawInput **bytes.Buffer
-	deferredVisionPath := false
 	switch requestAddons.Flow {
 	case vless.XRV:
 		if account.Flow == requestAddons.Flow {
+			inbound.CanSpliceCopy = 2
 			switch request.Command {
 			case protocol.RequestCommandUDP:
 				return errors.New(requestAddons.Flow + " doesn't support UDP")
 			case protocol.RequestCommandMux, protocol.RequestCommandRvs:
-				inbound.SetCopyGate(session.CopyGateForcedUserspace, session.CopyGateReasonSecurityGuard)
+				inbound.CanSpliceCopy = 3
 				fallthrough // we will break Mux connections that contain TCP requests
 			case protocol.RequestCommandTCP:
 				var t reflect.Type
 				var p unsafe.Pointer
 				if commonConn, ok := connection.(*encryption.CommonConn); ok {
 					if _, ok := commonConn.Conn.(*encryption.XorConn); ok || !proxy.IsRAWTransportWithoutSecurity(iConn) {
-						inbound.SetCopyGate(session.CopyGateForcedUserspace, session.CopyGateReasonSecurityGuard) // full-random xorConn / non-RAW transport / another securityConn should not be penetrated
+						inbound.CanSpliceCopy = 3 // full-random xorConn / non-RAW transport / another securityConn should not be penetrated
 					}
 					t = reflect.TypeOf(commonConn).Elem()
 					p = unsafe.Pointer(commonConn)
@@ -766,73 +630,30 @@ func (h *Handler) Process(ctx context.Context, network net.Network, connection s
 				} else if realityConn, ok := iConn.(*reality.Conn); ok {
 					t = reflect.TypeOf(realityConn.Conn).Elem()
 					p = unsafe.Pointer(realityConn.Conn)
-				} else if rc, ok := iConn.(*tls.RustConn); ok {
-					if ktls := rc.KTLSEnabled(); !ktls.TxReady || !ktls.RxReady {
-						return errors.New("RustConn without full kTLS cannot use " + requestAddons.Flow)
-					}
-					// kTLS + Vision is unsupported; refuse early to avoid corrupting streams.
-					return errors.New("Vision is incompatible with kTLS-native RustConn; use non-Vision or disable kTLS for this flow")
-				} else if dc, ok := iConn.(*tls.DeferredRustConn); ok {
-					// Direct Vision flows stay on the deferred path until command=2.
-					// Shared parent connections are different: they do not follow the
-					// detach model, so opportunistically promote them to kTLS to escape
-					// the deferred Rust I/O boundary while keeping them on userspace copy.
-					if promoted, promoteErr := maybeEnableVisionParentKTLS(ctx, request, dc); promoteErr != nil {
-						return errors.New("deferred kTLS enable failed for Vision parent").Base(promoteErr)
-					} else if !promoted && !isSharedParentRequest(request) {
-						deferredVisionPath = true
-					}
-					input = nil
-					rawInput = nil
 				} else {
 					return errors.New("XTLS only supports TLS and REALITY directly for now.")
 				}
-				if t != nil {
-					var layoutErr error
-					input, rawInput, layoutErr = resolveVisionInternalReaders(t, p)
-					if layoutErr != nil {
-						return layoutErr
-					}
+				var layoutErr error
+				input, rawInput, layoutErr = resolveVisionInternalReaders(t, p)
+				if layoutErr != nil {
+					return layoutErr
 				}
-				applyVisionExecutionGate(inbound, request, deferredVisionPath)
 			}
 		} else {
 			return errors.New("account " + account.ID.String() + " is not able to use the flow " + requestAddons.Flow)
 		}
 	case "":
-		gateState, gateReason := flowEmptyGate(iConn)
-		allowRawAccel := os.Getenv("XRAY_FEATURE_FLOW_EMPTY_RAW_ACCEL") == "1"
-		ktlsReady := false
+		inbound.CanSpliceCopy = 3
 		if strings.HasPrefix(account.Flow, vless.XRV) &&
 			(request.Command == protocol.RequestCommandTCP || isMuxAndNotXUDP(request, first)) {
 			return errors.New("account " + account.ID.String() + " is rejected since the client flow is empty. Note that the pure TLS proxy has certain TLS in TLS characters.")
 		}
-		skipKTLSPromotion := shouldSkipKTLSPromotionForParentRequest(request)
-		if dc, ok := iConn.(*tls.DeferredRustConn); ok {
-			if skipKTLSPromotion {
-				errors.LogDebug(ctx, "non-Vision VLESS: skipping deferred kTLS on mux parent connection")
-			} else if outcome, err := dc.EnableKTLSOutcome(); err != nil {
-				return errors.New("deferred kTLS enable failed for non-Vision VLESS").Base(err)
-			} else if outcome.Status == tls.KTLSPromotionEnabled {
-				errors.LogDebug(ctx, "non-Vision VLESS: kTLS enabled on DeferredRustConn")
-				ktlsReady = true
-			} else {
-				errors.LogWarning(ctx, "non-Vision VLESS: kTLS not enabled (", outcome.Status, "); continuing with rustls path")
+		if request.Command != protocol.RequestCommandMux && request.Command != protocol.RequestCommandRvs {
+			if tlsConn, ok := iConn.(*tls.Conn); ok {
+				if err := tlsConn.HandshakeAndEnableKTLS(context.Background()); err != nil {
+					return errors.New("kTLS enable failed for non-Vision VLESS TLS connection").Base(err)
+				}
 			}
-		} else if tlsConn, ok := iConn.(*tls.Conn); ok {
-			if skipKTLSPromotion {
-				errors.LogDebug(ctx, "non-Vision VLESS: skipping kTLS on mux parent connection")
-			} else if err := tlsConn.HandshakeAndEnableKTLS(context.Background()); err != nil {
-				return errors.New("kTLS enable failed for non-Vision VLESS TLS connection").Base(err)
-			} else {
-				ktlsReady = true
-			}
-		}
-		// Optional ROI path: allow raw TCP + kTLS-ready empty-flow to be copy-eligible.
-		if allowRawAccel && ktlsReady && gateState != session.CopyGateNotApplicable && proxy.IsRAWTransportWithoutSecurity(iConn) {
-			inbound.SetCopyGate(session.CopyGateEligible, session.CopyGateReasonUnspecified)
-		} else {
-			inbound.SetCopyGate(gateState, gateReason)
 		}
 	default:
 		return errors.New("unknown request flow " + requestAddons.Flow)
@@ -850,42 +671,17 @@ func (h *Handler) Process(ctx context.Context, network net.Network, connection s
 		ctx = session.ContextWithAllowedNetwork(ctx, net.Network_UDP)
 	}
 
-	visionSharedParent := requestAddons.Flow == vless.XRV && isSharedParentRequest(request)
 	trafficState := proxy.NewTrafficState(userSentID)
-	if visionSharedParent {
-		ctx = proxy.ApplyVisionSharedParentCompat(ctx, trafficState)
-	} else if deferredVisionPath {
-		trafficState.NumberOfPacketToFilter = 32
-	}
-	visionReaderCtx := ctx
-	visionWriterCtx := ctx
-	var visionSignalCh chan session.VisionSignal
-	// Vision uplink/downlink processing can run concurrently, so each direction
-	// needs its own arena because buf.Arena is not thread-safe.
-	if requestAddons.Flow == vless.XRV {
-		if !visionSharedParent {
-			visionSignalCh = make(chan session.VisionSignal, 1)
-			ctx = session.ContextWithVisionSignal(ctx, visionSignalCh)
-			ctx = session.ContextWithVisionTimestamps(ctx, &session.VisionTimestamps{})
-			ctx = session.ContextWithVisionRawWriterProof(ctx, &session.VisionRawWriterProof{})
-		}
-		readerArena := buf.NewArena(8 * buf.Size)
-		writerArena := buf.NewArena(8 * buf.Size)
-		visionReaderCtx = buf.ContextWithArena(ctx, readerArena)
-		visionWriterCtx = buf.ContextWithArena(ctx, writerArena)
-		defer readerArena.Close()
-		defer writerArena.Close()
-	}
 	clientReader := encoding.DecodeBodyAddons(reader, request, requestAddons)
 	if requestAddons.Flow == vless.XRV {
-		clientReader = proxy.NewVisionReader(clientReader, trafficState, true, visionReaderCtx, connection, visionSignalCh, input, rawInput, nil)
+		clientReader = proxy.NewVisionReader(clientReader, trafficState, true, ctx, connection, input, rawInput, nil)
 	}
 
 	bufferWriter := buf.NewBufferedWriter(buf.NewWriter(connection))
 	if err := encoding.EncodeResponseHeader(bufferWriter, request, &encoding.Addons{}); err != nil {
 		return errors.New("failed to encode response header").Base(err)
 	}
-	clientWriter := encoding.EncodeBodyAddons(bufferWriter, request, requestAddons, trafficState, false, visionWriterCtx, connection, nil)
+	clientWriter := encoding.EncodeBodyAddons(bufferWriter, request, requestAddons, trafficState, false, ctx, connection, nil)
 	bufferWriter.SetFlushNext()
 	link := &transport.Link{Reader: clientReader, Writer: clientWriter}
 
@@ -907,15 +703,4 @@ func (h *Handler) Process(ctx context.Context, network net.Network, connection s
 		return errors.New("failed to dispatch request").Base(err)
 	}
 	return nil
-}
-
-// flowEmptyGate computes copy gate state/reason for flow=="" without TLS side effects.
-func flowEmptyGate(iConn net.Conn) (session.CopyGateState, session.CopyGateReason) {
-	state := session.CopyGateForcedUserspace
-	reason := session.CopyGateReasonFlowNonVisionPolicy
-	if splithttp.IsSplitConn(iConn) {
-		state = session.CopyGateNotApplicable
-		reason = session.CopyGateReasonTransportNonRawSplitConn
-	}
-	return state, reason
 }

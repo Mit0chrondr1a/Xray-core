@@ -10,7 +10,6 @@ import (
 	"sync"
 
 	"github.com/xtls/xray-core/common/errors"
-	"github.com/xtls/xray-core/common/native"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/utils"
 
@@ -38,11 +37,8 @@ type IPMatcher interface {
 }
 
 type IPSet struct {
-	// nativeHandle, when non-nil, is a Rust-built prefix set that replaces
-	// ipv4/ipv6 for lookups (XRAY_CGO=1 builds only).
-	nativeHandle *native.IpSetHandle
-	ipv4, ipv6   *netipx.IPSet
-	max4, max6   uint8
+	ipv4, ipv6 *netipx.IPSet
+	max4, max6 uint8
 }
 
 type HeuristicIPMatcher struct {
@@ -69,19 +65,11 @@ func (m *HeuristicIPMatcher) matchAddr(ipx netip.Addr) bool {
 		if m.ipset.max4 == 0xff {
 			return false
 		}
-		if h := m.ipset.nativeHandle; h != nil {
-			ip4 := ipx.As4()
-			return native.IpSetContains(h, ip4[:]) != m.reverse
-		}
 		return m.ipset.ipv4.Contains(ipx) != m.reverse
 	}
 	if ipx.Is6() {
 		if m.ipset.max6 == 0xff {
 			return false
-		}
-		if h := m.ipset.nativeHandle; h != nil {
-			ip16 := ipx.As16()
-			return native.IpSetContains(h, ip16[:]) != m.reverse
 		}
 		return m.ipset.ipv6.Contains(ipx) != m.reverse
 	}
@@ -889,12 +877,6 @@ func (f *IPSetFactory) CreateFromCIDRs(cidrs []*CIDR) (*IPSet, error) {
 }
 
 func (f *IPSetFactory) createFrom(yield func(func(*CIDR)) error) (*IPSet, error) {
-	if native.Available() {
-		if ipset, err := createNativeIPSet(yield); ipset != nil || err != nil {
-			return ipset, err
-		}
-	}
-
 	var ipv4Builder, ipv6Builder netipx.IPSetBuilder
 
 	err := yield(func(c *CIDR) {
@@ -1038,62 +1020,4 @@ func buildOptimizedIPMatcher(f *IPSetFactory, rules []*IPRule) (IPMatcher, error
 
 func newIPSetFactory() *IPSetFactory {
 	return &IPSetFactory{shared: utils.NewWeakCacheMap[string, IPSet]()}
-}
-
-// createNativeIPSet builds the prefix set in Rust. It returns (nil, nil) when
-// the native allocator is unavailable so the caller falls back to netipx.
-//
-// max4/max6 are computed from the raw prefixes rather than the merged set; a
-// raw maximum is never smaller than the merged one, so the AnyMatch/Matches
-// bucketing heuristics stay correct (just occasionally less aggressive).
-func createNativeIPSet(yield func(func(*CIDR)) error) (*IPSet, error) {
-	handle := native.IpSetNew()
-	if handle == nil {
-		return nil, nil
-	}
-
-	var has4, has6 bool
-	var max4, max6 int
-
-	err := yield(func(c *CIDR) {
-		ipBytes := c.GetIp()
-		prefixLen := int(c.GetPrefix())
-
-		addr, ok := netip.AddrFromSlice(ipBytes)
-		if !ok {
-			errors.LogError(context.Background(), "ignore invalid IP byte slice: ", ipBytes)
-			return
-		}
-		if !netip.PrefixFrom(addr, prefixLen).IsValid() {
-			errors.LogError(context.Background(), "ignore created invalid prefix from addr ", addr, " and length ", prefixLen)
-			return
-		}
-
-		native.IpSetAddPrefix(handle, ipBytes, prefixLen)
-		if addr.Is4() {
-			has4 = true
-			max4 = max(max4, prefixLen)
-		} else {
-			has6 = true
-			max6 = max(max6, prefixLen)
-		}
-	})
-	if err != nil {
-		native.IpSetFree(handle)
-		return nil, err
-	}
-	native.IpSetBuild(handle)
-
-	if !has4 {
-		max4 = 0xff
-	} else if max4 == 0 {
-		max4 = 0xfe
-	}
-	if !has6 {
-		max6 = 0xff
-	} else if max6 == 0 {
-		max6 = 0xfe
-	}
-
-	return &IPSet{nativeHandle: handle, max4: uint8(max4), max6: uint8(max6)}, nil
 }

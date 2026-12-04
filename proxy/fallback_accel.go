@@ -3,117 +3,22 @@ package proxy
 import (
 	"context"
 	gonet "net"
-	"sync/atomic"
 
 	"github.com/xtls/xray-core/common/buf"
-	"github.com/xtls/xray-core/common/pipeline"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/common/signal"
-	"github.com/xtls/xray-core/transport/internet/stat"
-	"github.com/xtls/xray-core/transport/internet/tls"
 )
 
 var copyRawConnIfExistFn = CopyRawConnIfExist
 var fallbackRawHandoffEligibleFn = fallbackRawHandoffEligible
 
-type fallbackRuntimeRecoveryContextKey struct{}
-
-type fallbackRuntimeRecoveryMeta struct {
-	Tag                    string
-	FrontendTransport      string
-	FrontendTLSOffloadPath pipeline.TLSOffloadPath
-	State                  *fallbackRuntimeRecoveryState
-}
-
-type fallbackRuntimeRecoveryState struct {
-	reported atomic.Bool
-}
-
 func fallbackRawHandoffEligible(conn gonet.Conn) bool {
-	// Internal VLESS/Trojan fallbacks may use the raw pipeline only when the
-	// live objects are direct TCP sockets. kTLS must remain on its wrapper until
-	// the RX control-record pump and directional splice lane are implemented.
 	return directRawTCPConn(conn, 0)
-}
-
-func fallbackRuntimeRecoveryTransport(conn gonet.Conn) (string, pipeline.TLSOffloadPath, bool) {
-	conn = stat.TryUnwrapStatsConn(conn)
-	switch c := conn.(type) {
-	case *tls.DeferredRustConn:
-		if c.IsDetached() {
-			return "deferred_rust", pipeline.TLSOffloadNotRequired, true
-		}
-		state := c.KTLSEnabled()
-		if state.TxReady && state.RxReady {
-			return "deferred_rust", pipeline.TLSOffloadKTLS, true
-		}
-		return "deferred_rust", pipeline.TLSOffloadUserspace, true
-	case *tls.RustConn:
-		state := c.KTLSEnabled()
-		if state.TxReady && state.RxReady {
-			return "rust", pipeline.TLSOffloadKTLS, true
-		}
-		return "rust", pipeline.TLSOffloadUserspace, true
-	case *tls.Conn:
-		state := c.KTLSEnabled()
-		if state.TxReady && state.RxReady {
-			return "go_tls", pipeline.TLSOffloadKTLS, true
-		}
-		return "go_tls", pipeline.TLSOffloadUserspace, true
-	default:
-		return "", pipeline.TLSOffloadUnknown, false
-	}
-}
-
-func withFallbackRuntimeRecoveryContext(ctx context.Context, inbound *session.Inbound, clientConn gonet.Conn) context.Context {
-	if inbound == nil || inbound.Tag == "" || clientConn == nil {
-		return ctx
-	}
-	transport, tlsOffloadPath, ok := fallbackRuntimeRecoveryTransport(clientConn)
-	if !ok {
-		return ctx
-	}
-	if meta, ok := fallbackRuntimeRecoveryMetaFromContext(ctx); ok {
-		if meta.State == nil {
-			meta.State = &fallbackRuntimeRecoveryState{}
-		}
-		if meta.Tag == inbound.Tag &&
-			meta.FrontendTransport == transport &&
-			meta.FrontendTLSOffloadPath == tlsOffloadPath {
-			return ctx
-		}
-		meta.Tag = inbound.Tag
-		meta.FrontendTransport = transport
-		meta.FrontendTLSOffloadPath = tlsOffloadPath
-		return context.WithValue(ctx, fallbackRuntimeRecoveryContextKey{}, meta)
-	}
-	meta := fallbackRuntimeRecoveryMeta{
-		Tag:                    inbound.Tag,
-		FrontendTransport:      transport,
-		FrontendTLSOffloadPath: tlsOffloadPath,
-		State:                  &fallbackRuntimeRecoveryState{},
-	}
-	return context.WithValue(ctx, fallbackRuntimeRecoveryContextKey{}, meta)
-}
-
-// WithFallbackRuntimeRecoveryContext annotates a fallback parent context once so
-// both request/response raw-handoff legs share the same native recovery state.
-func WithFallbackRuntimeRecoveryContext(ctx context.Context, clientConn gonet.Conn) context.Context {
-	inbound := session.InboundFromContext(ctx)
-	return withFallbackRuntimeRecoveryContext(ctx, inbound, clientConn)
-}
-
-func fallbackRuntimeRecoveryMetaFromContext(ctx context.Context) (fallbackRuntimeRecoveryMeta, bool) {
-	meta, ok := ctx.Value(fallbackRuntimeRecoveryContextKey{}).(fallbackRuntimeRecoveryMeta)
-	return meta, ok
 }
 
 func fallbackRawCopyContext(ctx context.Context, clientConn, backendConn gonet.Conn) (context.Context, bool) {
 	inbound := session.InboundFromContext(ctx)
-	if inbound == nil {
-		return ctx, false
-	}
-	if inbound.CopyGateState() == session.CopyGateForcedUserspace || inbound.CopyGateState() == session.CopyGateNotApplicable {
+	if inbound == nil || inbound.CanSpliceCopy == 3 {
 		return ctx, false
 	}
 	if clientConn == nil || backendConn == nil {
@@ -125,14 +30,12 @@ func fallbackRawCopyContext(ctx context.Context, clientConn, backendConn gonet.C
 
 	clonedInbound := *inbound
 	clonedInbound.Conn = clientConn
-	clonedInbound.SetCopyGate(session.CopyGateEligible, session.CopyGateReasonUnspecified)
+	clonedInbound.CanSpliceCopy = 1
 
-	outbound := &session.Outbound{Conn: backendConn}
-	outbound.SetCopyGate(session.CopyGateEligible, session.CopyGateReasonUnspecified)
+	outbound := &session.Outbound{CanSpliceCopy: 1}
 
 	copyCtx := session.ContextWithInbound(ctx, &clonedInbound)
 	copyCtx = session.ContextWithOutbounds(copyCtx, []*session.Outbound{outbound})
-	copyCtx = withFallbackRuntimeRecoveryContext(copyCtx, inbound, clientConn)
 	return copyCtx, true
 }
 
@@ -175,10 +78,13 @@ func CopyFallbackRequest(ctx context.Context, clientConn, backendConn gonet.Conn
 
 // CopyFallbackResponse hands the steady-state fallback response leg to the
 // shared raw-copy pipeline when the client and backend transports are eligible.
-func CopyFallbackResponse(ctx context.Context, backendConn, clientConn gonet.Conn, writer buf.Writer, timer *signal.ActivityTimer) error {
+func CopyFallbackResponse(ctx context.Context, backendConn, clientConn gonet.Conn, reader buf.Reader, writer buf.Writer, timer *signal.ActivityTimer) error {
 	copyCtx, rawEligible := fallbackRawCopyContext(ctx, clientConn, backendConn)
 	if !rawEligible {
-		return copyFallbackUserspace(buf.NewReader(backendConn), writer, timer)
+		if reader == nil {
+			reader = buf.NewReader(backendConn)
+		}
+		return copyFallbackUserspace(reader, writer, timer)
 	}
 	return copyRawConnIfExistFn(copyCtx, backendConn, clientConn, writer, timer, nil)
 }

@@ -9,11 +9,8 @@ import (
 	"runtime/debug"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 	"unsafe"
-
-	gonet "net"
 
 	proxymanConfig "github.com/xtls/xray-core/app/proxyman"
 	"github.com/xtls/xray-core/common"
@@ -59,26 +56,17 @@ type Handler struct {
 	stop          context.CancelFunc
 	multiplex     *multiplex.Client
 
-	testpre       uint32
-	initpre       sync.Once
-	preConns      chan *ConnExpire
-	preConnsVFlow chan *ConnExpire
-	preCtx        context.Context
-	preCancel     context.CancelFunc
-	preWG         sync.WaitGroup
-	preVisionFlow atomic.Bool
+	testpre   uint32
+	initpre   sync.Once
+	preConns  chan *ConnExpire
+	preCtx    context.Context
+	preCancel context.CancelFunc
+	preWG     sync.WaitGroup
 }
 
 type ConnExpire struct {
 	Conn   stat.Connection
 	Expire time.Time
-}
-
-func (h *Handler) preConnPool(visionFlow bool) chan *ConnExpire {
-	if visionFlow {
-		return h.preConnsVFlow
-	}
-	return h.preConns
 }
 
 func (h *Handler) closePreConnPool(pool chan *ConnExpire) {
@@ -110,25 +98,6 @@ func isVisionSharedParentCommand(cmd protocol.RequestCommand) bool {
 	default:
 		return false
 	}
-}
-
-func getVisionBuffersForRustConn(conn gonet.Conn, flow string) (handled bool, input *bytes.Reader, rawInput **bytes.Buffer, err error) {
-	if flow != vless.XRV {
-		return false, nil, nil, nil
-	}
-	rc, ok := conn.(*tls.RustConn)
-	if !ok {
-		return false, nil, nil, nil
-	}
-	// This path should be unreachable now: the Vision flow gate in outbound.go
-	// sets ContextWithVisionFlow(ctx, true) before dialing, which skips Rust
-	// native paths in the transport layer.  If we reach here, a code path
-	// bypassed the gate (e.g., pre-connect without VisionFlow propagation).
-	errors.LogWarning(context.Background(), "Vision flow on RustConn — gating bypassed; kTLS+Vision is unsupported and will be rejected")
-	if ktls := rc.KTLSEnabled(); !ktls.TxReady || !ktls.RxReady {
-		return true, nil, nil, errors.New("RustConn without full kTLS cannot use " + flow)
-	}
-	return true, nil, nil, errors.New("Vision is incompatible with kTLS-native RustConn; aborting outbound Vision flow")
 }
 
 // resolveVisionInternalReaders locates the TLS library's private input/rawInput
@@ -248,7 +217,6 @@ func (h *Handler) Close() error {
 		h.preWG.Wait()
 	}
 	h.closePreConnPool(h.preConns)
-	h.closePreConnPool(h.preConnsVFlow)
 	if h.closeReverse != nil {
 		h.closeReverse()
 	}
@@ -296,9 +264,6 @@ func (h *Handler) process(ctx context.Context, link *transport.Link, dialer inte
 	accountFlow := rec.User.Account.(*vless.MemoryAccount).Flow
 	target := ob.Target
 	requestFlow := accountFlow
-	ctx = session.ContextWithVisionFlow(ctx, strings.HasPrefix(requestFlow, vless.XRV))
-	visionFlowActive := session.VisionFlowFromContext(ctx)
-	h.preVisionFlow.Store(visionFlowActive)
 
 	account := rec.User.Account.(*vless.MemoryAccount)
 
@@ -314,7 +279,6 @@ func (h *Handler) process(ctx context.Context, link *transport.Link, dialer inte
 				poolCap = 1
 			}
 			h.preConns = make(chan *ConnExpire, poolCap)
-			h.preConnsVFlow = make(chan *ConnExpire, poolCap)
 			h.preCtx, h.preCancel = context.WithCancel(context.Background())
 			for range h.testpre {
 				h.preWG.Add(1)
@@ -332,8 +296,7 @@ func (h *Handler) process(ctx context.Context, link *transport.Link, dialer inte
 							return
 						default:
 						}
-						vf := h.preVisionFlow.Load()
-						ctx := session.ContextWithVisionFlow(xctx.ContextWithID(h.preCtx, session.NewID()), vf)
+						ctx := xctx.ContextWithID(h.preCtx, session.NewID())
 						conn, err := dialer.Dial(ctx, rec.Destination)
 						if err != nil {
 							errors.LogWarningInner(ctx, err, "pre-connect failed")
@@ -346,7 +309,6 @@ func (h *Handler) process(ctx context.Context, link *transport.Link, dialer inte
 							continue
 						}
 						backoff = time.Millisecond * 200
-						pool := h.preConnPool(vf)
 						select {
 						case <-h.preCtx.Done():
 							conn.Close()
@@ -354,10 +316,8 @@ func (h *Handler) process(ctx context.Context, link *transport.Link, dialer inte
 						default:
 						}
 						select {
-						case pool <- &ConnExpire{Conn: conn, Expire: time.Now().Add(2 * time.Minute)}:
+						case h.preConns <- &ConnExpire{Conn: conn, Expire: time.Now().Add(2 * time.Minute)}:
 						default:
-							// Keep workers adaptive when flow mode flips by dropping
-							// stale/overflow preconnects instead of blocking on send.
 							conn.Close()
 						}
 						select {
@@ -369,7 +329,6 @@ func (h *Handler) process(ctx context.Context, link *transport.Link, dialer inte
 				}()
 			}
 		})
-		prePool := h.preConnPool(visionFlowActive)
 	preconnectLoop:
 		for {
 			var connTime *ConnExpire
@@ -380,10 +339,8 @@ func (h *Handler) process(ctx context.Context, link *transport.Link, dialer inte
 				return nil, nil, h.ctx.Err()
 			case <-h.preCtx.Done():
 				return nil, nil, errors.New("closed handler")
-			case connTime = <-prePool:
+			case connTime = <-h.preConns:
 			case <-time.After(150 * time.Millisecond):
-				// Preconnect is best-effort. Fall back to direct dial when the
-				// matching pool is temporarily empty.
 				break preconnectLoop
 			}
 			if connTime == nil {
@@ -448,7 +405,7 @@ func (h *Handler) process(ctx context.Context, link *transport.Link, dialer inte
 		requestAddons.Flow = requestAddons.Flow[:16]
 		fallthrough
 	case vless.XRV:
-		ob.SetCanSpliceCopy(session.CopyGatePendingDetach)
+		ob.CanSpliceCopy = 2
 		switch request.Command {
 		case protocol.RequestCommandUDP:
 		case protocol.RequestCommandTCP, protocol.RequestCommandMux, protocol.RequestCommandRvs:
@@ -456,7 +413,7 @@ func (h *Handler) process(ctx context.Context, link *transport.Link, dialer inte
 			var p unsafe.Pointer
 			if commonConn, ok := conn.(*encryption.CommonConn); ok {
 				if _, ok := commonConn.Conn.(*encryption.XorConn); ok || !proxy.IsRAWTransportWithoutSecurity(iConn) {
-					ob.SetCopyGate(session.CopyGateForcedUserspace, session.CopyGateReasonSecurityGuard) // full-random xorConn / non-RAW transport / another securityConn should not be penetrated
+					ob.CanSpliceCopy = 3 // full-random xorConn / non-RAW transport / another securityConn should not be penetrated
 				}
 				t = reflect.TypeOf(commonConn).Elem()
 				p = unsafe.Pointer(commonConn)
@@ -470,29 +427,18 @@ func (h *Handler) process(ctx context.Context, link *transport.Link, dialer inte
 				t = reflect.TypeOf(realityConn.Conn).Elem()
 				p = unsafe.Pointer(realityConn.Conn)
 			} else {
-				handled, rustInput, rustRaw, err := getVisionBuffersForRustConn(iConn, requestAddons.Flow)
-				if err != nil {
-					return nil, nil, err
-				}
-				if handled {
-					input = rustInput
-					rawInput = rustRaw
-				} else {
-					return nil, nil, errors.New("XTLS only supports TLS and REALITY directly for now.")
-				}
+				return nil, nil, errors.New("XTLS only supports TLS and REALITY directly for now.")
 			}
-			if t != nil {
-				var layoutErr error
-				input, rawInput, layoutErr = resolveVisionInternalReaders(t, p)
-				if layoutErr != nil {
-					return nil, nil, layoutErr
-				}
+			var layoutErr error
+			input, rawInput, layoutErr = resolveVisionInternalReaders(t, p)
+			if layoutErr != nil {
+				return nil, nil, layoutErr
 			}
 		default:
 			return nil, nil, errors.New("unknown VLESS request command: ", request.Command)
 		}
 	default:
-		ob.SetCopyGate(session.CopyGateForcedUserspace, session.CopyGateReasonSecurityGuard)
+		ob.CanSpliceCopy = 3
 	}
 
 	var newCtx context.Context
@@ -530,20 +476,9 @@ func (h *Handler) process(ctx context.Context, link *transport.Link, dialer inte
 		request.Command = protocol.RequestCommandMux
 	}
 
-	visionSharedParent := requestAddons.Flow == vless.XRV && isVisionSharedParentCommand(request.Command)
 	trafficState := proxy.NewTrafficState(account.ID.Bytes())
-	if visionSharedParent {
-		ctx = proxy.ApplyVisionSharedParentCompat(ctx, trafficState)
-		ob.SetCopyGate(session.CopyGateForcedUserspace, session.CopyGateReasonSecurityGuard)
-	}
-	var visionSignalCh chan session.VisionSignal
-	if requestAddons.Flow == vless.XRV {
-		if !visionSharedParent {
-			visionSignalCh = make(chan session.VisionSignal, 1)
-			ctx = session.ContextWithVisionSignal(ctx, visionSignalCh)
-			ctx = session.ContextWithVisionTimestamps(ctx, &session.VisionTimestamps{})
-			ctx = session.ContextWithVisionRawWriterProof(ctx, &session.VisionRawWriterProof{})
-		}
+	if requestAddons.Flow == vless.XRV && isVisionSharedParentCommand(request.Command) {
+		ob.CanSpliceCopy = 3
 	}
 
 	bufferWriter := buf.NewBufferedWriter(buf.NewWriter(conn))
@@ -566,7 +501,7 @@ func (h *Handler) process(ctx context.Context, link *transport.Link, dialer inte
 		// default: serverReader := buf.NewReader(conn)
 		serverReader := encoding.DecodeBodyAddons(conn, request, responseAddons)
 		if requestAddons.Flow == vless.XRV {
-			serverReader = proxy.NewVisionReader(serverReader, trafficState, false, ctx, conn, visionSignalCh, input, rawInput, ob)
+			serverReader = proxy.NewVisionReader(serverReader, trafficState, false, ctx, conn, input, rawInput, ob)
 		}
 		if singleXUDP {
 			if requestAddons.Flow == vless.XRV {

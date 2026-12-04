@@ -18,9 +18,6 @@ type ServerWorker struct {
 }
 
 func NewServerWorker(ctx context.Context, dispatch func(context.Context, net.Destination, *transport.Link) error, link *transport.Link) *ServerWorker {
-	if inbound := session.InboundFromContext(ctx); inbound != nil {
-		inbound.SetCopyGate(session.CopyGateForcedUserspace, session.CopyGateReasonSecurityGuard)
-	}
 	w := &ServerWorker{carrier: newCarrier(ctx, *link, 60*time.Second, false), dispatch: dispatch}
 	go w.run(ctx, w.handleStatusNew)
 	return w

@@ -101,7 +101,7 @@ func (c *splitConn) SetWriteDeadline(t time.Time) error {
 }
 
 // IsSplitConn reports whether the provided connection is a split HTTP wrapper.
-// This allows callers (and tests) to check applicability of splice/sockmap.
+// This allows callers (and tests) to identify split HTTP connections.
 func IsSplitConn(conn net.Conn) bool {
 	type marker interface{ IsSplitConn() bool }
 	if conn == nil {

@@ -214,18 +214,6 @@ func (s *Server) Process(ctx context.Context, network net.Network, conn stat.Con
 		})
 		return errors.New("failed to create request from: ", conn.RemoteAddr()).Base(err)
 	}
-	if dc, ok := iConn.(*tls.DeferredRustConn); ok {
-		if outcome, err := dc.EnableKTLSOutcome(); err != nil {
-			return errors.New("deferred kTLS enable failed for Trojan connection").Base(err)
-		} else if outcome.Status != tls.KTLSPromotionEnabled {
-			errors.LogWarning(ctx, "Trojan: kTLS not enabled (", outcome.Status, "); continuing with rustls path")
-		}
-	} else if tlsConn, ok := iConn.(*tls.Conn); ok {
-		if err := tlsConn.HandshakeAndEnableKTLS(context.Background()); err != nil {
-			return errors.New("kTLS enable failed for Trojan TLS connection").Base(err)
-		}
-	}
-
 	destination := clientReader.Target
 	if err := proxy.ClearHandshakeReadDeadline(conn); err != nil {
 		return errors.New("unable to set read deadline").Base(err)
@@ -233,7 +221,7 @@ func (s *Server) Process(ctx context.Context, network net.Network, conn stat.Con
 
 	inbound := session.InboundFromContext(ctx)
 	inbound.Name = "trojan"
-	inbound.SetCanSpliceCopy(session.CopyGatePendingDetach)
+	inbound.CanSpliceCopy = 3
 	inbound.User = user
 	sessionPolicy = s.policyManager.ForLevel(user.Level)
 
@@ -343,10 +331,6 @@ func (s *Server) handleConnection(ctx context.Context, sessionPolicy policy.Sess
 		return errors.New("failed to dispatch request to ", destination).Base(err)
 	}
 
-	if inbound := session.InboundFromContext(ctx); inbound != nil && inbound.GetCanSpliceCopy() == session.CopyGatePendingDetach {
-		inbound.SetCanSpliceCopy(session.CopyGateEligible)
-	}
-
 	requestDone := func() error {
 		defer timer.SetTimeout(sessionPolicy.Timeouts.DownlinkOnly)
 		if copyErr := buf.Copy(clientReader, link.Writer, buf.UpdateActivity(timer)); copyErr != nil {
@@ -392,20 +376,6 @@ func (s *Server) fallback(ctx context.Context, err error, sessionPolicy policy.S
 		cs := realityConn.ConnectionState()
 		name = cs.ServerName
 		alpn = cs.NegotiatedProtocol
-		errors.LogInfo(ctx, "realName = "+name)
-		errors.LogInfo(ctx, "realAlpn = "+alpn)
-	} else if dc, ok := iConn.(*tls.DeferredRustConn); ok {
-		cs := dc.ConnectionState()
-		name = cs.ServerName
-		alpn = cs.NegotiatedProtocol
-		if outcome, ktlsErr := dc.EnableKTLSOutcome(); ktlsErr != nil {
-			return errors.New("deferred kTLS enable failed in Trojan fallback").Base(ktlsErr)
-		} else if outcome.Status == tls.KTLSPromotionEnabled {
-			errors.LogInfo(ctx, "realName = "+name)
-			errors.LogInfo(ctx, "realAlpn = "+alpn)
-		} else {
-			errors.LogWarning(ctx, "Trojan fallback: kTLS not enabled (", outcome.Status, "); keeping rustls path")
-		}
 		errors.LogInfo(ctx, "realName = "+name)
 		errors.LogInfo(ctx, "realAlpn = "+alpn)
 	}
@@ -560,17 +530,15 @@ func (s *Server) fallback(ctx context.Context, err error, sessionPolicy policy.S
 
 	getResponse := func() error {
 		defer timer.SetTimeout(sessionPolicy.Timeouts.UplinkOnly)
-		if err := proxy.CopyFallbackResponse(ctx, conn, connection, writer, timer); err != nil {
+		if err := proxy.CopyFallbackResponse(ctx, conn, connection, serverReader, writer, timer); err != nil {
 			return errors.New("failed to deliver response payload").Base(err)
 		}
 		return nil
 	}
 
-	ctx = proxy.WithFallbackRuntimeRecoveryContext(ctx, connection)
-
 	if err := task.Run(ctx, task.OnSuccess(postRequest, task.Close(serverWriter)), task.OnSuccess(getResponse, task.Close(writer))); err != nil {
-		common.Must(common.Interrupt(serverReader))
-		common.Must(common.Interrupt(serverWriter))
+		_ = common.Interrupt(serverReader)
+		_ = common.Interrupt(serverWriter)
 		return errors.New("fallback ends").Base(err)
 	}
 

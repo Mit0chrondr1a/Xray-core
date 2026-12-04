@@ -374,28 +374,6 @@ func TestSetKTLSCryptoInfo_UnsupportedCipherSuite(t *testing.T) {
 	}
 }
 
-func TestParseNativeTLSVersion(t *testing.T) {
-	tests := []struct {
-		input  string
-		wantV  uint16
-		wantOK bool
-	}{
-		{"1.0", 0x0301, true},
-		{"1.1", 0x0302, true},
-		{"1.2", 0x0303, true},
-		{"1.3", 0x0304, true},
-		{"2.0", 0, false},
-		{"", 0, false},
-		{"invalid", 0, false},
-	}
-	for _, tc := range tests {
-		v, ok := parseNativeTLSVersion(tc.input)
-		if v != tc.wantV || ok != tc.wantOK {
-			t.Fatalf("parseNativeTLSVersion(%q): got (%d, %v), want (%d, %v)", tc.input, v, ok, tc.wantV, tc.wantOK)
-		}
-	}
-}
-
 func TestCryptoInfoStructSizes(t *testing.T) {
 	// These are compile-time assertions in ktls_linux.go, but let's also
 	// verify at test time to catch any struct padding surprises.
