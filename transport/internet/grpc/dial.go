@@ -135,12 +135,7 @@ func getGrpcClient(ctx context.Context, dest net.Destination, streamSettings *in
 					if fingerprint := tls.GetFingerprint(tlsConfig.Fingerprint); fingerprint != nil {
 						return tls.UClient(c, config, fingerprint), nil
 					} else { // Fallback to normal gRPC TLS
-						tlsConn := tls.Client(c, config)
-						if err := tlsConn.(*tls.Conn).HandshakeAndEnableKTLS(gctx); err != nil {
-							c.Close()
-							return nil, err
-						}
-						return tlsConn, nil
+						return tls.Client(c, config), nil
 					}
 				}
 				if realityConfig != nil {

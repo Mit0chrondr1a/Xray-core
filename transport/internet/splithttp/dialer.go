@@ -150,9 +150,6 @@ func createHTTPClient(dest net.Destination, streamSettings *internet.MemoryStrea
 				}
 			} else {
 				conn = tls.Client(conn, gotlsConfig)
-				if err := conn.(*tls.Conn).HandshakeAndEnableKTLS(ctxInner); err != nil {
-					return nil, err
-				}
 			}
 		}
 
@@ -600,9 +597,8 @@ type uploadWriter struct {
 }
 
 func newUploadPipe(maxUploadSize int32) (*pipe.Reader, uploadWriter) {
-	// Keep this path on the mutex pipe. Packet-up throughput depends on
-	// ReadMultiBuffer batching multiple writes into larger POST bodies.
-	// SPSC delivers one slot per read and fragments uploads on hot paths.
+	// Packet-up throughput depends on ReadMultiBuffer batching multiple writes
+	// into larger POST bodies.
 	uploadPipeReader, uploadPipeWriter := pipe.New(pipe.WithSizeLimit(max(0, maxUploadSize-buf.Size)))
 	return uploadPipeReader, uploadWriter{
 		Writer: uploadPipeWriter,

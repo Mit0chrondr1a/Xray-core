@@ -3,8 +3,7 @@ package splithttp
 // upload_queue is a specialized priorityqueue with condvar-based blocking
 // to reorder generic packets by a sequence number.
 //
-// Design inspired by SPSCSlotRing (transport/pipe/ring_spsc.go): uses
-// sync.Mutex + sync.Cond + closed flag + Broadcast() on close. This avoids
+// Uses sync.Mutex + sync.Cond + closed flag + Broadcast() on close to avoid
 // the channel-based deadlock/panic/drop pathologies of the previous design.
 
 import (

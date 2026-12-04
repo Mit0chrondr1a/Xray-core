@@ -4,7 +4,6 @@ import (
 	"context"
 	gotls "crypto/tls"
 	"sync"
-	"time"
 
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
@@ -15,8 +14,6 @@ import (
 	"github.com/xtls/xray-core/transport/internet/tls"
 	"github.com/xtls/xray-core/transport/internet/udp"
 )
-
-const kcpTLSHandshakeTimeout = 8 * time.Second
 
 type ConnectionID struct {
 	Remote net.Address
@@ -132,36 +129,13 @@ func (l *Listener) OnReceive(payload *buf.Buffer, src net.Destination) {
 	}
 
 	if isNew {
+		var netConn stat.Connection = conn
 		if l.tlsConfig != nil {
-			go l.addTLSConn(conn, id)
-		} else {
-			l.addConn(stat.Connection(conn))
+			netConn = tls.Server(conn, l.tlsConfig)
 		}
+		l.addConn(netConn)
 	}
 	conn.Input(segments)
-}
-
-func (l *Listener) addTLSConn(conn *Connection, id ConnectionID) {
-	tlsConn := tls.Server(conn, l.tlsConfig)
-	if err := tlsConn.SetDeadline(time.Now().Add(kcpTLSHandshakeTimeout)); err != nil {
-		errors.LogWarningInner(context.Background(), err, "failed to set TLS handshake deadline on KCP connection")
-		conn.Terminate()
-		l.Remove(id)
-		return
-	}
-	hsCtx, cancel := context.WithTimeout(context.Background(), kcpTLSHandshakeTimeout)
-	hsErr := tlsConn.(*tls.Conn).HandshakeAndEnableKTLS(hsCtx)
-	cancel()
-	if err := tlsConn.SetDeadline(time.Time{}); err != nil {
-		errors.LogWarningInner(context.Background(), err, "failed to clear TLS handshake deadline on KCP connection")
-	}
-	if hsErr != nil {
-		errors.LogWarningInner(context.Background(), hsErr, "failed TLS handshake on KCP connection")
-		conn.Terminate()
-		l.Remove(id)
-		return
-	}
-	l.addConn(stat.Connection(tlsConn))
 }
 
 func (l *Listener) Remove(id ConnectionID) {

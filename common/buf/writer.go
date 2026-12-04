@@ -256,6 +256,9 @@ func (w *SequentialWriter) WriteMultiBuffer(mb MultiBuffer) error {
 // while accounting written bytes to a *stat.CounterConnection's WriteCounter.
 // Embedding the original *stat.CounterConnection as io.Writer keeps single
 // Write calls (e.g. from BufferedWriter) accurately counted without double-counting.
+// Per buf.Writer's (error)-only WriteMultiBuffer signature, WriteCounter is
+// incremented only when err == nil; bytes written before a mid-batch failure
+// are not accounted.
 type statMultiBufferWriter struct {
 	io.Writer
 	writer  Writer
@@ -269,6 +272,24 @@ func (w *statMultiBufferWriter) WriteMultiBuffer(mb MultiBuffer) error {
 		w.counter.Add(size)
 	}
 	return err
+}
+
+// Close implements common.Closable.
+func (w *statMultiBufferWriter) Close() error {
+	return common.Close(w.Writer)
+}
+
+// Interrupt implements common.Interruptible.
+func (w *statMultiBufferWriter) Interrupt() {
+	if i, ok := w.Writer.(common.Interruptible); ok {
+		i.Interrupt()
+		return
+	}
+	if i, ok := w.writer.(common.Interruptible); ok {
+		i.Interrupt()
+		return
+	}
+	_ = common.Close(w.Writer)
 }
 
 type noOpWriter byte

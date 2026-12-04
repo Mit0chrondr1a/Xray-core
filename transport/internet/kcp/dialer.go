@@ -76,12 +76,7 @@ func DialKCP(ctx context.Context, dest net.Destination, streamSettings *internet
 	var iConn stat.Connection = session
 
 	if config := tls.ConfigFromStreamSettings(streamSettings); config != nil {
-		tlsConn := tls.Client(iConn, config.GetTLSConfig(tls.WithDestination(dest)))
-		if err := tlsConn.(*tls.Conn).HandshakeAndEnableKTLS(ctx); err != nil {
-			conn.Close()
-			return nil, errors.New("failed to handshake TLS for mKCP").Base(err)
-		}
-		iConn = tlsConn
+		iConn = tls.Client(iConn, config.GetTLSConfig(tls.WithDestination(dest)))
 	}
 
 	return iConn, nil
