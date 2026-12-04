@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	goerrors "errors"
+	"io"
 	"net"
 	"strings"
 	"testing"
@@ -99,6 +100,76 @@ func TestFallbackRawHandoffEligibleRequiresDirectTCP(t *testing.T) {
 	}
 	if fallbackRawHandoffEligible(&xtls.Conn{}) {
 		t.Fatal("TLS wrapper must remain on the control-record-aware userspace lane")
+	}
+}
+
+func TestCopyFallbackResponseNilTimerRawHandoff(t *testing.T) {
+	backendSrc, backendConn := mustTCPPair(t)
+	defer backendSrc.Close()
+	defer backendConn.Close()
+
+	clientConn, clientDst := mustTCPPair(t)
+	defer clientConn.Close()
+	defer clientDst.Close()
+
+	const payload = "nil-timer-splice-payload"
+	go func() {
+		_, _ = backendSrc.Write([]byte(payload))
+		_ = backendSrc.Close()
+	}()
+
+	before := VisionGoTLSLaneSpliceFlows()
+	ctx := session.ContextWithInbound(context.Background(), &session.Inbound{CanSpliceCopy: 1})
+	if err := CopyFallbackResponse(ctx, backendConn, clientConn, nil, buf.NewWriter(clientConn), nil); err != nil {
+		t.Fatalf("CopyFallbackResponse() error = %v", err)
+	}
+	_ = clientConn.Close()
+
+	got, err := io.ReadAll(clientDst)
+	if err != nil {
+		t.Fatalf("ReadAll() error = %v", err)
+	}
+	if string(got) != payload {
+		t.Fatalf("payload = %q, want %q", string(got), payload)
+	}
+	if delta := VisionGoTLSLaneSpliceFlows() - before; delta != 0 {
+		t.Fatalf("plain-TCP fallback splice incremented VisionGoTLSLaneSpliceFlows by %d, want 0", delta)
+	}
+}
+
+func TestCopyRawConnIfExistNilTimerUserspaceAndReadV(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		canSpliceCopy int
+	}{
+		{name: "userspace_loop", canSpliceCopy: 2},
+		{name: "readv_fallback", canSpliceCopy: 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srcPeer, srcConn := mustTCPPair(t)
+			defer srcPeer.Close()
+			defer srcConn.Close()
+
+			dstConn, dstPeer := mustTCPPair(t)
+			defer dstConn.Close()
+			defer dstPeer.Close()
+
+			const payload = "nil-timer-userspace"
+			go func() {
+				_, _ = srcPeer.Write([]byte(payload))
+				_ = srcPeer.Close()
+			}()
+
+			var written bytes.Buffer
+			ctx := session.ContextWithInbound(context.Background(), &session.Inbound{CanSpliceCopy: tc.canSpliceCopy})
+			ctx = session.ContextWithOutbounds(ctx, []*session.Outbound{{CanSpliceCopy: 1}})
+			if err := CopyRawConnIfExist(ctx, srcConn, dstConn, buf.NewWriter(&written), nil, nil); err != nil {
+				t.Fatalf("CopyRawConnIfExist() error = %v", err)
+			}
+			if got := written.String(); got != payload {
+				t.Fatalf("payload = %q, want %q", got, payload)
+			}
+		})
 	}
 }
 

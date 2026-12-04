@@ -14,7 +14,7 @@ import (
 	gonet "net"
 	"runtime"
 	"strconv"
-	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/pires/go-proxyproto"
@@ -104,7 +104,6 @@ type GetOutbound interface {
 // TrafficState is used to track uplink and downlink of one connection
 // It is used by XTLS to determine if switch to raw copy mode, It is used by Vision to calculate padding
 type TrafficState struct {
-	sync.Mutex
 	UserUUID               []byte
 	NumberOfPacketToFilter int
 	EnableXtls             bool
@@ -745,10 +744,37 @@ func UnwrapRawConn(conn net.Conn) (net.Conn, stats.Counter, stats.Counter) {
 	return conn, readCounter, writerCounter
 }
 
+// visionGoTLSLaneSpliceFlows counts Go TLS/REALITY Vision response legs handed
+// to splice(2) via CopyRawConnIfExist.
+var visionGoTLSLaneSpliceFlows atomic.Uint64
+
+// VisionGoTLSLaneSpliceFlows returns how many Go TLS/REALITY Vision response
+// legs have been handed to splice(2) since process start.
+func VisionGoTLSLaneSpliceFlows() uint64 {
+	return visionGoTLSLaneSpliceFlows.Load()
+}
+
+func isVisionGoTLSResponseSplice(writer buf.Writer, conn net.Conn) bool {
+	if sw, ok := writer.(*dispatcher.SizeStatWriter); ok && sw != nil {
+		writer = sw.Writer
+	}
+	vw, ok := writer.(*VisionWriter)
+	if !ok || vw == nil || vw.isUplink {
+		return false
+	}
+	switch stat.TryUnwrapStatsConn(conn).(type) {
+	case *tls.Conn, *reality.Conn:
+		return true
+	default:
+		return false
+	}
+}
+
 // CopyRawConnIfExist use the most efficient copy method.
 // - If caller don't want to turn on splice, do not pass in both reader conn and writer conn
 // - writer are from *transport.Link
 func CopyRawConnIfExist(ctx context.Context, readerConn net.Conn, writerConn net.Conn, writer buf.Writer, timer *signal.ActivityTimer, inTimer *signal.ActivityTimer) error {
+	origWriterConn := writerConn
 	readerConn, readCounter, _ := UnwrapRawConn(readerConn)
 	writerConn, _, writeCounter := UnwrapRawConn(writerConn)
 	reader := buf.NewReader(readerConn)
@@ -783,10 +809,15 @@ func CopyRawConnIfExist(ctx context.Context, readerConn net.Conn, writerConn net
 			}
 		}
 		if splice {
+			if isVisionGoTLSResponseSplice(writer, origWriterConn) {
+				visionGoTLSLaneSpliceFlows.Add(1)
+			}
 			errors.LogDebug(ctx, "CopyRawConn splice")
 			statWriter, _ := writer.(*dispatcher.SizeStatWriter)
 			//runtime.Gosched() // necessary
-			timer.SetTimeout(24 * time.Hour) // prevent leak, just in case
+			if timer != nil {
+				timer.SetTimeout(24 * time.Hour) // prevent leak, just in case
+			}
 			if inTimer != nil {
 				inTimer.SetTimeout(24 * time.Hour)
 			}
@@ -810,7 +841,9 @@ func CopyRawConnIfExist(ctx context.Context, readerConn net.Conn, writerConn net
 			if readCounter != nil {
 				readCounter.Add(int64(buffer.Len()))
 			}
-			timer.Update()
+			if timer != nil {
+				timer.Update()
+			}
 			if werr := writer.WriteMultiBuffer(buffer); werr != nil {
 				return werr
 			}
@@ -824,8 +857,14 @@ func CopyRawConnIfExist(ctx context.Context, readerConn net.Conn, writerConn net
 	}
 }
 
-func readV(ctx context.Context, reader buf.Reader, writer buf.Writer, timer signal.ActivityUpdater, readCounter stats.Counter) error {
+func readV(ctx context.Context, reader buf.Reader, writer buf.Writer, timer *signal.ActivityTimer, readCounter stats.Counter) error {
 	errors.LogDebug(ctx, "CopyRawConn (maybe) readv")
+	if timer == nil {
+		if err := buf.Copy(reader, writer, buf.AddToStatCounter(readCounter)); err != nil {
+			return errors.New("failed to process response").Base(err)
+		}
+		return nil
+	}
 	if err := buf.Copy(reader, writer, buf.UpdateActivity(timer), buf.AddToStatCounter(readCounter)); err != nil {
 		return errors.New("failed to process response").Base(err)
 	}

@@ -11,7 +11,7 @@ Pure-Go build (`CGO_ENABLED=0`) managed via `Taskfile.yaml` (`mise` + `go-task`)
 | `task build-pure-go` | Alias for `task build` |
 | `task update` / `task update-go` | Update Go module dependencies |
 
-Optional deploy/ops overrides live in untracked `Taskfile.local.yml`.
+Optional deploy/ops overrides live in untracked `Taskfile.local.yml` (invoke explicitly with `task -t Taskfile.local.yml <task>`; not auto-included by `Taskfile.yaml`).
 
 ## Architecture Notes
 

@@ -23,6 +23,7 @@ import (
 	"github.com/xtls/xray-core/common/serial"
 	"github.com/xtls/xray-core/common/uuid"
 	core "github.com/xtls/xray-core/core"
+	"github.com/xtls/xray-core/proxy"
 	"github.com/xtls/xray-core/proxy/dokodemo"
 	"github.com/xtls/xray-core/proxy/freedom"
 	"github.com/xtls/xray-core/proxy/vless"
@@ -49,7 +50,7 @@ func visionSplicePattern(offset, n int) []byte {
 
 // startInnerTLS13Server serves a download-heavy exchange over real TLS 1.3:
 // request = 8-byte download size + 4-byte upload size + upload bytes,
-// response = the upload echoed back, then `download` pattern bytes.
+// response = "OK\r\n" preface (acked with 1 byte), echoed upload, then `download` pattern bytes.
 func startInnerTLS13Server(t *testing.T) net.Destination {
 	t.Helper()
 	ct, _ := cert.MustGenerate(nil, cert.CommonName("inner.vision.test"))
@@ -79,6 +80,19 @@ func startInnerTLS13Server(t *testing.T) net.Destination {
 				download := int(binary.BigEndian.Uint64(header[:8]))
 				upload := make([]byte, binary.BigEndian.Uint32(header[8:]))
 				if _, err := io.ReadFull(conn, upload); err != nil {
+					return
+				}
+				// Send a small response preface and wait for the client's 1-byte ack
+				// before streaming bulk 16 KiB records. On loopback, blasting 48 KiB +
+				// 8 MiB immediately behind TLS 1.3 NewSessionTicket coalesces across
+				// readv's 64 KiB boundary (not divisible by 16406-byte TLS records),
+				// preventing upstream Vision's IsCompleteRecord check from seeing a
+				// complete record boundary deterministically.
+				if _, err := conn.Write([]byte("OK\r\n")); err != nil {
+					return
+				}
+				var ack [1]byte
+				if _, err := io.ReadFull(conn, ack[:]); err != nil {
 					return
 				}
 				if _, err := conn.Write(upload); err != nil {
@@ -117,6 +131,17 @@ func visionSpliceExchange(clientPort net.Port, download, upload int) func() erro
 		copy(request[12:], visionSplicePattern(7, upload))
 		if _, err := conn.Write(request); err != nil {
 			return fmt.Errorf("inner TLS write: %w", err)
+		}
+
+		var preface [4]byte
+		if _, err := io.ReadFull(conn, preface[:]); err != nil {
+			return fmt.Errorf("read response preface: %w", err)
+		}
+		if string(preface[:]) != "OK\r\n" {
+			return fmt.Errorf("unexpected response preface %q", preface[:])
+		}
+		if _, err := conn.Write([]byte{1}); err != nil {
+			return fmt.Errorf("write preface ack: %w", err)
 		}
 
 		echoed := make([]byte, upload)
@@ -226,6 +251,7 @@ func runVisionSpliceScenario(t *testing.T, serverStream, clientStream *internet.
 	defer CloseAllServers(clients)
 
 	const flows = 4
+	before := proxy.VisionGoTLSLaneSpliceFlows()
 	var errg errgroup.Group
 	for range flows {
 		errg.Go(visionSpliceExchange(clientPort, 8<<20, 48<<10))
@@ -233,6 +259,11 @@ func runVisionSpliceScenario(t *testing.T, serverStream, clientStream *internet.
 	if err := errg.Wait(); err != nil {
 		t.Fatal(err)
 	}
+	got := proxy.VisionGoTLSLaneSpliceFlows() - before
+	if got != flows {
+		t.Fatalf("server spliced %d of %d Vision response legs; the Go TLS/REALITY inbound must splice after the direct-copy switch, as upstream does", got, flows)
+	}
+	t.Logf("server spliced %d of %d Vision response legs", got, flows)
 }
 
 func TestVlessXtlsVisionSplicesResponseOnGoTLSInbound(t *testing.T) {

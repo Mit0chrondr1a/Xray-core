@@ -74,10 +74,6 @@ ehthumbs.db
 *.tmp
 resources/
 
-# Rust build artifacts
-/rust/xray-rust/target/
-/rust/xray-ebpf/target/
-
 # Task runner checksum cache
 .task/
 
