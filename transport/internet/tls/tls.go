@@ -7,6 +7,7 @@ import (
 	"math/big"
 	gonet "net"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -32,11 +33,13 @@ var (
 
 type Conn struct {
 	*tls.Conn
-	ktls                KTLSState
+	ktls                atomic.Pointer[KTLSState]
+	promoteMu           sync.Mutex
+	promoting           atomic.Bool
+	closed              atomic.Bool
+	writeClosed         atomic.Bool
 	isClient            bool
-	capture             *keyCapture
-	writeRecords        atomic.Uint64
-	rotationFailures    atomic.Uint32
+	capture             *KeyCapture
 	suppressCloseNotify atomic.Bool
 }
 
@@ -50,8 +53,8 @@ const (
 // Read overrides tls.Conn.Read. When kTLS is active, reads bypass the
 // Go TLS record layer and pump control records on EIO / EKEYEXPIRED.
 func (c *Conn) Read(b []byte) (int, error) {
-	if c.ktls.Enabled {
-		return c.ktls.read(b)
+	if st := c.ktls.Load(); st != nil && st.Enabled {
+		return st.Read(b)
 	}
 	return c.Conn.Read(b)
 }
@@ -59,10 +62,41 @@ func (c *Conn) Read(b []byte) (int, error) {
 // Write overrides tls.Conn.Write. When kTLS is active, writes are serialized
 // with TX KeyUpdate state and encrypted by the kernel.
 func (c *Conn) Write(b []byte) (int, error) {
-	if c.ktls.Enabled {
-		return c.ktls.write(b, &c.writeRecords, &c.rotationFailures)
+	if st := c.ktls.Load(); st != nil && st.Enabled {
+		return st.Write(b)
 	}
 	return c.Conn.Write(b)
+}
+
+// CloseWrite overrides tls.Conn.CloseWrite. When kTLS is active, close_notify
+// is sent via txMu-serialized TLS_SET_RECORD_TYPE (unless suppressed) followed
+// by tcpConn.CloseWrite(), preventing crypto/tls from double-encrypting an
+// alert inside ApplicationData outside txMu.
+func (c *Conn) CloseWrite() error {
+	if st := c.ktls.Load(); st != nil && st.Enabled {
+		return st.CloseWrite(c.suppressCloseNotify.Load())
+	}
+	c.writeClosed.Store(true)
+	if st := c.ktls.Load(); st != nil && st.Enabled {
+		return st.CloseWrite(c.suppressCloseNotify.Load())
+	}
+	if c.promoting.Load() {
+		c.promoteMu.Lock()
+		st := c.ktls.Load()
+		c.promoteMu.Unlock()
+		if st != nil && st.Enabled {
+			return st.CloseWrite(c.suppressCloseNotify.Load())
+		}
+	}
+	// Re-check ktls after observing promoting==false in case promotion stored
+	// ktls and cleared promoting between the loads above.
+	if st := c.ktls.Load(); st != nil && st.Enabled {
+		return st.CloseWrite(c.suppressCloseNotify.Load())
+	}
+	if c.closed.Load() || c.Conn == nil {
+		return gonet.ErrClosed
+	}
+	return c.Conn.CloseWrite()
 }
 
 func (c *Conn) SuppressCloseNotify() {
@@ -71,16 +105,23 @@ func (c *Conn) SuppressCloseNotify() {
 
 // Close overrides tls.Conn.Close. When kTLS TX is active, closing via
 // tls.Conn.Close() would double-encrypt the close_notify alert. Instead
-// we close the underlying socket directly and scrub session secrets.
+// we close via KTLSState.Close and scrub session secrets.
 func (c *Conn) Close() error {
-	if c.ktls.Enabled {
-		return c.ktls.close(c.Conn.NetConn())
+	c.closed.Store(true)
+	c.capture.Clear()
+	if st := c.ktls.Load(); st != nil && st.Enabled {
+		return st.Close(c.suppressCloseNotify.Load())
 	}
-	if c.ktls.keyUpdateHandler != nil {
-		c.ktls.keyUpdateHandler.Close()
+	if c.Conn == nil {
+		return nil
 	}
-	if c.ktls.TxReady {
+	if c.promoting.Load() {
 		return c.Conn.NetConn().Close()
+	}
+	// Re-check ktls after observing promoting==false in case promotion stored
+	// ktls and cleared promoting between the two loads above.
+	if st := c.ktls.Load(); st != nil && st.Enabled {
+		return st.Close(c.suppressCloseNotify.Load())
 	}
 	if c.suppressCloseNotify.Load() {
 		return c.Conn.NetConn().Close()
@@ -95,16 +136,20 @@ func (c *Conn) Close() error {
 }
 
 // KTLSActive reports whether kernel TLS is active on this connection
-// (either TX or RX direction). Used by VLESS to reject Vision flow on
-// kTLS connections — see docs/ktls-vision-incompatibility.md.
+// (either TX or RX direction). Used by VLESS to exclude Vision flow on
+// kTLS connections.
 func (c *Conn) KTLSActive() bool {
-	return c.ktls.TxReady || c.ktls.RxReady
+	st := c.ktls.Load()
+	return st != nil && (st.TxReady || st.RxReady)
 }
 
 // KTLSKeyUpdateHandler returns the KeyUpdate handler for this connection,
 // or nil if kTLS RX is not active or the connection uses TLS 1.2.
 func (c *Conn) KTLSKeyUpdateHandler() *KTLSKeyUpdateHandler {
-	return c.ktls.keyUpdateHandler
+	if st := c.ktls.Load(); st != nil {
+		return st.keyUpdateHandler
+	}
+	return nil
 }
 
 func (c *Conn) WriteMultiBuffer(mb buf.MultiBuffer) error {
@@ -123,27 +168,78 @@ func (c *Conn) NegotiatedProtocol() string {
 	return state.NegotiatedProtocol
 }
 
+func (c *Conn) promoteKTLS() (*KTLSState, error) {
+	return c.promoteKTLSWith(enableKTLS)
+}
+
+func (c *Conn) promoteKTLSWith(enableFn func(*Conn) (*KTLSState, error)) (*KTLSState, error) {
+	c.promoteMu.Lock()
+	defer c.promoteMu.Unlock()
+
+	if st := c.ktls.Load(); st != nil && st.Enabled {
+		return st, nil
+	}
+	if c.closed.Load() {
+		c.capture.Clear()
+		return nil, gonet.ErrClosed
+	}
+	if c.writeClosed.Load() {
+		c.capture.Clear()
+		return nil, nil
+	}
+
+	c.promoting.Store(true)
+	if c.closed.Load() {
+		c.promoting.Store(false)
+		c.capture.Clear()
+		return nil, gonet.ErrClosed
+	}
+	if c.writeClosed.Load() {
+		c.promoting.Store(false)
+		c.capture.Clear()
+		return nil, nil
+	}
+
+	state, err := enableFn(c)
+	if err != nil {
+		c.promoting.Store(false)
+		return nil, err
+	}
+	if state != nil && state.Enabled {
+		c.ktls.Store(state)
+		c.promoting.Store(false)
+		if c.closed.Load() {
+			_ = state.Close(true)
+			return nil, gonet.ErrClosed
+		}
+		return state, nil
+	}
+
+	c.promoting.Store(false)
+	if c.closed.Load() {
+		return nil, gonet.ErrClosed
+	}
+	return nil, nil
+}
+
 // HandshakeAndEnableKTLS performs the TLS handshake and attempts to enable
 // kernel TLS offload. Pre-promotion fallbacks degrade gracefully to userspace;
-// a post-TLS_RX failure returns an error and closes the socket.
+// a post-TLS_RX failure returns an error wrapping ErrKTLSPromotionFatal and closes the socket.
 func (c *Conn) HandshakeAndEnableKTLS(ctx context.Context) error {
 	if err := c.HandshakeContext(ctx); err != nil {
+		c.capture.Clear()
 		return err
 	}
-	if c.ktls.Enabled {
-		return nil
-	}
-	state, err := enableKTLS(c)
+	state, err := c.promoteKTLS()
 	if err != nil {
 		return err
 	}
-	c.ktls = state
+	if state != nil && state.Enabled {
+		return nil
+	}
 	logCtx := ctx
 	if logCtx == nil {
 		logCtx = context.Background()
-	}
-	if c.ktls.Enabled {
-		return nil
 	}
 
 	cs := c.ConnectionState()
@@ -180,7 +276,10 @@ func isKTLSCipherSuiteSupported(cipherSuite uint16) bool {
 
 // KTLSEnabled returns the kTLS state for this connection.
 func (c *Conn) KTLSEnabled() KTLSState {
-	return c.ktls
+	if st := c.ktls.Load(); st != nil {
+		return *st
+	}
+	return KTLSState{}
 }
 
 // Client initiates a TLS client handshake on the given connection.
@@ -292,39 +391,6 @@ func UClient(c net.Conn, config *tls.Config, fingerprint *utls.ClientHelloID) ne
 
 func GeneraticUClient(c net.Conn, config *tls.Config) *utls.UConn {
 	return utls.UClient(c, copyConfig(config), utls.HelloChrome_Auto)
-}
-
-// ktlsAfterWrite handles key rotation bookkeeping after a successful kTLS write.
-func ktlsAfterWrite(n int, handler *KTLSKeyUpdateHandler, writeRecords *atomic.Uint64, rotationFailures *atomic.Uint32, closeConn func() error) {
-	if handler == nil || handler.IsClosed() {
-		return
-	}
-	records := uint64((n + maxRecordPayload - 1) / maxRecordPayload)
-	total := writeRecords.Add(records)
-	if total >= keyUpdateThreshold {
-		if writeRecords.CompareAndSwap(total, 0) {
-			if err := handler.InitiateUpdate(); err != nil {
-				if isKeyRotationDesync(err) {
-					errors.LogError(context.Background(), "ktls: TX key rotation desynced after wire KeyUpdate, closing connection: ", err)
-					if cerr := closeConn(); cerr != nil {
-						errors.LogWarning(context.Background(), "ktls: failed to close connection after key rotation desync: ", cerr)
-					}
-					return
-				}
-				writeRecords.Add(total) // restore so next writer retries
-				if rotationFailures.Add(1) >= maxRotationFailures {
-					errors.LogError(context.Background(), "ktls: TX key rotation failed ", maxRotationFailures, " times, closing connection: ", err)
-					if cerr := closeConn(); cerr != nil {
-						errors.LogWarning(context.Background(), "ktls: failed to close connection after key exhaustion: ", cerr)
-					}
-				} else {
-					errors.LogWarning(context.Background(), "ktls: TX key rotation failed: ", err)
-				}
-			} else {
-				rotationFailures.Store(0)
-			}
-		}
-	}
 }
 
 func copyConfig(c *tls.Config) *utls.Config {

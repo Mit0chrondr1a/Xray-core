@@ -1,3 +1,5 @@
+//go:build linux
+
 // Copyright 2026 Xray Authors. All rights reserved.
 // Use of this source code is governed by the same license as xray-core.
 

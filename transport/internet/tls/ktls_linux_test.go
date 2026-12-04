@@ -19,7 +19,6 @@ import (
 	"math/big"
 	"net"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 	"unsafe"
@@ -110,8 +109,7 @@ func TestTryEnableKTLS(t *testing.T) {
 			serverDone <- KTLSState{}
 			return
 		}
-		tlsRaw := gotls.Server(raw, serverConfig)
-		conn := &Conn{Conn: tlsRaw}
+		conn := Server(raw, serverConfig).(*Conn)
 		if err := conn.HandshakeContext(context.Background()); err != nil {
 			raw.Close()
 			serverDone <- KTLSState{}
@@ -129,8 +127,7 @@ func TestTryEnableKTLS(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	tlsRaw := gotls.Client(rawConn, clientConfig)
-	clientConn := &Conn{Conn: tlsRaw}
+	clientConn := Client(rawConn, clientConfig).(*Conn)
 	if err := clientConn.HandshakeContext(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -143,19 +140,6 @@ func TestTryEnableKTLS(t *testing.T) {
 	t.Logf("Server kTLS state: Enabled=%v TxReady=%v RxReady=%v", serverState.Enabled, serverState.TxReady, serverState.RxReady)
 
 	clientConn.Close()
-}
-
-func TestForceRefreshKTLSSupportCounters(t *testing.T) {
-	ktlsSupportOnce = sync.Once{}
-	ktlsSupportOK.Store(false)
-	ktlsProbeRefreshes.Store(0)
-	ktlsProbeRefreshSuccess.Store(0)
-
-	_ = forceRefreshKTLSSupport()
-
-	if got := ktlsProbeRefreshes.Load(); got == 0 {
-		t.Fatal("expected refresh counter to increment")
-	}
 }
 
 func TestHandshakeAndEnableKTLS(t *testing.T) {
@@ -179,8 +163,7 @@ func TestHandshakeAndEnableKTLS(t *testing.T) {
 		if err != nil {
 			return
 		}
-		tlsRaw := gotls.Server(raw, serverConfig)
-		conn := &Conn{Conn: tlsRaw}
+		conn := Server(raw, serverConfig).(*Conn)
 		conn.HandshakeAndEnableKTLS(context.Background())
 		io.Copy(io.Discard, conn)
 		conn.Close()
@@ -231,8 +214,7 @@ func TestKTLSDataIntegrity(t *testing.T) {
 			serverDone <- ktlsServerResult{err: err}
 			return
 		}
-		tlsRaw := gotls.Server(raw, serverConfig)
-		conn := &Conn{Conn: tlsRaw}
+		conn := Server(raw, serverConfig).(*Conn)
 		conn.HandshakeAndEnableKTLS(context.Background())
 		t.Logf("server kTLS state: %+v", conn.KTLSEnabled())
 		_ = conn.SetReadDeadline(time.Now().Add(ktlsE2EReadDeadline))
@@ -503,8 +485,7 @@ func TestKTLSReadBypassesTLSConn(t *testing.T) {
 			serverDone <- ktlsServerResult{err: err}
 			return
 		}
-		tlsRaw := gotls.Server(raw, serverConfig)
-		conn := &Conn{Conn: tlsRaw}
+		conn := Server(raw, serverConfig).(*Conn)
 		conn.HandshakeAndEnableKTLS(context.Background())
 		t.Logf("server kTLS state: %+v", conn.KTLSEnabled())
 		_ = conn.SetReadDeadline(time.Now().Add(ktlsE2EReadDeadline))

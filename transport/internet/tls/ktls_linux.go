@@ -20,11 +20,11 @@ import (
 	"crypto/subtle"
 	"crypto/tls"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"reflect"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -84,70 +84,151 @@ var (
 	_ [56]byte = [unsafe.Sizeof(cryptoInfoChaCha20Poly1305{})]byte{}
 )
 
-// keyCapture implements io.Writer to capture TLS 1.3 traffic secrets
-// from the KeyLogWriter API (SSLKEYLOGFILE format).
-type keyCapture struct {
-	mu             sync.Mutex
-	clientSecret   []byte
-	serverSecret   []byte
-	originalWriter io.Writer // chain to original KeyLogWriter if set
+// ErrKTLSPromotionFatal indicates that kTLS promotion failed after TLS_RX was
+// already installed on the socket and the socket has been closed fail-closed.
+// Callers must abort the connection rather than falling back to userspace TLS.
+var ErrKTLSPromotionFatal = errors.New("ktls: fatal promotion error after TLS_RX commit; socket closed")
+
+var (
+	clientTrafficSecretPrefix = []byte("CLIENT_TRAFFIC_SECRET_0 ")
+	serverTrafficSecretPrefix = []byte("SERVER_TRAFFIC_SECRET_0 ")
+)
+
+// KeyCapture implements io.Writer to capture TLS 1.3 traffic secrets from a
+// TLS Config.KeyLogWriter (SSLKEYLOGFILE format) while preserving any chained
+// writer. An optional callback supplied to NewKeyCapture fires synchronously
+// once when SERVER_TRAFFIC_SECRET_0 is logged (before readClientFinished()).
+type KeyCapture struct {
+	mu                    sync.Mutex
+	clientSecret          []byte
+	serverSecret          []byte
+	originalWriter        io.Writer // chain to original KeyLogWriter if set
+	onServerTrafficSecret func()
+	cleared               bool
 }
 
-func (kc *keyCapture) Write(p []byte) (n int, err error) {
+// NewKeyCapture creates a KeyCapture whose optional onServerTrafficSecret hook
+// is invoked synchronously at most once when SERVER_TRAFFIC_SECRET_0 is written.
+func NewKeyCapture(onServerTrafficSecret func()) *KeyCapture {
+	return &KeyCapture{
+		onServerTrafficSecret: onServerTrafficSecret,
+	}
+}
+
+// WrapKeyLogWriter chains prev behind kc so existing KeyLogWriter logging stays
+// intact, and returns kc to assign to Config.KeyLogWriter.
+func (kc *KeyCapture) WrapKeyLogWriter(prev io.Writer) io.Writer {
+	if kc == nil {
+		return prev
+	}
 	kc.mu.Lock()
-	line := string(p)
-	if strings.HasPrefix(line, "CLIENT_TRAFFIC_SECRET_0 ") {
-		parts := strings.Fields(line)
-		if len(parts) >= 3 {
-			kc.clientSecret, _ = hex.DecodeString(parts[2])
-		}
-	} else if strings.HasPrefix(line, "SERVER_TRAFFIC_SECRET_0 ") {
-		parts := strings.Fields(line)
-		if len(parts) >= 3 {
-			kc.serverSecret, _ = hex.DecodeString(parts[2])
+	if prev != kc {
+		kc.originalWriter = prev
+	}
+	kc.mu.Unlock()
+	return kc
+}
+
+func decodeHexSecret(src []byte) ([]byte, bool) {
+	if len(src) == 0 || len(src)%2 != 0 {
+		return nil, false
+	}
+	dst := make([]byte, hex.DecodedLen(len(src)))
+	n, err := hex.Decode(dst, src)
+	if err != nil {
+		zeroBytes(dst)
+		return nil, false
+	}
+	return dst[:n], true
+}
+
+func (kc *KeyCapture) Write(p []byte) (int, error) {
+	var cb func()
+	kc.mu.Lock()
+	orig := kc.originalWriter
+	if !kc.cleared {
+		if bytes.HasPrefix(p, clientTrafficSecretPrefix) {
+			parts := bytes.Fields(p)
+			if len(parts) >= 3 {
+				if secret, ok := decodeHexSecret(parts[2]); ok {
+					zeroBytes(kc.clientSecret)
+					kc.clientSecret = secret
+				}
+			}
+		} else if bytes.HasPrefix(p, serverTrafficSecretPrefix) {
+			parts := bytes.Fields(p)
+			if len(parts) >= 3 {
+				if secret, ok := decodeHexSecret(parts[2]); ok {
+					zeroBytes(kc.serverSecret)
+					kc.serverSecret = secret
+					if kc.onServerTrafficSecret != nil {
+						cb = kc.onServerTrafficSecret
+						kc.onServerTrafficSecret = nil
+					}
+				}
+			}
 		}
 	}
 	kc.mu.Unlock()
-	if kc.originalWriter != nil {
-		return kc.originalWriter.Write(p)
+	if cb != nil {
+		cb()
+	}
+	if orig != nil {
+		return orig.Write(p)
 	}
 	return len(p), nil
 }
 
-func (kc *keyCapture) secrets() (clientSecret, serverSecret []byte) {
+func (kc *KeyCapture) secrets() (clientSecret, serverSecret []byte) {
+	if kc == nil {
+		return nil, nil
+	}
 	kc.mu.Lock()
 	defer kc.mu.Unlock()
-	// Return copies because clear() zeroes the originals concurrently paths.
+	// Return copies because Clear() zeroes and drops the originals concurrently.
 	return append([]byte(nil), kc.clientSecret...), append([]byte(nil), kc.serverSecret...)
 }
 
-// clear zeroes captured secrets.
-func (kc *keyCapture) clear() {
+// Clear zeroes and releases captured traffic secrets. It is nil-safe,
+// thread-safe, and idempotent.
+func (kc *KeyCapture) Clear() {
+	if kc == nil {
+		return
+	}
 	kc.mu.Lock()
 	defer kc.mu.Unlock()
+	kc.cleared = true
 	zeroBytes(kc.clientSecret)
 	zeroBytes(kc.serverSecret)
+	kc.clientSecret = nil
+	kc.serverSecret = nil
+	kc.onServerTrafficSecret = nil
 }
 
 // setupKeyCapture clones the TLS config and installs a KeyLogWriter on the
 // clone to capture traffic secrets for TLS 1.3 kTLS key derivation.
 // When config is nil or XRAY_KTLS is disabled, no clone or capture is created.
-func setupKeyCapture(config *tls.Config) (*tls.Config, *keyCapture) {
+func setupKeyCapture(config *tls.Config) (*tls.Config, *KeyCapture) {
 	if config == nil || KTLSDisabled() {
 		return config, nil
 	}
 	cloned := config.Clone()
-	capture := &keyCapture{
-		originalWriter: cloned.KeyLogWriter,
-	}
-	cloned.KeyLogWriter = capture
+	capture := NewKeyCapture(nil)
+	cloned.KeyLogWriter = capture.WrapKeyLogWriter(cloned.KeyLogWriter)
 	return cloned, capture
 }
 
 // deriveKeysFromCapture derives kTLS keys from TLS 1.3 traffic secrets
 // captured via KeyLogWriter.
-func deriveKeysFromCapture(capture *keyCapture, cipherSuite uint16, isClient bool) (*tlsKeys, error) {
+func deriveKeysFromCapture(capture *KeyCapture, cipherSuite uint16, isClient bool) (*tlsKeys, error) {
 	clientSecret, serverSecret := capture.secrets()
+	transferred := false
+	defer func() {
+		if !transferred {
+			zeroBytes(clientSecret)
+			zeroBytes(serverSecret)
+		}
+	}()
 	if len(clientSecret) == 0 || len(serverSecret) == 0 {
 		return nil, fmt.Errorf("traffic secrets not captured")
 	}
@@ -179,23 +260,17 @@ func deriveKeysFromCapture(capture *keyCapture, cipherSuite uint16, isClient boo
 
 	txKey, err := expandLabel(hashFunc, txSecret, "key", nil, keyLen)
 	if err != nil {
-		zeroBytes(clientSecret)
-		zeroBytes(serverSecret)
 		return nil, fmt.Errorf("HKDF-Expand-Label tx key: %w", err)
 	}
 	txIV, err := expandLabel(hashFunc, txSecret, "iv", nil, 12)
 	if err != nil {
 		zeroBytes(txKey)
-		zeroBytes(clientSecret)
-		zeroBytes(serverSecret)
 		return nil, fmt.Errorf("HKDF-Expand-Label tx iv: %w", err)
 	}
 	rxKey, err := expandLabel(hashFunc, rxSecret, "key", nil, keyLen)
 	if err != nil {
 		zeroBytes(txKey)
 		zeroBytes(txIV)
-		zeroBytes(clientSecret)
-		zeroBytes(serverSecret)
 		return nil, fmt.Errorf("HKDF-Expand-Label rx key: %w", err)
 	}
 	rxIV, err := expandLabel(hashFunc, rxSecret, "iv", nil, 12)
@@ -203,11 +278,10 @@ func deriveKeysFromCapture(capture *keyCapture, cipherSuite uint16, isClient boo
 		zeroBytes(txKey)
 		zeroBytes(txIV)
 		zeroBytes(rxKey)
-		zeroBytes(clientSecret)
-		zeroBytes(serverSecret)
 		return nil, fmt.Errorf("HKDF-Expand-Label rx iv: %w", err)
 	}
 
+	transferred = true
 	return &tlsKeys{
 		txKey:    txKey,
 		txIV:     txIV,
@@ -242,29 +316,35 @@ func (s TLSRecordState) drainInput() []byte {
 }
 
 type tlsRecordLayout struct {
-	err           error
-	inSeqOff      uintptr
-	outSeqOff     uintptr
-	inputOff      uintptr
-	rawInputOff   uintptr
-	rawInputPtr   bool
-	handOff       uintptr
-	handPtr       bool
-	hasSmallInput bool
-	smallInputOff uintptr
-	hasBuffering  bool
-	bufferingOff  uintptr
-	hasSendBuf    bool
-	sendBufOff    uintptr
-	hasInSecret   bool
-	inSecretOff   uintptr
-	hasOutSecret  bool
-	outSecretOff  uintptr
+	err                  error
+	handshakeCompleteOff uintptr
+	closeNotifySentOff   uintptr
+	inErrOff             uintptr
+	outErrOff            uintptr
+	inSeqOff             uintptr
+	outSeqOff            uintptr
+	inputOff             uintptr
+	rawInputOff          uintptr
+	rawInputPtr          bool
+	handOff              uintptr
+	handPtr              bool
+	hasSmallInput        bool
+	smallInputOff        uintptr
+	hasBuffering         bool
+	bufferingOff         uintptr
+	hasSendBuf           bool
+	sendBufOff           uintptr
+	hasInSecret          bool
+	inSecretOff          uintptr
+	hasOutSecret         bool
+	outSecretOff         uintptr
 }
 
 var (
 	tlsRecordLayoutCache sync.Map // reflect.Type -> *tlsRecordLayout
 
+	atomicBoolType    = reflect.TypeOf(atomic.Bool{})
+	errorIfaceType    = reflect.TypeOf((*error)(nil)).Elem()
 	seqArrayType      = reflect.TypeOf([8]byte{})
 	bytesReaderType   = reflect.TypeOf(bytes.Reader{})
 	bytesBufferType   = reflect.TypeOf(bytes.Buffer{})
@@ -284,6 +364,20 @@ func getTLSRecordLayout(structType reflect.Type) *tlsRecordLayout {
 
 func computeTLSRecordLayout(t reflect.Type) *tlsRecordLayout {
 	layout := &tlsRecordLayout{}
+	hsField, ok := t.FieldByName("isHandshakeComplete")
+	if !ok || hsField.Type != atomicBoolType {
+		layout.err = fmt.Errorf("ktls: %s missing/invalid isHandshakeComplete field", t)
+		return layout
+	}
+	layout.handshakeCompleteOff = hsField.Offset
+
+	cnField, ok := t.FieldByName("closeNotifySent")
+	if !ok || cnField.Type != boolType {
+		layout.err = fmt.Errorf("ktls: %s missing/invalid closeNotifySent field", t)
+		return layout
+	}
+	layout.closeNotifySentOff = cnField.Offset
+
 	inField, ok := t.FieldByName("in")
 	if !ok || inField.Type.Kind() != reflect.Struct {
 		layout.err = fmt.Errorf("ktls: %s missing halfConn struct field in", t)
@@ -294,6 +388,19 @@ func computeTLSRecordLayout(t reflect.Type) *tlsRecordLayout {
 		layout.err = fmt.Errorf("ktls: %s missing halfConn struct field out", t)
 		return layout
 	}
+	inErrField, ok := inField.Type.FieldByName("err")
+	if !ok || inErrField.Type != errorIfaceType {
+		layout.err = fmt.Errorf("ktls: %s invalid in.err field", t)
+		return layout
+	}
+	outErrField, ok := outField.Type.FieldByName("err")
+	if !ok || outErrField.Type != errorIfaceType {
+		layout.err = fmt.Errorf("ktls: %s invalid out.err field", t)
+		return layout
+	}
+	layout.inErrOff = inField.Offset + inErrField.Offset
+	layout.outErrOff = outField.Offset + outErrField.Offset
+
 	inSeqField, ok := inField.Type.FieldByName("seq")
 	if !ok || inSeqField.Type != seqArrayType {
 		layout.err = fmt.Errorf("ktls: %s invalid in.seq field", t)
@@ -410,6 +517,19 @@ func ExtractTLSRecordState(conn any) (TLSRecordState, error) {
 
 	base := rv.UnsafePointer()
 
+	if !(*atomic.Bool)(unsafe.Add(base, layout.handshakeCompleteOff)).Load() {
+		return TLSRecordState{}, fmt.Errorf("ktls: TLS handshake not complete")
+	}
+	if inErr := *(*error)(unsafe.Add(base, layout.inErrOff)); inErr != nil {
+		return TLSRecordState{}, fmt.Errorf("ktls: TLS in.err already set: %w", inErr)
+	}
+	if outErr := *(*error)(unsafe.Add(base, layout.outErrOff)); outErr != nil {
+		return TLSRecordState{}, fmt.Errorf("ktls: TLS out.err already set: %w", outErr)
+	}
+	if *(*bool)(unsafe.Add(base, layout.closeNotifySentOff)) {
+		return TLSRecordState{}, fmt.Errorf("ktls: TLS close_notify already sent")
+	}
+
 	var rawInputBuf *bytes.Buffer
 	if layout.rawInputPtr {
 		rawInputBuf = *(*(*bytes.Buffer))(unsafe.Add(base, layout.rawInputOff))
@@ -482,13 +602,31 @@ type KTLSState struct {
 	keyUpdateHandler *KTLSKeyUpdateHandler
 }
 
-func (s *KTLSState) read(b []byte) (int, error) {
+// TCPConn returns the underlying *net.TCPConn owned by this kTLS state, or nil.
+func (s *KTLSState) TCPConn() *net.TCPConn {
+	if s == nil {
+		return nil
+	}
+	return s.tcpConn
+}
+
+// Read reads decrypted application data from the kTLS socket, pumping TLS 1.3
+// control records on EIO / EKEYEXPIRED under rxMu.
+func (s *KTLSState) Read(b []byte) (int, error) {
 	if s == nil || s.tcpConn == nil || s.keyUpdateHandler == nil {
 		return 0, net.ErrClosed
 	}
+	return s.readWith(b, s.tcpConn.Read)
+}
+
+func (s *KTLSState) readWith(b []byte, readConn func([]byte) (int, error)) (int, error) {
 	h := s.keyUpdateHandler
 	h.rxMu.Lock()
 	defer h.rxMu.Unlock()
+
+	if h.closed.Load() || h.rxBroken.Load() {
+		return 0, net.ErrClosed
+	}
 
 	if len(h.pendingPlaintext) > 0 {
 		if len(b) == 0 {
@@ -507,18 +645,11 @@ func (s *KTLSState) read(b []byte) (int, error) {
 		return n, nil
 	}
 
-	if len(b) == 0 {
-		if len(h.handBuf) > 0 {
-			return 0, nil
-		}
-		return s.tcpConn.Read(b)
-	}
-
 	for range maxConsecutiveControlRecords {
-		if h.closed.Load() {
+		if h.closed.Load() || h.rxBroken.Load() {
 			return 0, net.ErrClosed
 		}
-		if len(h.handBuf) > 0 {
+		if len(b) > 0 && len(h.handBuf) > 0 {
 			cn, cerr := h.handleControlRecordLocked(b)
 			if cerr != nil {
 				return 0, cerr
@@ -529,7 +660,7 @@ func (s *KTLSState) read(b []byte) (int, error) {
 			continue
 		}
 
-		n, err := s.tcpConn.Read(b)
+		n, err := readConn(b)
 		if err == nil {
 			return n, nil
 		}
@@ -541,7 +672,7 @@ func (s *KTLSState) read(b []byte) (int, error) {
 			if cerr != nil {
 				return 0, cerr
 			}
-			if cn > 0 {
+			if cn > 0 || (len(b) == 0 && len(h.pendingPlaintext) > 0) {
 				return cn, nil
 			}
 			continue
@@ -552,7 +683,51 @@ func (s *KTLSState) read(b []byte) (int, error) {
 	return 0, fmt.Errorf("ktls: exceeded %d consecutive control records", maxConsecutiveControlRecords)
 }
 
-func (s *KTLSState) write(b []byte, writeRecords *atomic.Uint64, rotationFailures *atomic.Uint32) (int, error) {
+// afterWriteLocked accounts written plaintext bytes toward keyUpdateThreshold
+// and runs inline proactive TX KeyUpdate when reached. Caller MUST hold h.txMu.
+func (s *KTLSState) afterWriteLocked(n int64) error {
+	h := s.keyUpdateHandler
+	if n <= 0 || h == nil || h.IsClosed() {
+		return nil
+	}
+	records := uint64(n-1)/maxRecordPayload + 1
+	total := h.writeRecords.Add(records)
+	if total < keyUpdateThreshold {
+		return nil
+	}
+	h.writeRecords.Store(0)
+	wireSent, rerr := h.rotateTXLocked()
+	if rerr == nil {
+		h.rotationFailures.Store(0)
+		return nil
+	}
+	if wireSent {
+		xerrors.LogError(context.Background(), "ktls: TX key rotation failed after wire KeyUpdate, closing connection: ", rerr)
+		if h.closeConn == nil && s.tcpConn != nil {
+			_ = s.tcpConn.Close()
+		}
+		return rerr
+	}
+	h.writeRecords.Add(total)
+	if h.rotationFailures.Add(1) >= maxRotationFailures {
+		h.txBroken.Store(true)
+		xerrors.LogError(context.Background(), "ktls: TX key rotation failed ", maxRotationFailures, " times, closing connection: ", rerr)
+		if h.closeConn != nil {
+			h.closeSocketOnce()
+		} else if s.tcpConn != nil {
+			if cerr := s.tcpConn.Close(); cerr != nil {
+				xerrors.LogWarning(context.Background(), "ktls: failed to close connection after key exhaustion: ", cerr)
+			}
+		}
+		return rerr
+	}
+	xerrors.LogWarning(context.Background(), "ktls: TX key rotation failed: ", rerr)
+	return nil
+}
+
+// Write writes plaintext data to the kTLS socket serialized under txMu and
+// applies post-write record accounting and proactive TX KeyUpdate.
+func (s *KTLSState) Write(b []byte) (int, error) {
 	if s == nil || s.tcpConn == nil || s.keyUpdateHandler == nil {
 		return 0, net.ErrClosed
 	}
@@ -565,49 +740,107 @@ func (s *KTLSState) write(b []byte, writeRecords *atomic.Uint64, rotationFailure
 	}
 
 	n, err := s.tcpConn.Write(b)
-	if err == nil && n > 0 && !h.IsClosed() {
-		records := uint64((n + maxRecordPayload - 1) / maxRecordPayload)
-		total := writeRecords.Add(records)
-		if total >= keyUpdateThreshold {
-			writeRecords.Store(0)
-			wireSent, rerr := h.rotateTXLocked()
-			if rerr == nil {
-				rotationFailures.Store(0)
-			} else if wireSent {
-				xerrors.LogError(context.Background(), "ktls: TX key rotation failed after wire KeyUpdate, closing connection: ", rerr)
-				return n, rerr
-			} else {
-				writeRecords.Add(total)
-				if rotationFailures.Add(1) >= maxRotationFailures {
-					h.txBroken.Store(true)
-					xerrors.LogError(context.Background(), "ktls: TX key rotation failed ", maxRotationFailures, " times, closing connection: ", rerr)
-					if cerr := s.tcpConn.Close(); cerr != nil {
-						xerrors.LogWarning(context.Background(), "ktls: failed to close connection after key exhaustion: ", cerr)
-					}
-				} else {
-					xerrors.LogWarning(context.Background(), "ktls: TX key rotation failed: ", rerr)
-				}
-			}
+	if err == nil && n > 0 {
+		if rerr := s.afterWriteLocked(int64(n)); rerr != nil {
+			return n, rerr
+		}
+	} else if n > 0 && !h.IsClosed() {
+		h.writeRecords.Add(uint64(n-1)/maxRecordPayload + 1)
+	}
+	return n, err
+}
+
+// WithTXLock executes fn while holding the per-connection kTLS TX mutex so
+// bounded zero-copy splice(2) operations (e.g. tcpConn.ReadFrom) serialize
+// cleanly with TX KeyUpdate and close_notify. For n > 0 bytes written, record
+// accounting and inline proactive TX KeyUpdate run under the same txMu.
+func (s *KTLSState) WithTXLock(fn func(tcpConn *net.TCPConn) (int64, error)) (int64, error) {
+	if s == nil || s.tcpConn == nil || s.keyUpdateHandler == nil {
+		return 0, net.ErrClosed
+	}
+	h := s.keyUpdateHandler
+	h.txMu.Lock()
+	defer h.txMu.Unlock()
+
+	if h.closed.Load() || h.txBroken.Load() {
+		return 0, net.ErrClosed
+	}
+	if fn == nil {
+		return 0, nil
+	}
+
+	n, err := fn(s.tcpConn)
+	if n > 0 {
+		if rerr := s.afterWriteLocked(n); rerr != nil && err == nil {
+			return n, rerr
 		}
 	}
 	return n, err
 }
 
-func (s *KTLSState) close(fallback net.Conn) error {
+// CloseWrite half-closes the write direction of the kTLS socket. Unless
+// suppressCloseNotify is true, it sends a TLS close_notify alert serialized
+// under txMu before calling tcpConn.CloseWrite().
+func (s *KTLSState) CloseWrite(suppressCloseNotify bool) error {
+	if s == nil || s.tcpConn == nil || s.keyUpdateHandler == nil {
+		return net.ErrClosed
+	}
+	h := s.keyUpdateHandler
+	h.txMu.Lock()
+	defer h.txMu.Unlock()
+
+	if h.closed.Load() || h.txBroken.Load() {
+		return net.ErrClosed
+	}
+	h.txBroken.Store(true)
+
+	var alertErr error
+	if !suppressCloseNotify {
+		if err := s.tcpConn.SetWriteDeadline(time.Now().Add(tlsCloseTimeout)); err == nil || h.sendRecordFn != nil {
+			alert := [2]byte{alertLevelWarning, alertCloseNotify}
+			_, alertErr = h.sendRecord(recordTypeAlert, alert[:])
+		} else {
+			alertErr = err
+		}
+	}
+	closeErr := s.tcpConn.CloseWrite()
+	if alertErr != nil {
+		return alertErr
+	}
+	return closeErr
+}
+
+// Close marks the kTLS state closed, optionally sends a best-effort TLS
+// close_notify alert if TX is idle and unbroken (without blocking concurrent
+// writers), closes the underlying TCP socket, and zeroes all session secrets.
+func (s *KTLSState) Close(suppressCloseNotify bool) error {
 	if s == nil {
 		return nil
 	}
-	if s.keyUpdateHandler != nil {
-		s.keyUpdateHandler.markClosed()
+	h := s.keyUpdateHandler
+	if h != nil {
+		firstClose := !h.closed.Swap(true)
+		if firstClose && !suppressCloseNotify && h.txMu.TryLock() {
+			if !h.txBroken.Swap(true) {
+				if s.tcpConn != nil {
+					if err := s.tcpConn.SetWriteDeadline(time.Now().Add(tlsCloseTimeout)); err == nil || h.sendRecordFn != nil {
+						alert := [2]byte{alertLevelWarning, alertCloseNotify}
+						_, _ = h.sendRecord(recordTypeAlert, alert[:])
+					}
+				} else if h.sendRecordFn != nil {
+					alert := [2]byte{alertLevelWarning, alertCloseNotify}
+					_, _ = h.sendRecord(recordTypeAlert, alert[:])
+				}
+			}
+			h.txMu.Unlock()
+		}
 	}
 	var err error
 	if s.tcpConn != nil {
 		err = s.tcpConn.Close()
-	} else if fallback != nil {
-		err = fallback.Close()
 	}
-	if s.keyUpdateHandler != nil {
-		s.keyUpdateHandler.Close()
+	if h != nil {
+		h.Close()
 	}
 	return err
 }
@@ -629,115 +862,136 @@ func installKTLSDirections(setULP, setRX, setTX func() error) (rxInstalled bool,
 // Pre-promotion failures (kernel unsupported, buffered rawInput, or TLS_RX
 // setup error) return an empty KTLSState so callers degrade to userspace TLS.
 func TryEnableKTLS(conn *Conn) KTLSState {
-	state, _ := enableKTLS(conn)
-	return state
+	if conn == nil || conn.Conn == nil {
+		return KTLSState{}
+	}
+	state, err := conn.promoteKTLS()
+	if err != nil || state == nil {
+		return KTLSState{}
+	}
+	return *state
 }
 
-func enableKTLS(conn *Conn) (KTLSState, error) {
-	var empty KTLSState
+func enableKTLS(conn *Conn) (*KTLSState, error) {
 	if conn == nil || conn.Conn == nil {
-		return empty, nil
+		return nil, nil
 	}
 	if conn.capture != nil {
-		defer conn.capture.clear()
+		defer conn.capture.Clear()
 	}
-	if KTLSDisabled() {
-		return empty, nil
-	}
-
-	tcpConn, ok := UnwrapTCPConn(conn.NetConn())
-	if !ok {
-		return empty, nil
-	}
-
 	cs := conn.ConnectionState()
-	if cs.Version != tls.VersionTLS13 || conn.capture == nil {
-		return empty, nil
+	if !cs.HandshakeComplete || cs.Version != tls.VersionTLS13 || conn.capture == nil {
+		return nil, nil
 	}
-	if !isKTLSCipherSuiteSupported(cs.CipherSuite) {
-		return empty, nil
+	return PromoteTLS13Conn(conn.Conn, conn.NetConn(), cs.CipherSuite, conn.isClient, conn.capture)
+}
+
+// PromoteTLS13Conn promotes a completed TLS 1.3 *crypto/tls.Conn or
+// *github.com/xtls/reality.Conn to all-or-nothing bidirectional kernel TLS
+// (TLS_RX then TLS_TX). capture is always cleared before returning.
+//
+// Pre-promotion rejections (disabled via XRAY_KTLS, unsupported suite/kernel,
+// non-TCP/unconsumed wrapper, incomplete handshake, buffered ciphertext, diverged
+// traffic secret, or TCP_ULP/TLS_RX error) return (nil, nil) so the caller can
+// continue safely in userspace TLS.
+//
+// If TLS_RX was already installed and a subsequent step fails, the socket is
+// closed fail-closed and the returned error wraps ErrKTLSPromotionFatal.
+func PromoteTLS13Conn(tlsConn any, rawConn net.Conn, cipherSuite uint16, isClient bool, capture *KeyCapture) (*KTLSState, error) {
+	if capture != nil {
+		defer capture.Clear()
 	}
-	if !kernelKTLSSupportedCached() || !probeFullKTLSForSuiteCached(TLS_1_3_VERSION, cs.CipherSuite) {
-		return empty, nil
+	if tlsConn == nil || capture == nil || KTLSDisabled() {
+		return nil, nil
+	}
+	if !isKTLSCipherSuiteSupported(cipherSuite) {
+		return nil, nil
+	}
+	tcpConn, ok := UnwrapTCPConn(rawConn)
+	if !ok {
+		return nil, nil
+	}
+	if !kernelKTLSSupportedCached() || !probeFullKTLSForSuiteCached(TLS_1_3_VERSION, cipherSuite) {
+		return nil, nil
 	}
 
-	keys, err := deriveKeysFromCapture(conn.capture, cs.CipherSuite, conn.isClient)
+	keys, err := deriveKeysFromCapture(capture, cipherSuite, isClient)
 	if err != nil {
-		return empty, nil
+		return nil, nil
 	}
 	defer keys.zero()
 
-	recState, err := ExtractTLSRecordState(conn.Conn)
+	recState, err := ExtractTLSRecordState(tlsConn)
 	if err != nil {
 		xerrors.LogDebug(context.Background(), "ktls: record state check failed, staying in userspace: ", err)
-		return empty, nil
+		return nil, nil
 	}
 	defer func() {
 		zeroBytes(recState.inTrafficSecret)
 		zeroBytes(recState.outTrafficSecret)
 	}()
 
-	// Reject promotion if peer rotated keys before EnableKTLS (capture holds generation-0 secrets).
+	// Reject promotion if peer rotated keys before promotion (capture holds generation-0 secrets).
 	if len(recState.inTrafficSecret) > 0 && subtle.ConstantTimeCompare(recState.inTrafficSecret, keys.rxSecret) != 1 {
 		xerrors.LogDebug(context.Background(), "ktls: rx traffic secret diverged from captured secret, staying in userspace")
-		return empty, nil
+		return nil, nil
 	}
 	if len(recState.outTrafficSecret) > 0 && subtle.ConstantTimeCompare(recState.outTrafficSecret, keys.txSecret) != 1 {
 		xerrors.LogDebug(context.Background(), "ktls: tx traffic secret diverged from captured secret, staying in userspace")
-		return empty, nil
+		return nil, nil
 	}
 
-	rawConn, err := tcpConn.SyscallConn()
+	sc, err := tcpConn.SyscallConn()
 	if err != nil {
-		return empty, nil
+		return nil, nil
 	}
 
 	var rxInstalled bool
 	var installErr error
-	if controlErr := rawConn.Control(func(fd uintptr) {
+	if controlErr := sc.Control(func(fd uintptr) {
 		intFD := int(fd)
 		rxInstalled, installErr = installKTLSDirections(
 			func() error {
 				return syscall.SetsockoptString(intFD, syscall.SOL_TCP, unix.TCP_ULP, "tls")
 			},
 			func() error {
-				return setKTLSCryptoInfo(intFD, TLS_RX, TLS_1_3_VERSION, cs.CipherSuite, keys.rxKey, keys.rxIV, recState.RxSeq)
+				return setKTLSCryptoInfo(intFD, TLS_RX, TLS_1_3_VERSION, cipherSuite, keys.rxKey, keys.rxIV, recState.RxSeq)
 			},
 			func() error {
-				return setKTLSCryptoInfo(intFD, TLS_TX, TLS_1_3_VERSION, cs.CipherSuite, keys.txKey, keys.txIV, recState.TxSeq)
+				return setKTLSCryptoInfo(intFD, TLS_TX, TLS_1_3_VERSION, cipherSuite, keys.txKey, keys.txIV, recState.TxSeq)
 			},
 		)
 	}); controlErr != nil {
 		if rxInstalled {
 			_ = tcpConn.Close()
-			return empty, fmt.Errorf("ktls: SyscallConn control failed after TLS_RX was installed: %w", controlErr)
+			return nil, fmt.Errorf("%w: SyscallConn control failed: %w", ErrKTLSPromotionFatal, controlErr)
 		}
-		return empty, nil
+		return nil, nil
 	}
 
 	if installErr != nil {
 		if rxInstalled {
 			_ = tcpConn.Close()
 			xerrors.LogError(context.Background(), "ktls: TLS_TX setup failed after TLS_RX succeeded; closing socket: ", installErr)
-			return empty, fmt.Errorf("ktls: TLS_TX setup failed after TLS_RX succeeded: %w", installErr)
+			return nil, fmt.Errorf("%w: TLS_TX setup failed: %w", ErrKTLSPromotionFatal, installErr)
 		}
 		xerrors.LogWarning(context.Background(), "ktls: setup failed before TLS_RX commit (staying in userspace): ", installErr)
-		return empty, nil
+		return nil, nil
 	}
 
 	// Only drain post-handshake buffered plaintext after BOTH TLS_RX and TLS_TX succeed.
 	drained := recState.drainInput()
 
-	handler := newKTLSKeyUpdateHandler(rawConn, cs.CipherSuite, keys.rxSecret, keys.txSecret)
+	handler := newKTLSKeyUpdateHandler(sc, cipherSuite, keys.rxSecret, keys.txSecret)
 	if handler == nil {
 		_ = tcpConn.Close()
 		zeroBytes(drained)
-		return empty, fmt.Errorf("ktls: failed to initialize key update handler for suite 0x%04x", cs.CipherSuite)
+		return nil, fmt.Errorf("%w: failed to initialize key update handler for suite 0x%04x", ErrKTLSPromotionFatal, cipherSuite)
 	}
 	handler.pendingPlaintext = drained
 	handler.closeConn = tcpConn.Close
 
-	return KTLSState{
+	return &KTLSState{
 		Enabled:          true,
 		TxReady:          true,
 		RxReady:          true,
@@ -747,49 +1001,16 @@ func enableKTLS(conn *Conn) (KTLSState, error) {
 }
 
 var (
-	ktlsSupportOnce         sync.Once
-	ktlsSupportOK           atomic.Bool
-	ktlsProbeCache          sync.Map
-	ktlsProbeRefreshes      atomic.Uint64
-	ktlsProbeRefreshSuccess atomic.Uint64
-	ktlsProbeMu             sync.Mutex
+	ktlsSupportOnce sync.Once
+	ktlsSupportOK   atomic.Bool
+	ktlsProbeCache  sync.Map
 )
 
 func kernelKTLSSupportedCached() bool {
-	ktlsProbeMu.Lock()
-	defer ktlsProbeMu.Unlock()
-	return kernelKTLSSupportedCachedLocked()
-}
-
-// kernelKTLSSupportedCachedLocked requires ktlsProbeMu.
-func kernelKTLSSupportedCachedLocked() bool {
-	if ktlsSupportOK.Load() {
-		return true
-	}
 	ktlsSupportOnce.Do(func() {
 		ktlsSupportOK.Store(KTLSSupported())
 	})
 	return ktlsSupportOK.Load()
-}
-
-// forceRefreshKTLSSupport clears cached kTLS kernel support and reprobes once.
-func forceRefreshKTLSSupport() bool {
-	ktlsProbeMu.Lock()
-	defer ktlsProbeMu.Unlock()
-	ktlsSupportOnce = sync.Once{}
-	ktlsSupportOK.Store(false)
-	ktlsProbeRefreshes.Add(1)
-	ok := KTLSSupported()
-	ktlsSupportOK.Store(ok)
-	if ok {
-		ktlsProbeRefreshSuccess.Add(1)
-	}
-	return ok
-}
-
-// KTLSProbeRefreshEpoch reports the number of forced kTLS capability refreshes.
-func KTLSProbeRefreshEpoch() uint64 {
-	return ktlsProbeRefreshes.Load()
 }
 
 type ktlsProbeResult struct {
@@ -807,22 +1028,19 @@ func probeFullKTLSForSuiteCached(version uint16, cipherSuite uint16) bool {
 	return entry.ok
 }
 
-func probeFullKTLSForSuite(version uint16, cipherSuite uint16) bool {
-	keyLen, ok := ktlsKeyLen(cipherSuite)
-	if !ok || version != TLS_1_3_VERSION {
-		return false
-	}
-
+func dialLoopbackTCPPair(timeout time.Duration) (client, server *net.TCPConn, ok bool) {
 	ln, err := net.ListenTCP("tcp4", &net.TCPAddr{
 		IP:   net.IPv4(127, 0, 0, 1),
 		Port: 0,
 	})
 	if err != nil {
-		return false
+		return nil, nil, false
 	}
 	defer ln.Close()
+	_ = ln.SetDeadline(time.Now().Add(timeout))
 
-	serverConnCh := make(chan *net.TCPConn, 1)
+	done := make(chan struct{})
+	serverConnCh := make(chan *net.TCPConn)
 	serverErrCh := make(chan error, 1)
 	go func() {
 		c, err := ln.AcceptTCP()
@@ -830,23 +1048,48 @@ func probeFullKTLSForSuite(version uint16, cipherSuite uint16) bool {
 			serverErrCh <- err
 			return
 		}
-		serverConnCh <- c
+		select {
+		case serverConnCh <- c:
+		case <-done:
+			_ = c.Close()
+		}
 	}()
 
-	client, err := net.DialTCP("tcp4", nil, ln.Addr().(*net.TCPAddr))
+	d := net.Dialer{Timeout: timeout}
+	rawClient, err := d.Dial("tcp4", ln.Addr().String())
 	if err != nil {
+		close(done)
+		return nil, nil, false
+	}
+	client = rawClient.(*net.TCPConn)
+
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case server = <-serverConnCh:
+		return client, server, true
+	case <-serverErrCh:
+		close(done)
+		_ = client.Close()
+		return nil, nil, false
+	case <-timer.C:
+		close(done)
+		_ = client.Close()
+		return nil, nil, false
+	}
+}
+
+func probeFullKTLSForSuite(version uint16, cipherSuite uint16) bool {
+	keyLen, ok := ktlsKeyLen(cipherSuite)
+	if !ok || version != TLS_1_3_VERSION {
+		return false
+	}
+
+	client, server, ok := dialLoopbackTCPPair(500 * time.Millisecond)
+	if !ok {
 		return false
 	}
 	defer client.Close()
-
-	var server *net.TCPConn
-	select {
-	case server = <-serverConnCh:
-	case <-serverErrCh:
-		return false
-	case <-time.After(500 * time.Millisecond):
-		return false
-	}
 	defer server.Close()
 
 	rawConn, err := client.SyscallConn()
@@ -1009,36 +1252,12 @@ func zeroCryptoInfo(ptr unsafe.Pointer, size uintptr) {
 // require TCP_ESTABLISHED state for setsockopt(TCP_ULP) and return ENOTCONN
 // on unconnected sockets.
 func KTLSSupported() bool {
-	ln, err := net.ListenTCP("tcp4", &net.TCPAddr{
-		IP:   net.IPv4(127, 0, 0, 1),
-		Port: 0,
-	})
-	if err != nil {
-		return false
-	}
-	defer ln.Close()
-
-	serverCh := make(chan *net.TCPConn, 1)
-	go func() {
-		c, err := ln.AcceptTCP()
-		if err != nil {
-			return
-		}
-		serverCh <- c
-	}()
-
-	client, err := net.DialTCP("tcp4", nil, ln.Addr().(*net.TCPAddr))
-	if err != nil {
+	client, server, ok := dialLoopbackTCPPair(500 * time.Millisecond)
+	if !ok {
 		return false
 	}
 	defer client.Close()
-
-	select {
-	case srv := <-serverCh:
-		defer srv.Close()
-	case <-time.After(500 * time.Millisecond):
-		return false
-	}
+	defer server.Close()
 
 	rawConn, err := client.SyscallConn()
 	if err != nil {
@@ -1046,8 +1265,10 @@ func KTLSSupported() bool {
 	}
 
 	var ulpErr error
-	rawConn.Control(func(fd uintptr) {
+	if err := rawConn.Control(func(fd uintptr) {
 		ulpErr = syscall.SetsockoptString(int(fd), syscall.SOL_TCP, unix.TCP_ULP, "tls")
-	})
+	}); err != nil {
+		return false
+	}
 	return ulpErr == nil
 }

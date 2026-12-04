@@ -81,14 +81,14 @@ func UnwrapTCPConn(conn gonet.Conn) (*gonet.TCPConn, bool) {
 func WriteCoalesced(w io.Writer, mb buf.MultiBuffer) error {
 	defer buf.ReleaseMulti(mb)
 
-	var total int32
+	var total int
 	var nonEmpty int
 	var single *buf.Buffer
 	for _, b := range mb {
 		if b == nil || b.IsEmpty() {
 			continue
 		}
-		total += b.Len()
+		total += int(b.Len())
 		nonEmpty++
 		single = b
 	}
@@ -103,7 +103,7 @@ func WriteCoalesced(w io.Writer, mb buf.MultiBuffer) error {
 	if chunkCap > maxRecordPayload {
 		chunkCap = maxRecordPayload
 	}
-	scratch := bytespool.Alloc(chunkCap)
+	scratch := bytespool.Alloc(int32(chunkCap))
 	defer bytespool.Free(scratch)
 	chunk := scratch[:chunkCap]
 

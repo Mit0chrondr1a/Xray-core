@@ -30,7 +30,9 @@ const (
 	recordTypeHandshake        byte = 22
 	recordTypeApplicationData  byte = 23
 
-	alertCloseNotify byte = 0
+	alertLevelWarning byte = 1
+	alertCloseNotify  byte = 0
+	alertUserCanceled byte = 90
 
 	typeNewSessionTicket byte = 4
 	typeKeyUpdate        byte = 24
@@ -77,12 +79,16 @@ type KTLSKeyUpdateHandler struct {
 	handBuf          []byte
 	lastKeyUpdate    time.Time
 	closed           atomic.Bool
-	zeroed           atomic.Bool
+	zeroOnce         sync.Once
 	txBroken         atomic.Bool
+	rxBroken         atomic.Bool
+	socketClosed     atomic.Bool
+	writeRecords     atomic.Uint64
+	rotationFailures atomic.Uint32
 
 	// Injectable hooks for deterministic unit testing.
 	recvRecordFn    func(buf []byte) (recordType byte, n int, err error)
-	sendRecordFn    func(recordType byte, data []byte) error
+	sendRecordFn    func(recordType byte, data []byte) (wireSent bool, err error)
 	setCryptoInfoFn func(direction int, version uint16, cipherSuite uint16, key, iv, seq []byte) error
 	nowFn           func() time.Time
 }
@@ -133,11 +139,35 @@ func (h *KTLSKeyUpdateHandler) recvRecord(buf []byte) (byte, int, error) {
 	return recvControlRecord(h.rawConn, buf)
 }
 
-func (h *KTLSKeyUpdateHandler) sendRecord(recordType byte, data []byte) error {
+func (h *KTLSKeyUpdateHandler) sendRecord(recordType byte, data []byte) (bool, error) {
 	if h.sendRecordFn != nil {
 		return h.sendRecordFn(recordType, data)
 	}
 	return sendControlRecord(h.rawConn, recordType, data)
+}
+
+func (h *KTLSKeyUpdateHandler) clearHandBuf() {
+	if h.handBuf != nil {
+		zeroBytes(h.handBuf)
+		h.handBuf = nil
+	}
+}
+
+func (h *KTLSKeyUpdateHandler) closeSocketOnce() {
+	if h.closeConn != nil && h.socketClosed.CompareAndSwap(false, true) {
+		_ = h.closeConn()
+	}
+}
+
+func (h *KTLSKeyUpdateHandler) failClosedTX() {
+	h.txBroken.Store(true)
+	h.closeSocketOnce()
+}
+
+func (h *KTLSKeyUpdateHandler) failClosed() {
+	h.rxBroken.Store(true)
+	h.txBroken.Store(true)
+	h.closeSocketOnce()
 }
 
 func (h *KTLSKeyUpdateHandler) setCryptoInfo(direction int, version uint16, cipherSuite uint16, key, iv, seq []byte) error {
@@ -149,8 +179,8 @@ func (h *KTLSKeyUpdateHandler) setCryptoInfo(direction int, version uint16, ciph
 
 // Handle processes one pending TLS control record under rxMu.
 func (h *KTLSKeyUpdateHandler) Handle() error {
-	if h == nil || h.closed.Load() {
-		return fmt.Errorf("ktls: handler closed")
+	if h == nil || h.closed.Load() || h.rxBroken.Load() {
+		return fmt.Errorf("ktls: handler closed: %w", net.ErrClosed)
 	}
 	h.rxMu.Lock()
 	defer h.rxMu.Unlock()
@@ -162,13 +192,16 @@ func (h *KTLSKeyUpdateHandler) Handle() error {
 // kernel under rxMu. If the kernel delivered decrypted ApplicationData via recvmsg,
 // up to len(dst) bytes are copied into dst and any overflow is saved in pendingPlaintext.
 func (h *KTLSKeyUpdateHandler) handleControlRecordLocked(dst []byte) (int, error) {
-	if h.closed.Load() {
-		return 0, fmt.Errorf("ktls: handler closed")
+	if h.closed.Load() || h.rxBroken.Load() {
+		return 0, fmt.Errorf("ktls: handler closed: %w", net.ErrClosed)
 	}
 
 	scratch := bytespool.Alloc(maxRecordPayload)
-	defer bytespool.Free(scratch)
 	scratch = scratch[:maxRecordPayload]
+	defer func() {
+		zeroBytes(scratch)
+		bytespool.Free(scratch)
+	}()
 
 	recordType, n, err := h.recvRecord(scratch)
 	if err != nil {
@@ -181,16 +214,27 @@ func (h *KTLSKeyUpdateHandler) handleControlRecordLocked(dst []byte) (int, error
 
 	switch recordType {
 	case recordTypeAlert:
-		if len(data) == 2 && data[1] == alertCloseNotify {
+		if len(data) != 2 {
+			h.clearHandBuf()
+			return 0, fmt.Errorf("ktls: malformed TLS alert record (len=%d)", len(data))
+		}
+		if data[1] == alertCloseNotify {
+			h.clearHandBuf()
 			return 0, io.EOF
 		}
-		if len(data) >= 2 {
-			return 0, fmt.Errorf("ktls: received TLS alert (level=%d, description=%d)", data[0], data[1])
+		if data[0] == alertLevelWarning && data[1] == alertUserCanceled {
+			if len(h.handBuf) > 0 {
+				h.clearHandBuf()
+				return 0, fmt.Errorf("ktls: user_canceled alert interleaved with fragmented handshake message")
+			}
+			return 0, nil
 		}
-		return 0, fmt.Errorf("ktls: malformed TLS alert record (len=%d)", len(data))
+		h.clearHandBuf()
+		return 0, fmt.Errorf("ktls: received TLS alert (level=%d, description=%d)", data[0], data[1])
 
 	case recordTypeApplicationData:
 		if len(h.handBuf) > 0 {
+			h.clearHandBuf()
 			return 0, fmt.Errorf("ktls: application data interleaved with fragmented handshake message")
 		}
 		if len(data) == 0 {
@@ -204,9 +248,11 @@ func (h *KTLSKeyUpdateHandler) handleControlRecordLocked(dst []byte) (int, error
 
 	case recordTypeHandshake:
 		if len(data) == 0 {
+			h.clearHandBuf()
 			return 0, fmt.Errorf("ktls: empty TLS 1.3 handshake record")
 		}
 		if len(h.handBuf)+len(data) > maxHandshakeFragmentBytes {
+			h.clearHandBuf()
 			return 0, fmt.Errorf("ktls: handshake fragment buffer exceeded %d bytes", maxHandshakeFragmentBytes)
 		}
 		h.handBuf = append(h.handBuf, data...)
@@ -215,8 +261,9 @@ func (h *KTLSKeyUpdateHandler) handleControlRecordLocked(dst []byte) (int, error
 		for off+4 <= len(h.handBuf) {
 			msgType := h.handBuf[off]
 			msgLen := int(h.handBuf[off+1])<<16 | int(h.handBuf[off+2])<<8 | int(h.handBuf[off+3])
-			if msgLen > maxHandshakeFragmentBytes {
-				return 0, fmt.Errorf("ktls: handshake message length %d exceeds limit %d", msgLen, maxHandshakeFragmentBytes)
+			if 4+msgLen > maxHandshakeFragmentBytes {
+				h.clearHandBuf()
+				return 0, fmt.Errorf("ktls: handshake message length %d exceeds limit %d", msgLen, maxHandshakeFragmentBytes-4)
 			}
 			if off+4+msgLen > len(h.handBuf) {
 				break
@@ -230,26 +277,31 @@ func (h *KTLSKeyUpdateHandler) handleControlRecordLocked(dst []byte) (int, error
 				// without counting against KeyUpdate rate limits.
 			case typeKeyUpdate:
 				if msgLen != 1 {
+					h.clearHandBuf()
 					return 0, fmt.Errorf("ktls: unexpected KeyUpdate body length: %d", msgLen)
 				}
 				updateRequested := body[0]
 				if updateRequested != 0 && updateRequested != 1 {
+					h.clearHandBuf()
 					return 0, fmt.Errorf("ktls: invalid KeyUpdate update_requested value: %d", updateRequested)
 				}
 				if off != len(h.handBuf) {
-					return 0, fmt.Errorf("ktls: trailing data (%d bytes) after KeyUpdate in handshake record", len(h.handBuf)-off)
+					trailing := len(h.handBuf) - off
+					h.clearHandBuf()
+					return 0, fmt.Errorf("ktls: trailing data (%d bytes) after KeyUpdate in handshake record", trailing)
 				}
-				h.handBuf = nil
+				h.clearHandBuf()
 
 				now := h.now()
 				if !h.lastKeyUpdate.IsZero() && now.Sub(h.lastKeyUpdate) < minKeyUpdateInterval {
 					return 0, fmt.Errorf("ktls: KeyUpdate rate exceeded (interval=%v)", now.Sub(h.lastKeyUpdate))
 				}
-				h.lastKeyUpdate = now
 
 				if err := h.rotateRXLocked(); err != nil {
+					h.failClosed()
 					return 0, err
 				}
+				h.lastKeyUpdate = now
 
 				if updateRequested == 1 {
 					h.txMu.Lock()
@@ -258,6 +310,10 @@ func (h *KTLSKeyUpdateHandler) handleControlRecordLocked(dst []byte) (int, error
 						return 0, net.ErrClosed
 					}
 					_, err := h.rotateTXLocked()
+					if err != nil {
+						// RFC 8446 §4.6.3 requires sending KeyUpdate(0) before further TX data.
+						h.failClosedTX()
+					}
 					h.txMu.Unlock()
 					if err != nil {
 						return 0, err
@@ -266,21 +322,27 @@ func (h *KTLSKeyUpdateHandler) handleControlRecordLocked(dst []byte) (int, error
 				return 0, nil
 
 			default:
+				h.clearHandBuf()
 				return 0, fmt.Errorf("ktls: unsupported post-handshake message type %d", msgType)
 			}
 		}
 
 		if off == len(h.handBuf) {
-			h.handBuf = nil
+			h.clearHandBuf()
 		} else if off > 0 {
-			h.handBuf = append(h.handBuf[:0], h.handBuf[off:]...)
+			rem := len(h.handBuf) - off
+			copy(h.handBuf, h.handBuf[off:])
+			zeroBytes(h.handBuf[rem:])
+			h.handBuf = h.handBuf[:rem]
 		}
 		return 0, nil
 
 	case recordTypeChangeCipherSpec:
+		h.clearHandBuf()
 		return 0, fmt.Errorf("ktls: unexpected ChangeCipherSpec record after handshake")
 
 	default:
+		h.clearHandBuf()
 		return 0, fmt.Errorf("ktls: unexpected TLS record type %d", recordType)
 	}
 }
@@ -343,10 +405,17 @@ func (h *KTLSKeyUpdateHandler) rotateTXLocked() (wireSent bool, err error) {
 	}
 
 	kuMsg := [5]byte{typeKeyUpdate, 0, 0, 1, 0}
-	if err := h.sendRecord(recordTypeHandshake, kuMsg[:]); err != nil {
+	sent, err := h.sendRecord(recordTypeHandshake, kuMsg[:])
+	if err != nil {
 		zeroBytes(newTxKey)
 		zeroBytes(newTxIV)
 		zeroBytes(newTxSecret)
+		if sent {
+			h.failClosedTX()
+			return true, &keyRotationDesyncError{
+				err: fmt.Errorf("ktls: partial sendmsg KeyUpdate: %w", err),
+			}
+		}
 		return false, fmt.Errorf("ktls: sendmsg KeyUpdate: %w", err)
 	}
 
@@ -356,10 +425,7 @@ func (h *KTLSKeyUpdateHandler) rotateTXLocked() (wireSent bool, err error) {
 	zeroBytes(newTxIV)
 	if err != nil {
 		zeroBytes(newTxSecret)
-		h.txBroken.Store(true)
-		if h.closeConn != nil {
-			_ = h.closeConn()
-		}
+		h.failClosedTX()
 		if errors.Is(err, unix.EBUSY) {
 			return true, &keyRotationDesyncError{
 				err: fmt.Errorf("ktls: setsockopt TLS_TX rekey returned EBUSY (Linux 6.13+ required for TX rekey): %w", err),
@@ -398,26 +464,26 @@ func (h *KTLSKeyUpdateHandler) markClosed() {
 }
 
 // Close zeroes all secret and buffered material held by this handler.
+// Concurrent callers block until zeroing completes.
 func (h *KTLSKeyUpdateHandler) Close() {
 	if h == nil {
 		return
 	}
 	h.closed.Store(true)
-	if !h.zeroed.CompareAndSwap(false, true) {
-		return
-	}
-	h.rxMu.Lock()
-	h.txMu.Lock()
-	zeroBytes(h.rxSecret)
-	zeroBytes(h.txSecret)
-	zeroBytes(h.pendingPlaintext)
-	zeroBytes(h.handBuf)
-	h.rxSecret = nil
-	h.txSecret = nil
-	h.pendingPlaintext = nil
-	h.handBuf = nil
-	h.txMu.Unlock()
-	h.rxMu.Unlock()
+	h.zeroOnce.Do(func() {
+		h.rxMu.Lock()
+		h.txMu.Lock()
+		zeroBytes(h.rxSecret)
+		zeroBytes(h.txSecret)
+		zeroBytes(h.pendingPlaintext)
+		zeroBytes(h.handBuf)
+		h.rxSecret = nil
+		h.txSecret = nil
+		h.pendingPlaintext = nil
+		h.handBuf = nil
+		h.txMu.Unlock()
+		h.rxMu.Unlock()
+	})
 }
 
 // IsClosed reports whether the handler has been closed.
@@ -441,6 +507,14 @@ func expandLabel(hashFunc crypto.Hash, secret []byte, label string, context []by
 }
 
 func recvControlRecord(rawConn syscall.RawConn, buf []byte) (recordType byte, n int, err error) {
+	return recvControlRecordWith(rawConn, buf, syscall.Recvmsg)
+}
+
+func recvControlRecordWith(
+	rawConn syscall.RawConn,
+	buf []byte,
+	recvmsg func(fd int, p, oob []byte, flags int) (n, oobn, recvflags int, from syscall.Sockaddr, err error),
+) (recordType byte, n int, err error) {
 	if rawConn == nil {
 		return 0, 0, fmt.Errorf("ktls: nil rawConn")
 	}
@@ -459,11 +533,16 @@ func recvControlRecord(rawConn syscall.RawConn, buf []byte) (recordType byte, n 
 		opErr error
 	)
 	readErr := rawConn.Read(func(fd uintptr) bool {
-		n, oobn, flags, _, opErr = syscall.Recvmsg(int(fd), buf, oob, 0)
-		if opErr == syscall.EAGAIN || opErr == syscall.EWOULDBLOCK || opErr == syscall.EINTR {
-			return false
+		for {
+			n, oobn, flags, _, opErr = recvmsg(int(fd), buf, oob, 0)
+			if opErr == syscall.EINTR {
+				continue
+			}
+			if opErr == syscall.EAGAIN || opErr == syscall.EWOULDBLOCK {
+				return false
+			}
+			return true
 		}
-		return true
 	})
 	if readErr != nil {
 		return 0, 0, fmt.Errorf("recvmsg poll: %w", readErr)
@@ -496,11 +575,27 @@ func recvControlRecord(rawConn syscall.RawConn, buf []byte) (recordType byte, n 
 	return recordType, n, nil
 }
 
-func sendControlRecord(rawConn syscall.RawConn, recordType byte, data []byte) error {
+func sendControlRecord(rawConn syscall.RawConn, recordType byte, data []byte) (wireSent bool, err error) {
+	return sendControlRecordWith(rawConn, recordType, data, unix.SendmsgN)
+}
+
+func sendControlRecordWith(
+	rawConn syscall.RawConn,
+	recordType byte,
+	data []byte,
+	sendmsgN func(fd int, p, oob []byte, to unix.Sockaddr, flags int) (int, error),
+) (wireSent bool, err error) {
 	if rawConn == nil {
-		return fmt.Errorf("ktls: nil rawConn")
+		return false, fmt.Errorf("ktls: nil rawConn")
 	}
-	oob := make([]byte, syscall.CmsgSpace(1))
+	oobSpace := syscall.CmsgSpace(1)
+	var stackOOB [24]byte
+	oob := stackOOB[:]
+	if oobSpace > len(oob) {
+		oob = make([]byte, oobSpace)
+	} else {
+		oob = oob[:oobSpace]
+	}
 	cmsg := (*syscall.Cmsghdr)(unsafe.Pointer(&oob[0]))
 	cmsg.Level = SOL_TLS
 	cmsg.Type = TLS_SET_RECORD_TYPE
@@ -512,22 +607,29 @@ func sendControlRecord(rawConn syscall.RawConn, recordType byte, data []byte) er
 		opErr error
 	)
 	writeErr := rawConn.Write(func(fd uintptr) bool {
-		sent, opErr = unix.SendmsgN(int(fd), data, oob, nil, 0)
-		if opErr == syscall.EAGAIN || opErr == syscall.EWOULDBLOCK || opErr == syscall.EINTR {
-			return false
+		for {
+			sent, opErr = sendmsgN(int(fd), data, oob, nil, 0)
+			if opErr == syscall.EINTR {
+				sent = 0
+				continue
+			}
+			if opErr == syscall.EAGAIN || opErr == syscall.EWOULDBLOCK {
+				sent = 0
+				return false
+			}
+			return true
 		}
-		return true
 	})
 	if writeErr != nil {
-		return fmt.Errorf("sendmsg poll: %w", writeErr)
+		return sent > 0, fmt.Errorf("sendmsg poll: %w", writeErr)
 	}
 	if opErr != nil {
-		return opErr
+		return sent > 0, opErr
 	}
 	if sent != len(data) {
-		return io.ErrShortWrite
+		return sent > 0, io.ErrShortWrite
 	}
-	return nil
+	return true, nil
 }
 
 func setKTLSCryptoInfoRaw(rawConn syscall.RawConn, direction int, version uint16, cipherSuite uint16, key, iv, seq []byte) error {

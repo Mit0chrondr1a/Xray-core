@@ -5,132 +5,309 @@ package tls
 import (
 	"encoding/hex"
 	"errors"
+	"io"
+	"net"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
+	"unsafe"
 
 	"golang.org/x/sys/unix"
 )
 
-func TestKtlsAfterWrite_NilHandler(t *testing.T) {
-	// ktlsAfterWrite should be a no-op when handler is nil.
-	var wr atomic.Uint64
-	var rf atomic.Uint32
-	ktlsAfterWrite(1024, nil, &wr, &rf, func() error { return nil })
-	if wr.Load() != 0 {
-		t.Fatalf("expected 0 write records with nil handler, got %d", wr.Load())
+func mustLoopbackTCPPair(t *testing.T) (client, server *net.TCPConn) {
+	t.Helper()
+	c, s, ok := dialLoopbackTCPPair(2 * time.Second)
+	if !ok {
+		t.Fatal("failed to establish loopback TCP pair")
 	}
+	t.Cleanup(func() {
+		_ = c.Close()
+		_ = s.Close()
+	})
+	return c, s
 }
 
-func TestKtlsAfterWrite_RecordCounting(t *testing.T) {
-	// With a real handler, ktlsAfterWrite should count records.
-	// Create a handler that won't actually call setsockopt.
+func newTestKTLSState(t *testing.T) (st *KTLSState, peer *net.TCPConn, handler *KTLSKeyUpdateHandler, closeCount *atomic.Int32) {
+	t.Helper()
+	cli, srv := mustLoopbackTCPPair(t)
 	secret := make([]byte, 32)
-	handler := newKTLSKeyUpdateHandler(nil, 0x1301, secret, secret)
-	if handler == nil {
+	for i := range secret {
+		secret[i] = byte(i + 1)
+	}
+	h := newKTLSKeyUpdateHandler(nil, 0x1301, secret, secret)
+	if h == nil {
 		t.Fatal("expected non-nil handler for TLS_AES_128_GCM_SHA256")
 	}
+	var closes atomic.Int32
+	h.closeConn = func() error {
+		closes.Add(1)
+		return cli.Close()
+	}
+	return &KTLSState{
+		Enabled:          true,
+		TxReady:          true,
+		RxReady:          true,
+		tcpConn:          cli,
+		keyUpdateHandler: h,
+	}, srv, h, &closes
+}
 
-	var wr atomic.Uint64
-	var rf atomic.Uint32
-
-	// Write exactly maxRecordPayload bytes = 1 record
-	ktlsAfterWrite(maxRecordPayload, handler, &wr, &rf, func() error { return nil })
-	if wr.Load() != 1 {
-		t.Fatalf("expected 1 record, got %d", wr.Load())
+func TestKTLSStateWrite_NilAndClosed(t *testing.T) {
+	var nilState *KTLSState
+	if _, err := nilState.Write([]byte("x")); !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("expected net.ErrClosed on nil state, got %v", err)
+	}
+	if nilState.TCPConn() != nil {
+		t.Fatal("expected nil TCPConn on nil state")
+	}
+	if _, err := (&KTLSState{}).Write([]byte("x")); !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("expected net.ErrClosed on empty state, got %v", err)
 	}
 
-	// Write 2*maxRecordPayload-1 bytes = 2 records (ceiling)
-	wr.Store(0)
-	ktlsAfterWrite(2*maxRecordPayload-1, handler, &wr, &rf, func() error { return nil })
-	if wr.Load() != 2 {
-		t.Fatalf("expected 2 records for 2*max-1 bytes, got %d", wr.Load())
+	st, _, h, _ := newTestKTLSState(t)
+	if st.TCPConn() == nil {
+		t.Fatal("expected non-nil TCPConn")
 	}
-
-	// Write 0 bytes = 0 records
-	wr.Store(0)
-	ktlsAfterWrite(0, handler, &wr, &rf, func() error { return nil })
-	if wr.Load() != 0 {
-		t.Fatalf("expected 0 records for 0 bytes, got %d", wr.Load())
+	h.Close()
+	if _, err := st.Write([]byte("hello")); !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("expected net.ErrClosed on closed handler, got %v", err)
+	}
+	if got := h.writeRecords.Load(); got != 0 {
+		t.Fatalf("expected writeRecords=0 for closed handler, got %d", got)
 	}
 }
 
-func TestKtlsAfterWrite_ThresholdTriggersRotation(t *testing.T) {
-	secret := make([]byte, 32)
-	handler := newKTLSKeyUpdateHandler(nil, 0x1301, secret, secret)
-	if handler == nil {
-		t.Fatal("expected non-nil handler")
+func TestKTLSStateWrite_RecordCounting(t *testing.T) {
+	st, peer, h, _ := newTestKTLSState(t)
+	go io.Copy(io.Discard, peer)
+
+	// Exactly maxRecordPayload bytes = 1 record.
+	if n, err := st.Write(make([]byte, maxRecordPayload)); err != nil || n != maxRecordPayload {
+		t.Fatalf("Write(16KiB) = (%d, %v)", n, err)
+	}
+	if got := h.writeRecords.Load(); got != 1 {
+		t.Fatalf("expected 1 record, got %d", got)
 	}
 
-	var wr atomic.Uint64
-	var rf atomic.Uint32
+	// 2*maxRecordPayload - 1 bytes = 2 records (ceiling).
+	h.writeRecords.Store(0)
+	sz := 2*maxRecordPayload - 1
+	if n, err := st.Write(make([]byte, sz)); err != nil || n != sz {
+		t.Fatalf("Write(%d) = (%d, %v)", sz, n, err)
+	}
+	if got := h.writeRecords.Load(); got != 2 {
+		t.Fatalf("expected 2 records for 2*max-1 bytes, got %d", got)
+	}
 
-	// Pre-load writeRecords just below threshold.
-	wr.Store(keyUpdateThreshold - 1)
+	// 0 bytes = 0 records.
+	h.writeRecords.Store(0)
+	if n, err := st.Write(nil); err != nil || n != 0 {
+		t.Fatalf("Write(nil) = (%d, %v)", n, err)
+	}
+	if got := h.writeRecords.Load(); got != 0 {
+		t.Fatalf("expected 0 records for 0 bytes, got %d", got)
+	}
+}
 
-	var closeCalled atomic.Bool
-	closeFn := func() error {
-		closeCalled.Store(true)
+func TestKTLSStateWrite_ThresholdRotationAndRecovery(t *testing.T) {
+	st, peer, h, closes := newTestKTLSState(t)
+	go io.Copy(io.Discard, peer)
+
+	var sendCalls int
+	h.sendRecordFn = func(recordType byte, data []byte) (bool, error) {
+		if h.txMu.TryLock() {
+			h.txMu.Unlock()
+			t.Error("txMu must be held during proactive TX rotation")
+		}
+		sendCalls++
+		if sendCalls == 1 {
+			return false, errors.New("transient pre-wire error")
+		}
+		return true, nil
+	}
+	h.setCryptoInfoFn = func(dir int, ver, suite uint16, key, iv, seq []byte) error {
+		if h.txMu.TryLock() {
+			h.txMu.Unlock()
+			t.Error("txMu must be held during TLS_TX setsockopt")
+		}
 		return nil
 	}
 
-	// Writing 1 more record should push past threshold and trigger rotation.
-	// The rotation will fail because fd=-1, but the failure tracking should work.
-	ktlsAfterWrite(maxRecordPayload, handler, &wr, &rf, closeFn)
+	h.writeRecords.Store(keyUpdateThreshold - 1)
+	// First failure (< maxRotationFailures, wireSent=false) returns (n, nil), restores count.
+	n, err := st.Write(make([]byte, maxRecordPayload))
+	if err != nil || n != maxRecordPayload {
+		t.Fatalf("expected (16KiB, nil) on first pre-wire rotation failure, got (%d, %v)", n, err)
+	}
+	if got := h.rotationFailures.Load(); got != 1 {
+		t.Fatalf("expected rotationFailures=1, got %d", got)
+	}
+	if got := h.writeRecords.Load(); got < keyUpdateThreshold {
+		t.Fatalf("expected writeRecords restored >= threshold, got %d", got)
+	}
+	if closes.Load() != 0 || h.txBroken.Load() {
+		t.Fatal("should not close or mark txBroken before maxRotationFailures")
+	}
 
-	// After a failed rotation, writeRecords should be restored.
-	if rf.Load() < 1 {
-		t.Fatalf("expected at least 1 rotation failure, got %d", rf.Load())
+	// Next write retries rotation and succeeds, resetting rotationFailures to 0.
+	n, err = st.Write([]byte("ok"))
+	if err != nil || n != 2 {
+		t.Fatalf("expected (2, nil) on recovered rotation, got (%d, %v)", n, err)
+	}
+	if got := h.rotationFailures.Load(); got != 0 {
+		t.Fatalf("expected rotationFailures reset to 0, got %d", got)
+	}
+	if got := h.writeRecords.Load(); got != 0 {
+		t.Fatalf("expected writeRecords reset to 0 after successful rotation, got %d", got)
 	}
 }
 
-func TestKtlsAfterWrite_MaxRotationFailuresClosesConn(t *testing.T) {
-	secret := make([]byte, 32)
-	handler := newKTLSKeyUpdateHandler(nil, 0x1301, secret, secret)
-	if handler == nil {
-		t.Fatal("expected non-nil handler")
+func TestKTLSStateWrite_MaxRotationFailuresClosesAndReturnsErr(t *testing.T) {
+	st, peer, h, closes := newTestKTLSState(t)
+	go io.Copy(io.Discard, peer)
+
+	wantErr := errors.New("pre-wire send failed")
+	h.sendRecordFn = func(recordType byte, data []byte) (bool, error) {
+		return false, wantErr
 	}
+	h.rotationFailures.Store(maxRotationFailures - 1)
+	h.writeRecords.Store(keyUpdateThreshold - 1)
 
-	var wr atomic.Uint64
-	var rf atomic.Uint32
-	rf.Store(maxRotationFailures - 1)
+	n, err := st.Write([]byte("payload"))
+	if n != len("payload") {
+		t.Fatalf("expected n=%d, got %d", len("payload"), n)
+	}
+	if !errors.Is(err, wantErr) {
+		t.Fatalf("expected rotation error wrapping %v on maxRotationFailures, got %v", wantErr, err)
+	}
+	if !h.txBroken.Load() {
+		t.Fatal("expected txBroken=true after maxRotationFailures")
+	}
+	if closes.Load() != 1 {
+		t.Fatalf("expected connection closed once after maxRotationFailures, got %d", closes.Load())
+	}
+	// Subsequent write must fail with net.ErrClosed.
+	if _, werr := st.Write([]byte("after")); !errors.Is(werr, net.ErrClosed) {
+		t.Fatalf("expected net.ErrClosed after txBroken, got %v", werr)
+	}
+}
 
-	var closeCalled atomic.Bool
-	closeFn := func() error {
-		closeCalled.Store(true)
+func TestKTLSStateWrite_DesyncClosesImmediately(t *testing.T) {
+	st, peer, h, closes := newTestKTLSState(t)
+	go io.Copy(io.Discard, peer)
+
+	h.sendRecordFn = func(recordType byte, data []byte) (bool, error) {
+		return true, nil
+	}
+	h.setCryptoInfoFn = func(direction int, version uint16, cipherSuite uint16, key, iv, seq []byte) error {
+		return unix.EBUSY
+	}
+	h.writeRecords.Store(keyUpdateThreshold - 1)
+
+	n, err := st.Write([]byte("abc"))
+	if n != 3 || err == nil || !isKeyRotationDesync(err) || !errors.Is(err, unix.EBUSY) {
+		t.Fatalf("expected (3, desync(EBUSY)), got (%d, %v)", n, err)
+	}
+	if closes.Load() != 1 {
+		t.Fatalf("expected immediate close on desync, got %d", closes.Load())
+	}
+	if !h.txBroken.Load() {
+		t.Fatal("expected txBroken=true")
+	}
+}
+
+func TestKTLSStateWithTXLock_SerializationAndAccounting(t *testing.T) {
+	st, _, h, closes := newTestKTLSState(t)
+
+	var rotated atomic.Bool
+	h.sendRecordFn = func(recordType byte, data []byte) (bool, error) {
+		if h.txMu.TryLock() {
+			h.txMu.Unlock()
+			t.Error("txMu must stay held during WithTXLock inline rotation")
+		}
+		return true, nil
+	}
+	h.setCryptoInfoFn = func(int, uint16, uint16, []byte, []byte, []byte) error {
+		rotated.Store(true)
 		return nil
 	}
 
-	// Set write records just below threshold.
-	wr.Store(keyUpdateThreshold - 1)
-
-	// This should trigger rotation, fail, increment to maxRotationFailures, and close.
-	ktlsAfterWrite(maxRecordPayload, handler, &wr, &rf, closeFn)
-
-	if !closeCalled.Load() {
-		t.Fatal("expected connection to be closed after maxRotationFailures")
+	// Verify nil fn is a safe no-op.
+	if n, err := st.WithTXLock(nil); n != 0 || err != nil {
+		t.Fatalf("WithTXLock(nil) = (%d, %v)", n, err)
 	}
-}
 
-func TestKtlsAfterWrite_SkipsClosedHandler(t *testing.T) {
-	secret := make([]byte, 32)
-	handler := newKTLSKeyUpdateHandler(nil, 0x1301, secret, secret)
-	if handler == nil {
-		t.Fatal("expected non-nil handler")
+	// Verify mutual exclusion while fn executes.
+	inFn := make(chan struct{})
+	releaseFn := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		n, err := st.WithTXLock(func(tc *net.TCPConn) (int64, error) {
+			if tc != st.TCPConn() {
+				t.Error("unexpected tcpConn passed to WithTXLock")
+			}
+			close(inFn)
+			<-releaseFn
+			return int64(2*maxRecordPayload + 1), nil // 3 records
+		})
+		if err != nil || n != int64(2*maxRecordPayload+1) {
+			t.Errorf("WithTXLock returned (%d, %v)", n, err)
+		}
+	}()
+
+	<-inFn
+	if h.txMu.TryLock() {
+		h.txMu.Unlock()
+		close(releaseFn)
+		t.Fatal("expected txMu to be held while WithTXLock callback runs")
 	}
-	handler.Close()
+	close(releaseFn)
+	wg.Wait()
 
-	var wr atomic.Uint64
-	ktlsAfterWrite(maxRecordPayload, handler, &wr, &atomic.Uint32{}, func() error { t.Fatal("close should not be called"); return nil })
+	if got := h.writeRecords.Load(); got != 3 {
+		t.Fatalf("expected writeRecords=3, got %d", got)
+	}
 
-	if wr.Load() != 0 {
-		t.Fatalf("expected writeRecords to stay 0 for closed handler, got %d", wr.Load())
+	// Trigger proactive TX rotation via WithTXLock.
+	h.writeRecords.Store(keyUpdateThreshold - 1)
+	if n, err := st.WithTXLock(func(tc *net.TCPConn) (int64, error) {
+		return maxRecordPayload, nil
+	}); err != nil || n != maxRecordPayload {
+		t.Fatalf("WithTXLock rotation = (%d, %v)", n, err)
+	}
+	if !rotated.Load() || h.writeRecords.Load() != 0 {
+		t.Fatalf("expected inline proactive rotation (rotated=%v records=%d)", rotated.Load(), h.writeRecords.Load())
+	}
+
+	// On maxRotationFailures, WithTXLock marks txBroken, closes conn, and returns (n, rerr).
+	wantErr := errors.New("splice rotation boom")
+	h.sendRecordFn = func(byte, []byte) (bool, error) { return false, wantErr }
+	h.rotationFailures.Store(maxRotationFailures - 1)
+	h.writeRecords.Store(keyUpdateThreshold - 1)
+	n, err := st.WithTXLock(func(tc *net.TCPConn) (int64, error) { return 100, nil })
+	if n != 100 || !errors.Is(err, wantErr) || !h.txBroken.Load() || closes.Load() != 1 {
+		t.Fatalf("unexpected WithTXLock exhaustion result: n=%d err=%v txBroken=%v closes=%d", n, err, h.txBroken.Load(), closes.Load())
+	}
+
+	// Subsequent WithTXLock rejects immediately without invoking fn.
+	called := false
+	if _, err := st.WithTXLock(func(*net.TCPConn) (int64, error) {
+		called = true
+		return 0, nil
+	}); !errors.Is(err, net.ErrClosed) || called {
+		t.Fatalf("expected net.ErrClosed and fn skipped, got err=%v called=%v", err, called)
 	}
 }
 
 func TestDeriveKeysFromCapture_UnsupportedCipher(t *testing.T) {
-	capture := &keyCapture{}
-	capture.clientSecret = make([]byte, 32)
-	capture.serverSecret = make([]byte, 32)
+	capture := &KeyCapture{
+		clientSecret: make([]byte, 32),
+		serverSecret: make([]byte, 32),
+	}
 	_, err := deriveKeysFromCapture(capture, 0xFFFF, true)
 	if err == nil {
 		t.Fatal("expected error for unsupported cipher suite")
@@ -138,15 +315,21 @@ func TestDeriveKeysFromCapture_UnsupportedCipher(t *testing.T) {
 }
 
 func TestDeriveKeysFromCapture_EmptySecrets(t *testing.T) {
-	capture := &keyCapture{}
+	capture := &KeyCapture{}
 	_, err := deriveKeysFromCapture(capture, 0x1301, true)
 	if err == nil {
 		t.Fatal("expected error for empty secrets")
 	}
+	// Only one secret populated must also error cleanly.
+	capture.clientSecret = []byte{1, 2, 3, 4}
+	_, err = deriveKeysFromCapture(capture, 0x1301, true)
+	if err == nil {
+		t.Fatal("expected error when server secret is empty")
+	}
 }
 
 func TestDeriveKeysFromCapture_ValidSecrets(t *testing.T) {
-	capture := &keyCapture{
+	capture := &KeyCapture{
 		clientSecret: make([]byte, 32),
 		serverSecret: make([]byte, 32),
 	}
@@ -173,17 +356,12 @@ func TestDeriveKeysFromCapture_ValidSecrets(t *testing.T) {
 			if err != nil {
 				t.Fatalf("deriveKeysFromCapture failed: %v", err)
 			}
-			if len(keys.txKey) == 0 {
-				t.Fatal("txKey is empty")
+			defer keys.zero()
+			if len(keys.txKey) == 0 || len(keys.rxKey) == 0 {
+				t.Fatal("txKey or rxKey is empty")
 			}
-			if len(keys.rxKey) == 0 {
-				t.Fatal("rxKey is empty")
-			}
-			if len(keys.txIV) != 12 {
-				t.Fatalf("txIV length %d, want 12", len(keys.txIV))
-			}
-			if len(keys.rxIV) != 12 {
-				t.Fatalf("rxIV length %d, want 12", len(keys.rxIV))
+			if len(keys.txIV) != 12 || len(keys.rxIV) != 12 {
+				t.Fatalf("IV lengths (%d, %d), want (12, 12)", len(keys.txIV), len(keys.rxIV))
 			}
 			if len(keys.txSeq) != 8 {
 				t.Fatalf("txSeq length %d, want 8", len(keys.txSeq))
@@ -193,9 +371,8 @@ func TestDeriveKeysFromCapture_ValidSecrets(t *testing.T) {
 }
 
 func TestKeyCaptureWriteAndSecrets(t *testing.T) {
-	kc := &keyCapture{}
+	kc := NewKeyCapture(nil)
 
-	// Write a CLIENT_TRAFFIC_SECRET_0 line
 	clientSecret := "0011223344556677889900aabbccddeeff0011223344556677889900aabbccddeeff"
 	line := "CLIENT_TRAFFIC_SECRET_0 0000 " + clientSecret + "\n"
 	n, err := kc.Write([]byte(line))
@@ -206,10 +383,11 @@ func TestKeyCaptureWriteAndSecrets(t *testing.T) {
 		t.Fatalf("Write returned %d, want %d", n, len(line))
 	}
 
-	// Write a SERVER_TRAFFIC_SECRET_0 line
 	serverSecret := "ffeeddccbbaa00998877665544332211ffeeddccbbaa00998877665544332211"
 	line = "SERVER_TRAFFIC_SECRET_0 0000 " + serverSecret + "\n"
-	kc.Write([]byte(line))
+	if _, err := kc.Write([]byte(line)); err != nil {
+		t.Fatal(err)
+	}
 
 	cs, ss := kc.secrets()
 	wantClient, _ := hex.DecodeString(clientSecret)
@@ -223,12 +401,11 @@ func TestKeyCaptureWriteAndSecrets(t *testing.T) {
 }
 
 func TestKeyCaptureSecretsReturnsCopies(t *testing.T) {
-	kc := &keyCapture{
+	kc := &KeyCapture{
 		clientSecret: []byte{1, 2, 3},
 		serverSecret: []byte{4, 5, 6},
 	}
 	cs, ss := kc.secrets()
-	// Modify the returned slices -- originals should be unaffected.
 	cs[0] = 0xFF
 	ss[0] = 0xFF
 	if kc.clientSecret[0] == 0xFF {
@@ -240,21 +417,28 @@ func TestKeyCaptureSecretsReturnsCopies(t *testing.T) {
 }
 
 func TestKeyCaptureClear(t *testing.T) {
-	kc := &keyCapture{
-		clientSecret: []byte{1, 2, 3, 4, 5, 6, 7, 8},
-		serverSecret: []byte{9, 10, 11, 12, 13, 14, 15, 16},
+	rawClient := []byte{1, 2, 3, 4, 5, 6, 7, 8}
+	rawServer := []byte{9, 10, 11, 12, 13, 14, 15, 16}
+	kc := &KeyCapture{
+		clientSecret: rawClient,
+		serverSecret: rawServer,
 	}
-	kc.clear()
-	for i, b := range kc.clientSecret {
+	kc.Clear()
+	for i, b := range rawClient {
 		if b != 0 {
-			t.Fatalf("clientSecret byte %d not zeroed after clear: %02x", i, b)
+			t.Fatalf("clientSecret byte %d not zeroed after Clear: %02x", i, b)
 		}
 	}
-	for i, b := range kc.serverSecret {
+	for i, b := range rawServer {
 		if b != 0 {
-			t.Fatalf("serverSecret byte %d not zeroed after clear: %02x", i, b)
+			t.Fatalf("serverSecret byte %d not zeroed after Clear: %02x", i, b)
 		}
 	}
+	if cs, ss := kc.secrets(); cs != nil || ss != nil {
+		t.Fatalf("expected secrets() to return nil after Clear, got (%v, %v)", cs, ss)
+	}
+	// Idempotent second call must not panic.
+	kc.Clear()
 }
 
 func TestKeyCaptureChainOriginalWriter(t *testing.T) {
@@ -264,7 +448,8 @@ func TestKeyCaptureChainOriginalWriter(t *testing.T) {
 		return len(p), nil
 	}}
 
-	kc := &keyCapture{originalWriter: original}
+	kc := NewKeyCapture(nil)
+	kc.WrapKeyLogWriter(original)
 	data := []byte("SOME_OTHER_LINE abc 123\n")
 	n, err := kc.Write(data)
 	if err != nil {
@@ -319,9 +504,7 @@ func TestTlsKeysZero(t *testing.T) {
 }
 
 func TestIsKTLSCipherSuiteSupported(t *testing.T) {
-	supported := []uint16{
-		0x1301, 0x1302, 0x1303,
-	}
+	supported := []uint16{0x1301, 0x1302, 0x1303}
 	for _, s := range supported {
 		if !isKTLSCipherSuiteSupported(s) {
 			t.Fatalf("expected TLS 1.3 cipher suite 0x%04x to be supported", s)
@@ -344,12 +527,12 @@ func TestKtlsKeyLen(t *testing.T) {
 		wantLen int
 		wantOK  bool
 	}{
-		{0x1301, 16, true}, // TLS_AES_128_GCM_SHA256
-		{0x1302, 32, true}, // TLS_AES_256_GCM_SHA384
-		{0x1303, 32, true}, // TLS_CHACHA20_POLY1305_SHA256
-		{0xc02f, 0, false}, // TLS 1.2 unsupported
-		{0xc030, 0, false}, // TLS 1.2 unsupported
-		{0xFFFF, 0, false}, // unsupported
+		{0x1301, 16, true},
+		{0x1302, 32, true},
+		{0x1303, 32, true},
+		{0xc02f, 0, false},
+		{0xc030, 0, false},
+		{0xFFFF, 0, false},
 	}
 	for _, tc := range tests {
 		kl, ok := ktlsKeyLen(tc.suite)
@@ -372,62 +555,26 @@ func TestSetKTLSCryptoInfo_InvalidIVAndSeqLength(t *testing.T) {
 	}
 }
 
-func TestKtlsAfterWrite_DesyncClosesImmediately(t *testing.T) {
-	secret := make([]byte, 32)
-	handler := newKTLSKeyUpdateHandler(nil, 0x1301, secret, secret)
-	handler.sendRecordFn = func(recordType byte, data []byte) error {
-		return nil
-	}
-	handler.setCryptoInfoFn = func(direction int, version uint16, cipherSuite uint16, key, iv, seq []byte) error {
-		return unix.EBUSY
-	}
-
-	var wr atomic.Uint64
-	var rf atomic.Uint32
-	wr.Store(keyUpdateThreshold - 1)
-
-	var closeCalled atomic.Bool
-	ktlsAfterWrite(maxRecordPayload, handler, &wr, &rf, func() error {
-		closeCalled.Store(true)
-		return nil
-	})
-
-	if !closeCalled.Load() {
-		t.Fatal("expected immediate close on keyRotationDesyncError")
-	}
-	if !handler.txBroken.Load() {
-		t.Fatal("expected handler.txBroken to be marked true")
-	}
-}
-
 func TestSetKTLSCryptoInfo_InvalidKeyLength(t *testing.T) {
-	// AES-128-GCM requires 16-byte key
-	err := setKTLSCryptoInfo(-1, TLS_TX, TLS_1_3_VERSION, 0x1301, make([]byte, 8), make([]byte, 12), make([]byte, 8))
-	if err == nil {
+	if err := setKTLSCryptoInfo(-1, TLS_TX, TLS_1_3_VERSION, 0x1301, make([]byte, 8), make([]byte, 12), make([]byte, 8)); err == nil {
 		t.Fatal("expected error for invalid key length")
-	}
-	if !errors.Is(err, err) {
-		t.Fatalf("unexpected error type: %v", err)
 	}
 }
 
 func TestSetKTLSCryptoInfo_UnsupportedCipherSuite(t *testing.T) {
-	err := setKTLSCryptoInfo(-1, TLS_TX, TLS_1_3_VERSION, 0xFFFF, make([]byte, 32), make([]byte, 12), make([]byte, 8))
-	if err == nil {
+	if err := setKTLSCryptoInfo(-1, TLS_TX, TLS_1_3_VERSION, 0xFFFF, make([]byte, 32), make([]byte, 12), make([]byte, 8)); err == nil {
 		t.Fatal("expected error for unsupported cipher suite")
 	}
 }
 
 func TestCryptoInfoStructSizes(t *testing.T) {
-	// These are compile-time assertions in ktls_linux.go, but let's also
-	// verify at test time to catch any struct padding surprises.
-	if unsafe_Sizeof_cryptoInfoAESGCM128 := int(40); unsafe_Sizeof_cryptoInfoAESGCM128 != 40 {
-		t.Fatalf("cryptoInfoAESGCM128 size: got %d, want 40", unsafe_Sizeof_cryptoInfoAESGCM128)
+	if got := unsafe.Sizeof(cryptoInfoAESGCM128{}); got != 40 {
+		t.Fatalf("cryptoInfoAESGCM128 size: got %d, want 40", got)
 	}
-	if unsafe_Sizeof_cryptoInfoAESGCM256 := int(56); unsafe_Sizeof_cryptoInfoAESGCM256 != 56 {
-		t.Fatalf("cryptoInfoAESGCM256 size: got %d, want 56", unsafe_Sizeof_cryptoInfoAESGCM256)
+	if got := unsafe.Sizeof(cryptoInfoAESGCM256{}); got != 56 {
+		t.Fatalf("cryptoInfoAESGCM256 size: got %d, want 56", got)
 	}
-	if unsafe_Sizeof_cryptoInfoChaCha20Poly1305 := int(56); unsafe_Sizeof_cryptoInfoChaCha20Poly1305 != 56 {
-		t.Fatalf("cryptoInfoChaCha20Poly1305 size: got %d, want 56", unsafe_Sizeof_cryptoInfoChaCha20Poly1305)
+	if got := unsafe.Sizeof(cryptoInfoChaCha20Poly1305{}); got != 56 {
+		t.Fatalf("cryptoInfoChaCha20Poly1305 size: got %d, want 56", got)
 	}
 }
