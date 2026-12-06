@@ -14,6 +14,7 @@ import (
 
 	"google.golang.org/grpc/credentials/insecure"
 
+	"github.com/xtls/xray-core/common/buf"
 	creflect "github.com/xtls/xray-core/common/reflect"
 	"github.com/xtls/xray-core/main/commands/base"
 	"google.golang.org/grpc"
@@ -73,16 +74,12 @@ func loadArg(arg string) (out io.Reader, err error) {
 }
 
 func readAllWithLimit(r io.Reader, limit int64, source string) ([]byte, error) {
-	if limit <= 0 {
-		return nil, fmt.Errorf("invalid read limit: %d", limit)
-	}
-
-	content, err := io.ReadAll(io.LimitReader(r, limit+1))
+	content, err := buf.ReadAllLimitedToBytes(r, limit)
 	if err != nil {
+		if strings.Contains(err.Error(), "input too large") {
+			return nil, fmt.Errorf("%s too large: maximum %d bytes", source, limit)
+		}
 		return nil, err
-	}
-	if int64(len(content)) > limit {
-		return nil, fmt.Errorf("%s too large: maximum %d bytes", source, limit)
 	}
 
 	return content, nil

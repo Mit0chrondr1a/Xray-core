@@ -67,7 +67,6 @@ func NewAlwaysOnInboundHandler(ctx context.Context, tag string, receiverConfig *
 	if err != nil {
 		return nil, errors.New("failed to parse stream config").Base(err)
 	}
-	mss.InboundTag = tag
 
 	newCtx := session.ContextWithInbound(ctx, &session.Inbound{Tag: tag, Source: src})
 	newCtx = session.ContextWithContent(newCtx, &session.Content{SniffingRequest: sniffingRequest})

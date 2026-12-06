@@ -16,13 +16,6 @@ type Handler interface {
 	Handle(msg Message)
 }
 
-// SeverityAwareHandler optionally exposes severity-level filtering state.
-// Handlers that do not implement this interface are treated as accepting all
-// severities.
-type SeverityAwareHandler interface {
-	IsSeverityEnabled(severity Severity) bool
-}
-
 // GeneralMessage is a general log message that can contain all kind of content.
 type GeneralMessage struct {
 	Severity Severity
@@ -39,24 +32,6 @@ func Record(msg Message) {
 	if h := logHandler.Load(); h != nil {
 		(*h).Handle(msg)
 	}
-}
-
-// IsSeverityEnabled reports whether the current log handler would accept
-// GeneralMessage at the specified severity.
-func IsSeverityEnabled(severity Severity) bool {
-	h := logHandler.Load()
-	if h == nil {
-		return true
-	}
-
-	switch sh := (*h).(type) {
-	case SeverityAwareHandler:
-		return sh.IsSeverityEnabled(severity)
-	case SeverityLogger:
-		return severity <= sh.Severity()
-	}
-
-	return true
 }
 
 type SeverityLogger interface {

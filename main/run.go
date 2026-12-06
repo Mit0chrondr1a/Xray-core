@@ -127,7 +127,9 @@ func executeRun(cmd *base.Command, args []string) {
 			}
 
 			oldServer := server
-			if err := oldServer.Close(); err != nil {
+			if err, timedOut := closeServerWithTimeout(oldServer, serverCloseTimeout); timedOut {
+				errors.LogWarning(context.Background(), "stopping current server timed out after ", serverCloseTimeout, "; continuing reload with recovery")
+			} else if err != nil {
 				errors.LogWarning(context.Background(), "failed to stop current server cleanly: ", err, "; continuing reload with recovery")
 			}
 
@@ -178,8 +180,8 @@ func executeRun(cmd *base.Command, args []string) {
 		select {
 		case <-done:
 			errors.LogInfo(context.Background(), "shutdown complete")
-		case <-time.After(15 * time.Second):
-			errors.LogWarning(context.Background(), "shutdown timed out after 15s, forcing exit")
+		case <-time.After(serverCloseTimeout):
+			errors.LogWarning(context.Background(), "shutdown timed out after ", serverCloseTimeout, ", forcing exit")
 		case sig = <-osSignals:
 			errors.LogWarning(context.Background(), "received second signal ", sig, ", forcing exit")
 		}
@@ -335,6 +337,23 @@ func cloneXrayConfig(c *core.Config) *core.Config {
 		return nil
 	}
 	return cloned
+}
+
+const serverCloseTimeout = 15 * time.Second
+
+func closeServerWithTimeout(s core.Server, timeout time.Duration) (error, bool) {
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- s.Close()
+	}()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case err := <-errCh:
+		return err, false
+	case <-timer.C:
+		return nil, true
+	}
 }
 
 func newXrayServer(c *core.Config) (core.Server, error) {

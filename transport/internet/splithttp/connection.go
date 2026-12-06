@@ -48,9 +48,6 @@ type splitConn struct {
 	onClose    func()
 }
 
-// IsSplitConn marks this conn as a split HTTP transport that cannot expose a raw TCP fd.
-func (c *splitConn) IsSplitConn() bool { return true }
-
 func (c *splitConn) Write(b []byte) (int, error) {
 	return c.writer.Write(b)
 }
@@ -98,19 +95,6 @@ func (c *splitConn) SetReadDeadline(t time.Time) error {
 
 func (c *splitConn) SetWriteDeadline(t time.Time) error {
 	return setSplitWriteDeadline(c.writer, t)
-}
-
-// IsSplitConn reports whether the provided connection is a split HTTP wrapper.
-// This allows callers (and tests) to identify split HTTP connections.
-func IsSplitConn(conn net.Conn) bool {
-	type marker interface{ IsSplitConn() bool }
-	if conn == nil {
-		return false
-	}
-	if m, ok := conn.(marker); ok {
-		return m.IsSplitConn()
-	}
-	return false
 }
 
 func setSplitReadDeadline(target any, t time.Time) error {

@@ -57,7 +57,9 @@ type Handler struct {
 	multiplex     *multiplex.Client
 
 	testpre   uint32
-	initpre   sync.Once
+	preMu     sync.Mutex
+	preInited bool
+	preClosed bool
 	preConns  chan *ConnExpire
 	preCtx    context.Context
 	preCancel context.CancelFunc
@@ -67,6 +69,81 @@ type Handler struct {
 type ConnExpire struct {
 	Conn   stat.Connection
 	Expire time.Time
+}
+
+func (h *Handler) ensurePreConnPool(dialer internet.Dialer, dest net.Destination) (chan *ConnExpire, context.Context, bool) {
+	h.preMu.Lock()
+	defer h.preMu.Unlock()
+
+	if h.preClosed {
+		return nil, nil, false
+	}
+	if h.preInited {
+		return h.preConns, h.preCtx, true
+	}
+
+	poolCap := int(h.testpre)
+	if poolCap < 1 {
+		poolCap = 1
+	}
+	pool := make(chan *ConnExpire, poolCap)
+	preCtx, preCancel := context.WithCancel(h.ctx)
+	h.preConns = pool
+	h.preCtx = preCtx
+	h.preCancel = preCancel
+	h.preInited = true
+
+	for range h.testpre {
+		h.preWG.Add(1)
+		go h.runPreConnectWorker(preCtx, pool, dialer, dest)
+	}
+	return pool, preCtx, true
+}
+
+func (h *Handler) runPreConnectWorker(preCtx context.Context, pool chan *ConnExpire, dialer internet.Dialer, dest net.Destination) {
+	defer h.preWG.Done()
+	defer func() {
+		if r := recover(); r != nil {
+			errors.LogError(preCtx, "panic in VLESS pre-connect goroutine: ", r, "\n", string(debug.Stack()))
+		}
+	}()
+	backoff := time.Millisecond * 200
+	for {
+		select {
+		case <-preCtx.Done():
+			return
+		default:
+		}
+		ctx := xctx.ContextWithID(preCtx, session.NewID())
+		conn, err := dialer.Dial(ctx, dest)
+		if err != nil {
+			errors.LogWarningInner(ctx, err, "pre-connect failed")
+			select {
+			case <-preCtx.Done():
+				return
+			case <-time.After(backoff):
+			}
+			backoff = min(backoff*2, 30*time.Second)
+			continue
+		}
+		backoff = time.Millisecond * 200
+		select {
+		case <-preCtx.Done():
+			conn.Close()
+			return
+		default:
+		}
+		select {
+		case pool <- &ConnExpire{Conn: conn, Expire: time.Now().Add(2 * time.Minute)}:
+		default:
+			conn.Close()
+		}
+		select {
+		case <-preCtx.Done():
+			return
+		case <-time.After(time.Millisecond * 200):
+		}
+	}
 }
 
 func (h *Handler) closePreConnPool(pool chan *ConnExpire) {
@@ -211,12 +288,25 @@ func New(ctx context.Context, config *Config) (*Handler, error) {
 
 // Close implements common.Closable.Close().
 func (h *Handler) Close() error {
-	h.stop()
-	if h.preCancel != nil {
-		h.preCancel()
+	if h.stop != nil {
+		h.stop()
+	}
+	h.preMu.Lock()
+	h.preClosed = true
+	inited := h.preInited
+	cancel := h.preCancel
+	h.preCancel = nil
+	pool := h.preConns
+	h.preConns = nil
+	h.preMu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	if inited {
 		h.preWG.Wait()
 	}
-	h.closePreConnPool(h.preConns)
+	h.closePreConnPool(pool)
 	if h.closeReverse != nil {
 		h.closeReverse()
 	}
@@ -273,62 +363,10 @@ func (h *Handler) process(ctx context.Context, link *transport.Link, dialer inte
 	}
 
 	if h.testpre > 0 {
-		h.initpre.Do(func() {
-			poolCap := int(h.testpre)
-			if poolCap < 1 {
-				poolCap = 1
-			}
-			h.preConns = make(chan *ConnExpire, poolCap)
-			h.preCtx, h.preCancel = context.WithCancel(context.Background())
-			for range h.testpre {
-				h.preWG.Add(1)
-				go func() {
-					defer h.preWG.Done()
-					defer func() {
-						if r := recover(); r != nil {
-							errors.LogError(h.preCtx, "panic in VLESS pre-connect goroutine: ", r, "\n", string(debug.Stack()))
-						}
-					}()
-					backoff := time.Millisecond * 200
-					for {
-						select {
-						case <-h.preCtx.Done():
-							return
-						default:
-						}
-						ctx := xctx.ContextWithID(h.preCtx, session.NewID())
-						conn, err := dialer.Dial(ctx, rec.Destination)
-						if err != nil {
-							errors.LogWarningInner(ctx, err, "pre-connect failed")
-							select {
-							case <-h.preCtx.Done():
-								return
-							case <-time.After(backoff):
-							}
-							backoff = min(backoff*2, 30*time.Second)
-							continue
-						}
-						backoff = time.Millisecond * 200
-						select {
-						case <-h.preCtx.Done():
-							conn.Close()
-							return
-						default:
-						}
-						select {
-						case h.preConns <- &ConnExpire{Conn: conn, Expire: time.Now().Add(2 * time.Minute)}:
-						default:
-							conn.Close()
-						}
-						select {
-						case <-h.preCtx.Done():
-							return
-						case <-time.After(time.Millisecond * 200):
-						}
-					}
-				}()
-			}
-		})
+		preConns, preCtx, ok := h.ensurePreConnPool(dialer, rec.Destination)
+		if !ok {
+			return nil, nil, errors.New("closed handler")
+		}
 	preconnectLoop:
 		for {
 			var connTime *ConnExpire
@@ -337,13 +375,17 @@ func (h *Handler) process(ctx context.Context, link *transport.Link, dialer inte
 				return nil, nil, ctx.Err()
 			case <-h.ctx.Done():
 				return nil, nil, h.ctx.Err()
-			case <-h.preCtx.Done():
+			case <-preCtx.Done():
 				return nil, nil, errors.New("closed handler")
-			case connTime = <-h.preConns:
+			case connTime = <-preConns:
 			case <-time.After(150 * time.Millisecond):
 				break preconnectLoop
 			}
 			if connTime == nil {
+				return nil, nil, errors.New("closed handler")
+			}
+			if preCtx.Err() != nil {
+				connTime.Conn.Close()
 				return nil, nil, errors.New("closed handler")
 			}
 			if time.Now().Before(connTime.Expire) {

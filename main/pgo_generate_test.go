@@ -1,7 +1,7 @@
 package main
 
 // This file generates a PGO profile for production builds.
-// Run: go test -bench=BenchmarkPGOWorkload -benchtime=10s -cpuprofile=default.pgo ./main/
+// Run: go test -run=^$ -bench=BenchmarkPGOWorkload -benchtime=10s -cpuprofile=main/default.pgo ./main/
 //
 // The profile exercises the hot paths that dominate proxy runtime:
 // - TLS handshake (client + server)

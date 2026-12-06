@@ -216,9 +216,11 @@ func (h *Handler) Process(ctx context.Context, network net.Network, connection s
 		}
 		return err
 	}
-	if tlsConn, ok := iConn.(*tls.Conn); ok {
-		if err := tlsConn.HandshakeAndEnableKTLS(context.Background()); err != nil {
-			return errors.New("kTLS enable failed for VMess TLS connection").Base(err)
+	if network == net.Network_TCP && request.Command != protocol.RequestCommandMux {
+		if tlsConn, ok := iConn.(*tls.Conn); ok {
+			if err := tlsConn.HandshakeAndEnableKTLS(ctx); err != nil {
+				return errors.New("kTLS enable failed for VMess TLS connection").Base(err)
+			}
 		}
 	}
 

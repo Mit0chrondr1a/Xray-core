@@ -141,18 +141,6 @@ func (g *Instance) Handle(msg log.Message) {
 	}
 }
 
-// IsSeverityEnabled implements common/log.SeverityAwareHandler.
-func (g *Instance) IsSeverityEnabled(severity log.Severity) bool {
-	g.RLock()
-	defer g.RUnlock()
-
-	if !g.active || g.config == nil {
-		return false
-	}
-
-	return severity <= g.config.ErrorLogLevel
-}
-
 func (g *Instance) Severity() log.Severity {
 	return g.config.ErrorLogLevel
 }

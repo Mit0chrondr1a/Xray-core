@@ -20,7 +20,6 @@ import (
 	"github.com/xtls/xray-core/features/stats"
 	"github.com/xtls/xray-core/transport/internet"
 	internettls "github.com/xtls/xray-core/transport/internet/tls"
-	"google.golang.org/protobuf/reflect/protoreflect"
 )
 
 // Server is an instance of Xray. At any time, there must be at most one Server instance running.
@@ -108,56 +107,6 @@ type Instance struct {
 }
 
 var runningInstanceCount atomic.Int32
-
-func bindOCSPTickerOwners(owner any, config *Config) {
-	if owner == nil || config == nil {
-		return
-	}
-
-	var walk func(protoreflect.Message)
-	walk = func(msg protoreflect.Message) {
-		if !msg.IsValid() {
-			return
-		}
-
-		if tlsConfig, ok := msg.Interface().(*internettls.Config); ok {
-			internettls.BindOcspTickerOwner(owner, tlsConfig)
-		}
-
-		fields := msg.Descriptor().Fields()
-		for i := 0; i < fields.Len(); i++ {
-			fd := fields.Get(i)
-			if fd.Kind() != protoreflect.MessageKind && fd.Kind() != protoreflect.GroupKind {
-				continue
-			}
-
-			if fd.IsList() {
-				list := msg.Get(fd).List()
-				for j := 0; j < list.Len(); j++ {
-					walk(list.Get(j).Message())
-				}
-				continue
-			}
-
-			if fd.IsMap() {
-				if fd.MapValue().Kind() != protoreflect.MessageKind && fd.MapValue().Kind() != protoreflect.GroupKind {
-					continue
-				}
-				msg.Get(fd).Map().Range(func(_ protoreflect.MapKey, value protoreflect.Value) bool {
-					walk(value.Message())
-					return true
-				})
-				continue
-			}
-
-			if msg.Has(fd) {
-				walk(msg.Get(fd).Message())
-			}
-		}
-	}
-
-	walk(config.ProtoReflect())
-}
 
 // Instance state
 func (server *Instance) IsRunning() bool {
@@ -259,7 +208,6 @@ func initInstanceWithConfig(config *Config, server *Instance) (bool, error) {
 	if err := platform.ReloadEnvSettings(); err != nil {
 		return true, errors.New("failed to reload environment settings").Base(err)
 	}
-	bindOCSPTickerOwners(server, config)
 
 	for _, appSettings := range config.App {
 		settings, err := appSettings.GetInstance()
@@ -463,7 +411,9 @@ func (s *Instance) Start() error {
 	s.statusLock.Lock()
 	defer s.statusLock.Unlock()
 
-	s.running.Store(true)
+	if s.running.Swap(true) {
+		return nil
+	}
 	runningInstanceCount.Add(1)
 	var started []features.Feature
 	for _, f := range s.features {

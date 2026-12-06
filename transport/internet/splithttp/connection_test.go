@@ -3,41 +3,10 @@ package splithttp
 import (
 	stderrors "errors"
 	"io"
-	"net"
 	"os"
 	"testing"
 	"time"
 )
-
-// dummyAddr is a minimal net.Addr for tests.
-type dummyAddr string
-
-func (d dummyAddr) Network() string { return "tcp" }
-func (d dummyAddr) String() string  { return string(d) }
-
-func TestIsSplitConn(t *testing.T) {
-	r, w := io.Pipe()
-	t.Cleanup(func() {
-		_ = r.Close()
-		_ = w.Close()
-	})
-
-	sc := &splitConn{
-		reader:     r,
-		writer:     w,
-		localAddr:  dummyAddr("127.0.0.1:80"),
-		remoteAddr: dummyAddr("127.0.0.1:12345"),
-	}
-
-	if !IsSplitConn(sc) {
-		t.Fatalf("IsSplitConn(splitConn)=false, want true")
-	}
-
-	var nilConn net.Conn
-	if IsSplitConn(nilConn) {
-		t.Fatalf("IsSplitConn(nil)=true, want false")
-	}
-}
 
 type deadlineRecorder struct {
 	readDeadline  time.Time
@@ -51,6 +20,7 @@ func (d *deadlineRecorder) SetReadDeadline(t time.Time) error {
 	d.readDeadline = t
 	return nil
 }
+
 func (d *deadlineRecorder) SetWriteDeadline(t time.Time) error {
 	d.writeDeadline = t
 	return nil

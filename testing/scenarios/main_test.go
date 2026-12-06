@@ -14,9 +14,10 @@ func TestMain(m *testing.M) {
 	}
 
 	genTestBinaryPath()
-	defer testBinaryCleanFn()
+	code := m.Run()
+	testBinaryCleanFn()
 
-	os.Exit(m.Run())
+	os.Exit(code)
 }
 
 func shortModeEnabled() bool {

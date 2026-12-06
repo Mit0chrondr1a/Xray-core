@@ -23,7 +23,8 @@ type Packet struct {
 
 type uploadQueue struct {
 	mu           sync.Mutex
-	cond         *sync.Cond
+	readCond     *sync.Cond
+	writeCond    *sync.Cond
 	reader       io.ReadCloser
 	nomore       bool
 	heap         uploadHeap
@@ -38,7 +39,8 @@ func NewUploadQueue(maxPackets int) *uploadQueue {
 		heap:       uploadHeap{},
 		maxPackets: maxPackets,
 	}
-	q.cond = sync.NewCond(&q.mu)
+	q.readCond = sync.NewCond(&q.mu)
+	q.writeCond = sync.NewCond(&q.mu)
 	return q
 }
 
@@ -56,16 +58,17 @@ func (h *uploadQueue) Push(p Packet) error {
 		if p.Reader != nil {
 			h.nomore = true
 			h.reader = p.Reader
-			h.cond.Broadcast()
+			h.readCond.Broadcast()
+			h.writeCond.Broadcast()
 			return nil
 		}
 		if h.heap.Len() < h.maxPackets {
 			heap.Push(&h.heap, p)
-			h.cond.Signal()
+			h.readCond.Signal()
 			return nil
 		}
 		// Heap full — block until reader drains or queue closes
-		h.cond.Wait()
+		h.writeCond.Wait()
 	}
 }
 
@@ -77,7 +80,8 @@ func (h *uploadQueue) Close() error {
 		return nil
 	}
 	h.closed = true
-	h.cond.Broadcast()
+	h.readCond.Broadcast()
+	h.writeCond.Broadcast()
 
 	if h.reader != nil {
 		return h.reader.Close()
@@ -113,7 +117,7 @@ func (h *uploadQueue) Read(b []byte) (int, error) {
 			} else {
 				// Fully consumed: advance sequence and free a slot
 				h.nextSeq++
-				h.cond.Signal()
+				h.writeCond.Signal()
 			}
 			return n, nil
 		}
@@ -121,7 +125,7 @@ func (h *uploadQueue) Read(b []byte) (int, error) {
 		// Discard stale packets (Seq < nextSeq)
 		if h.heap.Len() > 0 && h.heap[0].Seq < h.nextSeq {
 			heap.Pop(&h.heap)
-			h.cond.Signal()
+			h.writeCond.Signal()
 			continue
 		}
 
@@ -146,11 +150,11 @@ func (h *uploadQueue) Read(b []byte) (int, error) {
 		if !h.readDeadline.IsZero() {
 			timer = time.AfterFunc(time.Until(h.readDeadline), func() {
 				h.mu.Lock()
-				h.cond.Broadcast()
+				h.readCond.Broadcast()
 				h.mu.Unlock()
 			})
 		}
-		h.cond.Wait()
+		h.readCond.Wait()
 		if timer != nil {
 			timer.Stop()
 		}
@@ -165,7 +169,7 @@ func (h *uploadQueue) SetReadDeadline(t time.Time) error {
 	h.mu.Lock()
 	reader := h.reader
 	h.readDeadline = t
-	h.cond.Broadcast()
+	h.readCond.Broadcast()
 	h.mu.Unlock()
 	if reader != nil {
 		return setSplitReadDeadline(reader, t)

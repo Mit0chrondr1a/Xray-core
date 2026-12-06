@@ -168,6 +168,17 @@ func loadProtobufConfig(data []byte) (*Config, error) {
 	return config, nil
 }
 
+func readProtobufConfigBytes(r io.Reader) ([]byte, error) {
+	data, err := buf.ReadAllLimitedToBytes(r, maxProtobufConfigBytes)
+	if err != nil {
+		if strings.Contains(err.Error(), "input too large") {
+			return nil, errors.New("protobuf config is too large, max bytes: ", maxProtobufConfigBytes).Base(err)
+		}
+		return nil, errors.New("failed to read protobuf config").Base(err)
+	}
+	return data, nil
+}
+
 func init() {
 	common.Must(RegisterConfigLoader(&ConfigFormat{
 		Name:      "Protobuf",
@@ -179,15 +190,15 @@ func init() {
 				if err != nil {
 					return nil, err
 				}
-				data, err := buf.ReadAllLimitedToBytes(r, maxProtobufConfigBytes)
+				data, err := readProtobufConfigBytes(r)
 				if err != nil {
-					return nil, errors.New("protobuf config is too large, max bytes: ", maxProtobufConfigBytes).Base(err)
+					return nil, err
 				}
 				return loadProtobufConfig(data)
 			case io.Reader:
-				data, err := buf.ReadAllLimitedToBytes(v, maxProtobufConfigBytes)
+				data, err := readProtobufConfigBytes(v)
 				if err != nil {
-					return nil, errors.New("protobuf config is too large, max bytes: ", maxProtobufConfigBytes).Base(err)
+					return nil, err
 				}
 				return loadProtobufConfig(data)
 			default:

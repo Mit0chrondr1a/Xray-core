@@ -320,13 +320,16 @@ const (
 type processLookupKey struct {
 	network net.Network
 	port    net.Port
+	dstPort uint16
 	ip      [16]byte
 	ipLen   uint8
+	dstIP   [16]byte
+	dstLen  uint8
 }
 
 type processLookupEntry struct {
 	key       processLookupKey
-	expiresAt int64
+	expiresAt time.Time
 	pid       int
 	name      string
 	absPath   string
@@ -335,33 +338,55 @@ type processLookupEntry struct {
 
 var processLookup processFinder = net.FindProcess
 
-func makeProcessLookupKey(network net.Network, ip net.IP, port net.Port) (processLookupKey, bool) {
-	var key processLookupKey
-	key.network = network
-	key.port = port
+func encodeIPKey(ip net.IP) ([16]byte, uint8, bool) {
+	var out [16]byte
 	if ip4 := ip.To4(); ip4 != nil {
-		key.ipLen = 4
-		copy(key.ip[:], ip4)
-		return key, true
+		copy(out[:], ip4)
+		return out, 4, true
 	}
 	if ip16 := ip.To16(); ip16 != nil {
-		key.ipLen = 16
-		copy(key.ip[:], ip16)
-		return key, true
+		copy(out[:], ip16)
+		return out, 16, true
 	}
-	return processLookupKey{}, false
+	return out, 0, false
+}
+
+func makeProcessLookupKey(network net.Network, ip net.IP, port net.Port, dstIP net.IP, dstPort uint16) (processLookupKey, bool) {
+	srcBytes, srcLen, ok := encodeIPKey(ip)
+	if !ok {
+		return processLookupKey{}, false
+	}
+	key := processLookupKey{
+		network: network,
+		port:    port,
+		dstPort: dstPort,
+		ip:      srcBytes,
+		ipLen:   srcLen,
+	}
+	if dstIP != nil {
+		if dstBytes, dstLen, ok := encodeIPKey(dstIP); ok {
+			key.dstIP = dstBytes
+			key.dstLen = dstLen
+		}
+	}
+	return key, true
 }
 
 func processLookupCacheIndex(key processLookupKey) int {
 	h := uint32(key.network)<<24 ^ uint32(key.port)<<8 ^ uint32(key.ipLen)
+	h ^= uint32(key.dstPort)<<16 ^ uint32(key.dstLen)
 	for i := 0; i < int(key.ipLen); i++ {
 		h ^= uint32(key.ip[i])
+		h *= 16777619
+	}
+	for i := 0; i < int(key.dstLen); i++ {
+		h ^= uint32(key.dstIP[i])
 		h *= 16777619
 	}
 	return int(h % processLookupCacheSize)
 }
 
-func (m *ProcessNameMatcher) loadProcessCache(key processLookupKey, now int64) (int, string, string, bool) {
+func (m *ProcessNameMatcher) loadProcessCache(key processLookupKey, now time.Time) (int, string, string, bool) {
 	idx := processLookupCacheIndex(key)
 	m.cacheMu.Lock()
 	defer m.cacheMu.Unlock()
@@ -370,19 +395,19 @@ func (m *ProcessNameMatcher) loadProcessCache(key processLookupKey, now int64) (
 	if !entry.valid || entry.key != key {
 		return 0, "", "", false
 	}
-	if entry.expiresAt <= now {
+	if !now.Before(entry.expiresAt) {
 		m.cache[idx] = processLookupEntry{}
 		return 0, "", "", false
 	}
 	return entry.pid, entry.name, entry.absPath, true
 }
 
-func (m *ProcessNameMatcher) storeProcessCache(key processLookupKey, pid int, name, absPath string, now int64) {
+func (m *ProcessNameMatcher) storeProcessCache(key processLookupKey, pid int, name, absPath string, now time.Time) {
 	idx := processLookupCacheIndex(key)
 	m.cacheMu.Lock()
 	m.cache[idx] = processLookupEntry{
 		key:       key,
-		expiresAt: now + int64(processLookupCacheTTL),
+		expiresAt: now.Add(processLookupCacheTTL),
 		pid:       pid,
 		name:      name,
 		absPath:   absPath,
@@ -469,30 +494,36 @@ func (m *ProcessNameMatcher) Apply(ctx routing.Context) bool {
 		return false
 	}
 
-	// A local source socket identifies the owning process, so the cache is
-	// keyed by source only; the destination is passed through for platforms
-	// (Android) whose lookup API requires it.
-	key, ok := makeProcessLookupKey(network, sourceIP, sourcePort)
+	var dstRawIP net.IP
+	var dstPort uint16
+
+	// do not use resolved IP because Android process lookup needs original dst ip
+	resolvableContext, ok := ctx.(*dns.ResolvableContext)
+	if ok && len(resolvableContext.Context.GetTargetIPs()) > 0 {
+		dstRawIP = resolvableContext.Context.GetTargetIPs()[0]
+		dstPort = uint16(resolvableContext.Context.GetTargetPort())
+	} else if len(ctx.GetTargetIPs()) > 0 {
+		dstRawIP = ctx.GetTargetIPs()[0]
+		dstPort = uint16(ctx.GetTargetPort())
+	}
+
+	keyDstPort := dstPort
+	if keyDstPort == 0 {
+		keyDstPort = uint16(ctx.GetTargetPort())
+	}
+	key, ok := makeProcessLookupKey(network, sourceIP, sourcePort, dstRawIP, keyDstPort)
 	if !ok {
 		return false
 	}
 
-	now := time.Now().UnixNano()
+	now := time.Now()
 	if pid, name, absPath, hit := m.loadProcessCache(key, now); hit {
 		return m.matches(pid, name, absPath)
 	}
 
 	var dstIP string
-	var dstPort uint16 = 0
-
-	// do not use resolved IP because Android process lookup needs original dst ip
-	resolvableContext, ok := ctx.(*dns.ResolvableContext)
-	if ok && len(resolvableContext.Context.GetTargetIPs()) > 0 {
-		dstIP = resolvableContext.Context.GetTargetIPs()[0].String()
-		dstPort = uint16(resolvableContext.Context.GetTargetPort())
-	} else if len(ctx.GetTargetIPs()) > 0 {
-		dstIP = ctx.GetTargetIPs()[0].String()
-		dstPort = uint16(ctx.GetTargetPort())
+	if dstRawIP != nil {
+		dstIP = dstRawIP.String()
 	}
 
 	pid, name, absPath, err := processLookup(networkName, sourceIP.String(), uint16(sourcePort), dstIP, dstPort)

@@ -103,7 +103,6 @@ jobs:
     env:
       GOOS: ${{ matrix.goos }}
       GOARCH: ${{ matrix.goarch }}
-      GOAMD64: ${{ matrix.goarch == 'amd64' && 'v3' || '' }}
       CGO_ENABLED: 0
     steps:
       - name: Checkout codebase
@@ -278,7 +277,6 @@ jobs:
     env:
       GOOS: ${{ matrix.goos }}
       GOARCH: ${{ matrix.goarch }}
-      GOAMD64: ${{ matrix.goarch == 'amd64' && 'v3' || '' }}
       GOARM: ${{ matrix.goarm }}
       CGO_ENABLED: 0
     steps:

@@ -4,13 +4,10 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
-	goerrors "errors"
 	"io"
-	gonet "net"
 	"net/http"
 	"strings"
 	"sync/atomic"
-	"syscall"
 	"time"
 
 	"github.com/xtls/xray-core/common"
@@ -63,39 +60,6 @@ func reloadEnvSettings() error {
 	}
 	useSplice.Store(enabled)
 	return nil
-}
-
-func isExpectedRequestReadError(err error) bool {
-	if err == nil || !buf.IsReadError(err) {
-		return false
-	}
-	cause := errors.Cause(err)
-	if cause == nil {
-		return false
-	}
-	if goerrors.Is(cause, io.EOF) ||
-		goerrors.Is(cause, io.ErrClosedPipe) ||
-		goerrors.Is(cause, context.Canceled) ||
-		goerrors.Is(cause, gonet.ErrClosed) {
-		return true
-	}
-	if isExpectedStreamCancel(cause) {
-		return true
-	}
-
-	return goerrors.Is(cause, syscall.ECONNRESET) ||
-		goerrors.Is(cause, syscall.EPIPE) ||
-		goerrors.Is(cause, syscall.ENOTCONN) ||
-		goerrors.Is(cause, syscall.ESHUTDOWN) ||
-		goerrors.Is(cause, syscall.EIO)
-}
-
-func isExpectedStreamCancel(err error) bool {
-	if err == nil {
-		return false
-	}
-	msg := strings.ToLower(err.Error())
-	return strings.Contains(msg, "stream error") && strings.Contains(msg, "cancel")
 }
 
 func init() {
@@ -515,10 +479,6 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 		}
 
 		if err := buf.Copy(input, writer, buf.UpdateActivity(timer)); err != nil {
-			if isExpectedRequestReadError(err) {
-				errors.LogDebugInner(ctx, err, "freedom: request stream closed by peer")
-				return nil
-			}
 			return errors.New("failed to process request").Base(err)
 		}
 

@@ -27,7 +27,7 @@ type Router struct {
 	ctx        context.Context
 	ohm        outbound.Manager
 	dispatcher routing.Dispatcher
-	mu         sync.RWMutex
+	mu         sync.Mutex
 }
 
 // Route is an implementation of routing.Route.

@@ -25,9 +25,11 @@ func (c *mockConn) Close() error {
 	c.closed.Store(true)
 	return nil
 }
+
 func (c *mockConn) RemoteAddr() net.Addr {
 	return &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 12345}
 }
+
 func (c *mockConn) LocalAddr() net.Addr {
 	return &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 54321}
 }

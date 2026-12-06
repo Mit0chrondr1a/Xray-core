@@ -2,6 +2,7 @@ version: '3'
 
 vars:
   GOARCH: '{{.GOARCH | default "amd64"}}'
+  GOAMD64: '{{.GOAMD64 | default "v3"}}'
   OUT_NAME: xray
 
 tasks:
@@ -15,7 +16,7 @@ tasks:
       CGO_ENABLED: '0'
       GOOS: linux
       GOARCH: '{{.GOARCH}}'
-      GOAMD64: '{{if eq .GOARCH "amd64"}}v3{{else}}{{end}}'
+      GOAMD64: '{{if eq .GOARCH "amd64"}}{{.GOAMD64}}{{else}}{{end}}'
     vars:
       COMMID:
         sh: git describe --always --dirty 2>/dev/null || echo "dev"
@@ -46,6 +47,11 @@ tasks:
       - task: build
         vars:
           GOARCH: '{{.GOARCH}}'
+
+  pgo:
+    desc: Generate CPU profile (main/default.pgo) for PGO builds
+    cmds:
+      - go test -run=^$ -bench=BenchmarkPGOWorkload -benchtime=10s -cpuprofile=main/default.pgo ./main/
 
   update-go:
     desc: Update Go dependencies to latest

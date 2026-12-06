@@ -15,6 +15,7 @@ func (dispatchStrategyStub) IsClosed() bool { return false }
 func (dispatchStrategyStub) OpenStream(context.Context, string, string, io.Reader, bool) (io.ReadCloser, xnet.Addr, xnet.Addr, error) {
 	return nil, nil, nil, nil
 }
+
 func (dispatchStrategyStub) PostPacket(context.Context, string, string, string, buf.MultiBuffer) error {
 	return nil
 }

@@ -6,7 +6,8 @@ WORKDIR /src
 COPY . .
 ARG TARGETOS
 ARG TARGETARCH
-RUN GOAMD64=$( [ "$TARGETARCH" = "amd64" ] && echo "v3" || echo "" ) \
+ARG GOAMD64=v1
+RUN GOAMD64=$( [ "$TARGETARCH" = "amd64" ] && echo "${GOAMD64}" || echo "" ) \
     GOOS=$TARGETOS GOARCH=$TARGETARCH CGO_ENABLED=0 \
     go build -o xray -trimpath -buildvcs=false -pgo=auto -gcflags="all=-l=4" -ldflags "-s -w -buildid=" ./main
 
