@@ -12,6 +12,7 @@ import (
 	"encoding/binary"
 	"io"
 	gonet "net"
+	"reflect"
 	"runtime"
 	"strconv"
 	"sync/atomic"
@@ -498,10 +499,6 @@ func ReshapeMultiBuffer(ctx context.Context, buffer buf.MultiBuffer) buf.MultiBu
 
 // XtlsPadding add padding to eliminate length signature during tls handshake
 func XtlsPadding(b *buf.Buffer, command byte, userUUID *[]byte, longPadding bool, ctx context.Context, testseed []uint32) *buf.Buffer {
-	return xtlsPaddingGoFallback(b, command, userUUID, longPadding, ctx, testseed)
-}
-
-func xtlsPaddingGoFallback(b *buf.Buffer, command byte, userUUID *[]byte, longPadding bool, ctx context.Context, testseed []uint32) *buf.Buffer {
 	var contentLen int32 = 0
 	var paddingLen int32 = 0
 	if b != nil {
@@ -537,9 +534,7 @@ func cryptoRandIntn(n uint32) int64 {
 		return 0
 	}
 	var b [4]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		return int64(uint32(time.Now().UnixNano()) % n)
-	}
+	_, _ = rand.Read(b[:])
 	return int64(binary.BigEndian.Uint32(b[:]) % n)
 }
 
@@ -641,9 +636,9 @@ func XtlsFilterTls(buffer buf.MultiBuffer, trafficState *TrafficState, ctx conte
 				trafficState.IsTLS12orAbove = true
 				trafficState.IsTLS = true
 				if b.Len() >= 79 && trafficState.RemainingServerHello >= 79 {
-					sessionIdLen := min(int32(b.Byte(43)), 32)
-					if 43+sessionIdLen+3 > b.Len() {
-						errors.LogDebug(ctx, "XtlsFilterTls sessionIdLen exceeds buffer, skipping cipher suite parse")
+					sessionIdLen := int32(b.Byte(43))
+					if sessionIdLen > 32 || 43+sessionIdLen+3 > b.Len() {
+						errors.LogDebug(ctx, "XtlsFilterTls invalid sessionIdLen, skipping cipher suite parse")
 					} else {
 						cipherSuite := b.BytesRange(43+sessionIdLen+1, 43+sessionIdLen+3)
 						trafficState.Cipher = uint16(cipherSuite[0])<<8 | uint16(cipherSuite[1])
@@ -700,7 +695,7 @@ func SuppressOuterCloseNotify(conn net.Conn) {
 
 // DisableRealityRecordCap disarms REALITY record-boundary read capping and
 // scrubs captured handshake secrets for inbounds that do not promote REALITY
-// connections to kTLS.
+// or TLS connections to kTLS.
 func DisableRealityRecordCap(conn net.Conn) {
 	if sc, ok := conn.(*stat.CounterConnection); ok {
 		if sc == nil {
@@ -710,6 +705,12 @@ func DisableRealityRecordCap(conn net.Conn) {
 	}
 	if rc, ok := conn.(*reality.Conn); ok && rc != nil {
 		rc.DisableRecordCap()
+	}
+	if kc, ok := conn.(interface{ ClearKeyCapture() }); ok {
+		if v := reflect.ValueOf(kc); v.Kind() == reflect.Pointer && v.IsNil() {
+			return
+		}
+		kc.ClearKeyCapture()
 	}
 }
 
@@ -813,7 +814,7 @@ func CopyRawConnIfExist(ctx context.Context, readerConn net.Conn, writerConn net
 		return readV(ctx, reader, writer, timer, readCounter)
 	}
 	tc, ok := writerConn.(*net.TCPConn)
-	if !ok || readerConn == nil || writerConn == nil {
+	if !ok || tc == nil || readerConn == nil {
 		return readV(ctx, reader, writer, timer, readCounter)
 	}
 	inbound := session.InboundFromContext(ctx)
@@ -859,7 +860,7 @@ func CopyRawConnIfExist(ctx context.Context, readerConn net.Conn, writerConn net
 			if writeCounter != nil {
 				writeCounter.Add(w) // inbound stats
 			}
-			if statWriter != nil {
+			if statWriter != nil && statWriter.Counter != nil {
 				statWriter.Counter.Add(w) // user stats
 			}
 			if err != nil && errors.Cause(err) != io.EOF {
@@ -908,7 +909,7 @@ func directRawTCPConn(conn net.Conn, depth int) bool {
 	}
 	switch wrapped := conn.(type) {
 	case *gonet.TCPConn:
-		return true
+		return wrapped != nil
 	case *stat.CounterConnection:
 		return wrapped != nil && directRawTCPConn(wrapped.Connection, depth+1)
 	case *proxyproto.Conn:

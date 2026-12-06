@@ -8,6 +8,7 @@ import (
 	"io"
 	gonet "net"
 	"syscall"
+	"time"
 
 	"github.com/xtls/xray-core/app/dispatcher"
 	"github.com/xtls/xray-core/common/buf"
@@ -21,12 +22,21 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// fallbackSpliceChunkMax caps each TX-locked splice chunk to 4 x 16 KiB TLS
-// records so slow-client TCP backpressure does not starve the 1s DownlinkOnly
-// ActivityTimer or stall peer KeyUpdate(update_requested=1) responses on txMu.
-const fallbackSpliceChunkMax int64 = 64 * 1024
+const (
+	// fallbackSpliceChunkMin is 1 TLS record (16 KiB) for slow outer sockets.
+	fallbackSpliceChunkMin int64 = 16 * 1024
+
+	// fallbackSpliceChunkMax caps each TX-locked splice chunk to 4 x 16 KiB TLS
+	// records so slow-client TCP backpressure does not starve the 1s DownlinkOnly
+	// ActivityTimer or stall peer KeyUpdate(update_requested=1) responses on txMu.
+	fallbackSpliceChunkMax int64 = 64 * 1024
+
+	fallbackSpliceSlowThreshold = 250 * time.Millisecond
+	fallbackSpliceFastThreshold = 64 * time.Millisecond
+)
 
 type ktlsTXLocker interface {
+	TCPConn() *gonet.TCPConn
 	WithTXLock(fn func(tcpConn *gonet.TCPConn) (int64, error)) (int64, error)
 }
 
@@ -172,6 +182,56 @@ func waitBackendReadable(raw syscall.RawConn) (avail int, eof bool, unsupported 
 	return avail, eof, unsupported, nil
 }
 
+// waitOuterWritable parks via netpoller until tcpConn is writable (or reports
+// an error/hangup so splice observes it) without holding kTLS txMu.
+// A short SetWriteDeadline on tc.ReadFrom is unsafe because Go's poll.Splice
+// destroys the pipe and drops unsent bytes when aborted mid-pump.
+func waitOuterWritable(tcpConn *gonet.TCPConn) error {
+	if tcpConn == nil {
+		return gonet.ErrClosed
+	}
+	raw, err := tcpConn.SyscallConn()
+	if err != nil {
+		return err
+	}
+	return waitOuterWritableRaw(raw)
+}
+
+func waitOuterWritableRaw(raw syscall.RawConn) error {
+	var opErr error
+	rawErr := raw.Write(func(fd uintptr) bool {
+		fds := [1]unix.PollFd{{
+			Fd:     int32(fd),
+			Events: unix.POLLOUT | unix.POLLERR | unix.POLLHUP | unix.POLLNVAL,
+		}}
+		for {
+			n, err := unix.Poll(fds[:], 0)
+			if goerrors.Is(err, unix.EINTR) {
+				continue
+			}
+			if err != nil {
+				opErr = err
+				return true
+			}
+			return n > 0 && fds[0].Revents != 0
+		}
+	})
+	if opErr != nil {
+		return opErr
+	}
+	return rawErr
+}
+
+func nextFallbackSpliceChunkMax(cur, written int64, elapsed time.Duration) int64 {
+	if elapsed > fallbackSpliceSlowThreshold {
+		return fallbackSpliceChunkMin
+	}
+	if elapsed < fallbackSpliceFastThreshold && written >= cur && cur < fallbackSpliceChunkMax {
+		return min(cur*2, fallbackSpliceChunkMax)
+	}
+	return cur
+}
+
 func tryCopyFallbackResponseKTLSSplice(ctx context.Context, backendConn, clientConn gonet.Conn, reader buf.Reader, writer buf.Writer, timer *signal.ActivityTimer) (bool, error) {
 	if fallbackSpliceDisabled() {
 		return false, nil
@@ -191,6 +251,14 @@ func tryCopyFallbackResponseKTLSSplice(ctx context.Context, backendConn, clientC
 	if !ok {
 		return false, nil
 	}
+	var dstRaw syscall.RawConn
+	if outerTCP := locker.TCPConn(); outerTCP != nil {
+		var err error
+		dstRaw, err = outerTCP.SyscallConn()
+		if err != nil {
+			return false, nil
+		}
+	}
 	if err := ctx.Err(); err != nil {
 		return true, err
 	}
@@ -202,6 +270,7 @@ func tryCopyFallbackResponseKTLSSplice(ctx context.Context, backendConn, clientC
 
 	statWriter, _ := writer.(*dispatcher.SizeStatWriter)
 	countedFlow := false
+	chunkMax := fallbackSpliceChunkMax
 	var totalWritten int64
 
 	for {
@@ -227,19 +296,29 @@ func tryCopyFallbackResponseKTLSSplice(ctx context.Context, backendConn, clientC
 		if eof {
 			return true, nil
 		}
+		if err := ctx.Err(); err != nil {
+			return true, err
+		}
+		if dstRaw != nil {
+			if err := waitOuterWritableRaw(dstRaw); err != nil {
+				return true, err
+			}
+			if err := ctx.Err(); err != nil {
+				return true, err
+			}
+		}
 		if !countedFlow {
 			countedFlow = true
 			fallbackKTLSSpliceFlows.Add(1)
 			errors.LogDebug(ctx, "CopyFallbackResponse kTLS splice")
 		}
 
-		budget := min(int64(avail), fallbackSpliceChunkMax)
-		if err := ctx.Err(); err != nil {
-			return true, err
-		}
+		budget := min(int64(avail), chunkMax)
+		start := time.Now()
 		n, werr := locker.WithTXLock(func(tc *gonet.TCPConn) (int64, error) {
 			return tc.ReadFrom(&io.LimitedReader{R: src, N: budget})
 		})
+		elapsed := time.Since(start)
 		if n > 0 {
 			totalWritten += n
 			if timer != nil {
@@ -264,5 +343,6 @@ func tryCopyFallbackResponseKTLSSplice(ctx context.Context, backendConn, clientC
 		if n == 0 {
 			return true, nil
 		}
+		chunkMax = nextFallbackSpliceChunkMax(chunkMax, n, elapsed)
 	}
 }

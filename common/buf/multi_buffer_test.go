@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/rand"
 	"io"
+	"math"
 	"os"
 	"strings"
 	"testing"
@@ -140,7 +141,19 @@ func TestMultiBufferReadAllLimitedToBytes(t *testing.T) {
 	}
 
 	if _, err := ReadAllLimitedToBytes(strings.NewReader(""), 0); err == nil {
-		t.Fatal("expected invalid max bytes error")
+		t.Fatal("expected invalid max bytes error for 0")
+	}
+
+	for _, bad := range []int64{-1, math.MinInt64, 64*1024*1024 + 1, math.MaxInt64} {
+		if _, err := ReadAllLimitedToBytes(strings.NewReader("abc"), bad); err == nil {
+			t.Fatalf("ReadAllLimitedToBytes(..., %d) error = nil, want invalid max bytes error", bad)
+		}
+	}
+
+	okData, err := ReadAllLimitedToBytes(strings.NewReader("ok"), 64*1024*1024)
+	common.Must(err)
+	if string(okData) != "ok" {
+		t.Fatalf("unexpected data at 64 MiB limit: %q", string(okData))
 	}
 }
 

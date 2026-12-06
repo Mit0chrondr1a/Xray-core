@@ -49,7 +49,7 @@ func TestCryptoRandIntn_ResultInRange(t *testing.T) {
 
 func TestCryptoRandIntn_ReturnTypeIsInt64(t *testing.T) {
 	// The return type must be int64 to match the contract expected by
-	// xtlsPaddingGoFallback (which casts to int32).
+	// XtlsPadding (which casts to int32).
 	var result int64 = cryptoRandIntn(256)
 	_ = result // compile-time type check
 }
@@ -92,15 +92,15 @@ func TestCryptoRandIntn_MaxUint32(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// xtlsPaddingGoFallback: edge case tests
+// XtlsPadding: edge case tests
 // ---------------------------------------------------------------------------
 
 func TestXtlsPaddingGoFallback_NilBuffer_CommandEnd(t *testing.T) {
 	uuid := []byte("0123456789ABCDEF")
 	testseed := []uint32{900, 500, 900, 256}
-	result := xtlsPaddingGoFallback(nil, CommandPaddingEnd, &uuid, false, context.Background(), testseed)
+	result := XtlsPadding(nil, CommandPaddingEnd, &uuid, false, context.Background(), testseed)
 	if result == nil {
-		t.Fatal("xtlsPaddingGoFallback returned nil for nil input buffer")
+		t.Fatal("XtlsPadding returned nil for nil input buffer")
 	}
 	// With nil buffer, contentLen=0. For longPadding=false, paddingLen = rand(256).
 	// The output should contain: 5 header bytes + 0 content bytes + paddingLen bytes.
@@ -110,7 +110,7 @@ func TestXtlsPaddingGoFallback_NilBuffer_CommandEnd(t *testing.T) {
 	}
 	// UUID was consumed (set to nil).
 	if uuid != nil {
-		t.Fatal("userUUID should be nil after xtlsPaddingGoFallback")
+		t.Fatal("userUUID should be nil after XtlsPadding")
 	}
 	// Verify header: command byte at offset 0 (after UUID was written)
 	// Since uuid was nil-check passed and written, header starts after UUID.
@@ -121,9 +121,9 @@ func TestXtlsPaddingGoFallback_NilUUID(t *testing.T) {
 	b := buf.New()
 	b.Write([]byte("test"))
 	testseed := []uint32{900, 500, 900, 256}
-	result := xtlsPaddingGoFallback(b, CommandPaddingEnd, nil, false, context.Background(), testseed)
+	result := XtlsPadding(b, CommandPaddingEnd, nil, false, context.Background(), testseed)
 	if result == nil {
-		t.Fatal("xtlsPaddingGoFallback returned nil with nil UUID pointer")
+		t.Fatal("XtlsPadding returned nil with nil UUID pointer")
 	}
 	// Without UUID, first 5 bytes should be the header.
 	if result.Len() < 5+4 { // 5 header + 4 content minimum
@@ -142,7 +142,7 @@ func TestXtlsPaddingGoFallback_LongPadding_ShortContent(t *testing.T) {
 	content := make([]byte, 10)
 	b.Write(content)
 	testseed := []uint32{900, 500, 900, 256}
-	result := xtlsPaddingGoFallback(b, CommandPaddingContinue, nil, true, context.Background(), testseed)
+	result := XtlsPadding(b, CommandPaddingContinue, nil, true, context.Background(), testseed)
 	if result == nil {
 		t.Fatal("returned nil")
 	}
@@ -164,7 +164,7 @@ func TestXtlsPaddingGoFallback_LongPadding_ContentAtThreshold(t *testing.T) {
 	content := make([]byte, 900)
 	b.Write(content)
 	testseed := []uint32{900, 500, 900, 256}
-	result := xtlsPaddingGoFallback(b, CommandPaddingEnd, nil, true, context.Background(), testseed)
+	result := XtlsPadding(b, CommandPaddingEnd, nil, true, context.Background(), testseed)
 	if result == nil {
 		t.Fatal("returned nil")
 	}
@@ -188,7 +188,7 @@ func TestXtlsPaddingGoFallback_PaddingCappedAtBufferLimit(t *testing.T) {
 	content := make([]byte, buf.Size-100) // 8092 bytes
 	b.Write(content)
 	testseed := []uint32{900, 500, 900, 256}
-	result := xtlsPaddingGoFallback(b, CommandPaddingEnd, nil, false, context.Background(), testseed)
+	result := XtlsPadding(b, CommandPaddingEnd, nil, false, context.Background(), testseed)
 	if result == nil {
 		t.Fatal("returned nil")
 	}
@@ -211,7 +211,7 @@ func TestXtlsPaddingGoFallback_HeaderEncoding(t *testing.T) {
 	b := buf.New()
 	b.Write(content)
 	testseed := []uint32{900, 500, 900, 256}
-	result := xtlsPaddingGoFallback(b, CommandPaddingDirect, nil, false, context.Background(), testseed)
+	result := XtlsPadding(b, CommandPaddingDirect, nil, false, context.Background(), testseed)
 	if result == nil {
 		t.Fatal("returned nil")
 	}
@@ -266,7 +266,7 @@ func TestXtlsPaddingGoFallback_RoundTrip_AllCommands(t *testing.T) {
 			uuidCopy := make([]byte, 16)
 			copy(uuidCopy, uuid)
 			testseed := []uint32{900, 500, 900, 256}
-			padded := xtlsPaddingGoFallback(b, tc.cmd, &uuidCopy, false, context.Background(), testseed)
+			padded := XtlsPadding(b, tc.cmd, &uuidCopy, false, context.Background(), testseed)
 			if padded == nil {
 				t.Fatal("padding returned nil")
 			}
@@ -289,7 +289,7 @@ func TestXtlsPaddingGoFallback_EmptyContent(t *testing.T) {
 	// Empty buffer (not nil) should still produce valid padded output.
 	b := buf.New() // 0 bytes written
 	testseed := []uint32{900, 500, 900, 256}
-	result := xtlsPaddingGoFallback(b, CommandPaddingEnd, nil, false, context.Background(), testseed)
+	result := XtlsPadding(b, CommandPaddingEnd, nil, false, context.Background(), testseed)
 	if result == nil {
 		t.Fatal("returned nil for empty buffer")
 	}
@@ -310,7 +310,7 @@ func TestXtlsPaddingGoFallback_ZeroSeed(t *testing.T) {
 	b := buf.New()
 	b.Write([]byte("data"))
 	testseed := []uint32{900, 500, 900, 0}
-	result := xtlsPaddingGoFallback(b, CommandPaddingEnd, nil, false, context.Background(), testseed)
+	result := XtlsPadding(b, CommandPaddingEnd, nil, false, context.Background(), testseed)
 	if result == nil {
 		t.Fatal("returned nil")
 	}
@@ -330,7 +330,7 @@ func TestXtlsPaddingGoFallback_ZeroSeed_LongPadding(t *testing.T) {
 	b := buf.New()
 	b.Write([]byte("data"))
 	testseed := []uint32{900, 0, 900, 256}
-	result := xtlsPaddingGoFallback(b, CommandPaddingContinue, nil, true, context.Background(), testseed)
+	result := XtlsPadding(b, CommandPaddingContinue, nil, true, context.Background(), testseed)
 	if result == nil {
 		t.Fatal("returned nil")
 	}

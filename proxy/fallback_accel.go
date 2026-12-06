@@ -14,9 +14,9 @@ import (
 )
 
 var (
-	copyRawConnIfExistFn       = CopyRawConnIfExist
+	copyRawConnIfExistFn         = CopyRawConnIfExist
 	fallbackRawHandoffEligibleFn = fallbackRawHandoffEligible
-	fallbackKTLSSpliceFlows    atomic.Uint64
+	fallbackKTLSSpliceFlows      atomic.Uint64
 )
 
 // FallbackKTLSSpliceFlows returns how many fallback response legs have entered
@@ -66,7 +66,7 @@ func copyFallbackUserspace(reader buf.Reader, writer buf.Writer, timer *signal.A
 
 func flushFallbackBufferedPrelude(reader buf.Reader, writer buf.Writer, timer *signal.ActivityTimer) error {
 	buffered, ok := reader.(*buf.BufferedReader)
-	if !ok || buffered.BufferedBytes() == 0 {
+	if !ok || buffered == nil || buffered.BufferedBytes() == 0 {
 		return nil
 	}
 	mb, err := buffered.ReadMultiBuffer()
@@ -84,12 +84,26 @@ func flushFallbackBufferedPrelude(reader buf.Reader, writer buf.Writer, timer *s
 // CopyFallbackRequest flushes any buffered classification prelude, then upgrades
 // the steady-state leg to the raw-copy pipeline when both sides are eligible.
 func CopyFallbackRequest(ctx context.Context, clientConn, backendConn gonet.Conn, reader buf.Reader, writer buf.Writer, timer *signal.ActivityTimer) error {
+	if writer == nil {
+		if backendConn == nil {
+			return errors.New("nil fallback request writer")
+		}
+		writer = buf.NewWriter(backendConn)
+	}
 	copyCtx, rawEligible := fallbackRawCopyContext(ctx, clientConn, backendConn)
 	if !rawEligible {
+		if reader == nil {
+			if clientConn == nil {
+				return errors.New("nil fallback request reader")
+			}
+			reader = buf.NewReader(clientConn)
+		}
 		return copyFallbackUserspace(reader, writer, timer)
 	}
-	if err := flushFallbackBufferedPrelude(reader, writer, timer); err != nil {
-		return err
+	if reader != nil {
+		if err := flushFallbackBufferedPrelude(reader, writer, timer); err != nil {
+			return err
+		}
 	}
 	return copyRawConnIfExistFn(copyCtx, clientConn, backendConn, writer, timer, nil)
 }
@@ -116,6 +130,11 @@ func CopyFallbackResponse(ctx context.Context, backendConn, clientConn gonet.Con
 			reader = buf.NewReader(backendConn)
 		}
 		return copyFallbackUserspace(reader, writer, timer)
+	}
+	if reader != nil {
+		if err := flushFallbackBufferedPrelude(reader, writer, timer); err != nil {
+			return err
+		}
 	}
 	return copyRawConnIfExistFn(copyCtx, backendConn, clientConn, writer, timer, nil)
 }

@@ -47,7 +47,7 @@ type atomicCounter struct {
 	v atomic.Int64
 }
 
-func (c *atomicCounter) Value() int64     { return c.v.Load() }
+func (c *atomicCounter) Value() int64      { return c.v.Load() }
 func (c *atomicCounter) Set(n int64) int64 { return c.v.Swap(n) }
 func (c *atomicCounter) Add(n int64) int64 { return c.v.Add(n) }
 
@@ -104,17 +104,27 @@ type fakeKTLSTXLocker struct {
 	lockCalls  atomic.Int64
 	maxChunk   atomic.Int64
 	totalBytes atomic.Int64
+	beforeLock func(call int64)
+	chunks     []int64
+}
+
+func (f *fakeKTLSTXLocker) TCPConn() *net.TCPConn {
+	return f.tcpConn
 }
 
 func (f *fakeKTLSTXLocker) WithTXLock(fn func(tcpConn *net.TCPConn) (int64, error)) (int64, error) {
 	f.txMu.Lock()
 	defer f.txMu.Unlock()
-	f.lockCalls.Add(1)
+	call := f.lockCalls.Add(1)
+	if f.beforeLock != nil {
+		f.beforeLock(call)
+	}
 	if fn == nil {
 		return 0, nil
 	}
 	n, err := fn(f.tcpConn)
 	if n > 0 {
+		f.chunks = append(f.chunks, n)
 		f.totalBytes.Add(n)
 		for {
 			cur := f.maxChunk.Load()
@@ -743,6 +753,26 @@ func TestCopyFallbackResponse_KTLSSplice_NilWriterAndMidStreamUnsupported(t *tes
 	})
 }
 
+func assertRealityKTLSSplice(t *testing.T, rc *reality.Conn, beforeFlows uint64) {
+	t.Helper()
+	if tls.KTLSSupported() {
+		if !rc.KTLSActive() {
+			t.Fatal("expected KTLSActive() == true on kTLS-capable kernel")
+		}
+		if delta := FallbackKTLSSpliceFlows() - beforeFlows; delta != 1 {
+			t.Fatalf("FallbackKTLSSpliceFlows delta = %d, want 1", delta)
+		}
+		return
+	}
+	if requireKTLSEnabled() {
+		t.Fatal("XRAY_REQUIRE_KTLS is set, but kernel kTLS is unavailable (tls.KTLSSupported() == false)")
+	}
+	if rc.KTLSActive() {
+		t.Fatal("expected KTLSActive() == false when kernel TLS module is absent")
+	}
+	t.Logf("userspace fallback verified (kernel tls.ko unavailable; set XRAY_REQUIRE_KTLS=1 on a kTLS-capable host to enforce kTLS)")
+}
+
 func requireKTLSEnabled() bool {
 	v := strings.TrimSpace(os.Getenv("XRAY_REQUIRE_KTLS"))
 	return v == "1" || strings.EqualFold(v, "true") || strings.EqualFold(v, "on")
@@ -938,22 +968,7 @@ func TestCopyFallbackResponse_RealityUDSFallback_E2E(t *testing.T) {
 	if !bytes.Equal(cliResp, respBody) {
 		t.Fatalf("client response len=%d, want=%d", len(cliResp), len(respBody))
 	}
-	if tls.KTLSSupported() {
-		if !rc.KTLSActive() {
-			t.Fatal("expected KTLSActive() == true on kTLS-capable kernel")
-		}
-		if delta := FallbackKTLSSpliceFlows() - beforeFlows; delta != 1 {
-			t.Fatalf("FallbackKTLSSpliceFlows delta = %d, want 1", delta)
-		}
-	} else {
-		if requireKTLSEnabled() {
-			t.Fatalf("XRAY_REQUIRE_KTLS is set, but kernel kTLS is unavailable (tls.KTLSSupported() == false)")
-		}
-		if rc.KTLSActive() {
-			t.Fatal("expected KTLSActive() == false when kernel TLS module is absent")
-		}
-		t.Logf("userspace fallback verified (kernel tls.ko unavailable; set XRAY_REQUIRE_KTLS=1 on a kTLS-capable host to enforce kTLS)")
-	}
+	assertRealityKTLSSplice(t, rc, beforeFlows)
 }
 
 func TestCopyFallbackResponse_RealityUDSFallback_BackendHalfClosePreservesUplink(t *testing.T) {
@@ -1047,6 +1062,7 @@ func TestCopyFallbackResponse_RealityUDSFallback_BackendHalfClosePreservesUplink
 			if err := rc.EnableKTLS(); err != nil {
 				t.Fatalf("rc.EnableKTLS: %v", err)
 			}
+			beforeFlows := FallbackKTLSSpliceFlows()
 
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
@@ -1087,6 +1103,477 @@ func TestCopyFallbackResponse_RealityUDSFallback_BackendHalfClosePreservesUplink
 					t.Fatalf("writeCounter = %d, want %d", writeCnt.Value(), wantWrite)
 				}
 			}
+			assertRealityKTLSSplice(t, rc, beforeFlows)
 		})
+	}
+}
+
+func fillTCPSendBuffer(t *testing.T, sender, receiver *net.TCPConn) int64 {
+	t.Helper()
+	_ = sender.SetWriteBuffer(4096)
+	_ = receiver.SetReadBuffer(4096)
+	chunk := bytes.Repeat([]byte("Z"), 16*1024)
+	var total int64
+	const maxFill = 64 * 1024 * 1024
+	for total < maxFill {
+		if err := sender.SetWriteDeadline(time.Now().Add(20 * time.Millisecond)); err != nil {
+			t.Fatalf("SetWriteDeadline: %v", err)
+		}
+		n, err := sender.Write(chunk)
+		total += int64(n)
+		if err != nil {
+			if goerrors.Is(err, os.ErrDeadlineExceeded) {
+				if cerr := sender.SetWriteDeadline(time.Time{}); cerr != nil {
+					t.Fatalf("clear SetWriteDeadline: %v", cerr)
+				}
+				return total
+			}
+			t.Fatalf("fillTCPSendBuffer write error: %v", err)
+		}
+	}
+	t.Fatalf("failed to fill TCP send buffer after writing %d bytes", total)
+	return 0
+}
+
+func TestWaitOuterWritable_FullSendBuf_Wakeups(t *testing.T) {
+	t.Run("nil_conn", func(t *testing.T) {
+		if err := waitOuterWritable(nil); !goerrors.Is(err, net.ErrClosed) {
+			t.Fatalf("waitOuterWritable(nil) = %v, want net.ErrClosed", err)
+		}
+	})
+
+	t.Run("wake_on_drain", func(t *testing.T) {
+		sender, receiver := mustTCPPair(t)
+		defer sender.Close()
+		defer receiver.Close()
+
+		filled := fillTCPSendBuffer(t, sender, receiver)
+		done := make(chan error, 1)
+		go func() {
+			done <- waitOuterWritable(sender)
+		}()
+
+		select {
+		case err := <-done:
+			t.Fatalf("waitOuterWritable returned early with full SO_SNDBUF: %v", err)
+		case <-time.After(40 * time.Millisecond):
+		}
+
+		drainDone := make(chan error, 1)
+		go func() {
+			_, err := io.CopyN(io.Discard, receiver, filled)
+			drainDone <- err
+		}()
+
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("waitOuterWritable error after drain = %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("waitOuterWritable did not wake after receiver drained buffer")
+		}
+		if err := <-drainDone; err != nil {
+			t.Fatalf("drain error = %v", err)
+		}
+	})
+
+	t.Run("wake_on_deadline", func(t *testing.T) {
+		sender, receiver := mustTCPPair(t)
+		defer sender.Close()
+		defer receiver.Close()
+
+		fillTCPSendBuffer(t, sender, receiver)
+		done := make(chan error, 1)
+		go func() {
+			done <- waitOuterWritable(sender)
+		}()
+
+		select {
+		case err := <-done:
+			t.Fatalf("waitOuterWritable returned early before deadline: %v", err)
+		case <-time.After(30 * time.Millisecond):
+		}
+
+		if err := sender.SetWriteDeadline(time.Now().Add(20 * time.Millisecond)); err != nil {
+			t.Fatalf("SetWriteDeadline: %v", err)
+		}
+		select {
+		case err := <-done:
+			if !goerrors.Is(err, os.ErrDeadlineExceeded) {
+				t.Fatalf("waitOuterWritable err = %v, want os.ErrDeadlineExceeded", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("waitOuterWritable did not wake on write deadline")
+		}
+	})
+
+	t.Run("wake_on_close", func(t *testing.T) {
+		sender, receiver := mustTCPPair(t)
+		defer sender.Close()
+		defer receiver.Close()
+
+		fillTCPSendBuffer(t, sender, receiver)
+		done := make(chan error, 1)
+		go func() {
+			done <- waitOuterWritable(sender)
+		}()
+
+		select {
+		case err := <-done:
+			t.Fatalf("waitOuterWritable returned early before Close: %v", err)
+		case <-time.After(30 * time.Millisecond):
+		}
+
+		_ = sender.Close()
+		select {
+		case err := <-done:
+			if !goerrors.Is(err, net.ErrClosed) {
+				t.Fatalf("waitOuterWritable err = %v, want net.ErrClosed", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("waitOuterWritable did not wake on Close")
+		}
+	})
+
+	t.Run("copy_parks_without_holding_txmu", func(t *testing.T) {
+		oldExtract := extractKTLSTXStateFn
+		t.Cleanup(func() { extractKTLSTXStateFn = oldExtract })
+
+		uCli, uSrv := mustUnixStreamPair(t)
+		cliConn, cliPeer := mustTCPPair(t)
+		defer cliConn.Close()
+		defer cliPeer.Close()
+
+		filled := fillTCPSendBuffer(t, cliConn, cliPeer)
+		fake := &fakeKTLSTXLocker{Conn: cliConn, tcpConn: cliConn}
+		extractKTLSTXStateFn = func(net.Conn) (ktlsTXLocker, stats.Counter) {
+			return fake, nil
+		}
+
+		payload := bytes.Repeat([]byte("P"), 4096)
+		if _, err := uCli.Write(payload); err != nil {
+			t.Fatalf("uCli.Write: %v", err)
+		}
+
+		ctx := session.ContextWithInbound(context.Background(), &session.Inbound{CanSpliceCopy: 2})
+		copyDone := make(chan error, 1)
+		go func() {
+			copyDone <- CopyFallbackResponse(ctx, uSrv, fake, nil, buf.NewWriter(fake), nil)
+		}()
+
+		time.Sleep(40 * time.Millisecond)
+		if !fake.txMu.TryLock() {
+			t.Fatal("txMu was held while outer TCP SO_SNDBUF was full")
+		}
+		fake.txMu.Unlock()
+		if got := fake.lockCalls.Load(); got != 0 {
+			t.Fatalf("lockCalls = %d while outer SO_SNDBUF full, want 0", got)
+		}
+
+		_ = uCli.CloseWrite()
+		if _, err := io.CopyN(io.Discard, cliPeer, filled); err != nil {
+			t.Fatalf("drain filled bytes: %v", err)
+		}
+		got := make([]byte, len(payload))
+		if _, err := io.ReadFull(cliPeer, got); err != nil {
+			t.Fatalf("ReadFull spliced payload: %v", err)
+		}
+		if !bytes.Equal(got, payload) {
+			t.Fatal("spliced payload mismatch after backpressure drain")
+		}
+		select {
+		case err := <-copyDone:
+			if err != nil {
+				t.Fatalf("CopyFallbackResponse error = %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("CopyFallbackResponse did not finish after drain")
+		}
+	})
+}
+
+func TestFallbackSpliceAdaptiveChunkMax(t *testing.T) {
+	cases := []struct {
+		name    string
+		cur     int64
+		written int64
+		elapsed time.Duration
+		want    int64
+	}{
+		{name: "slow_64k_drops_to_16k", cur: 64 * 1024, written: 1024, elapsed: 251 * time.Millisecond, want: 16 * 1024},
+		{name: "slow_32k_drops_to_16k", cur: 32 * 1024, written: 32 * 1024, elapsed: 300 * time.Millisecond, want: 16 * 1024},
+		{name: "exact_slow_boundary_stays", cur: 64 * 1024, written: 64 * 1024, elapsed: 250 * time.Millisecond, want: 64 * 1024},
+		{name: "moderate_16k_stays", cur: 16 * 1024, written: 16 * 1024, elapsed: 64 * time.Millisecond, want: 16 * 1024},
+		{name: "fast_partial_16k_stays", cur: 16 * 1024, written: 16*1024 - 1, elapsed: 10 * time.Millisecond, want: 16 * 1024},
+		{name: "fast_full_16k_steps_to_32k", cur: 16 * 1024, written: 16 * 1024, elapsed: 10 * time.Millisecond, want: 32 * 1024},
+		{name: "fast_full_32k_steps_to_64k", cur: 32 * 1024, written: 32 * 1024, elapsed: 10 * time.Millisecond, want: 64 * 1024},
+		{name: "fast_full_64k_caps_at_64k", cur: 64 * 1024, written: 64 * 1024, elapsed: 10 * time.Millisecond, want: 64 * 1024},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := nextFallbackSpliceChunkMax(tc.cur, tc.written, tc.elapsed); got != tc.want {
+				t.Fatalf("nextFallbackSpliceChunkMax(%d, %d, %v) = %d, want %d", tc.cur, tc.written, tc.elapsed, got, tc.want)
+			}
+		})
+	}
+
+	t.Run("loop_downshift_and_upshift", func(t *testing.T) {
+		oldExtract := extractKTLSTXStateFn
+		t.Cleanup(func() { extractKTLSTXStateFn = oldExtract })
+
+		uCli, uSrv := mustUnixStreamPair(t)
+		_ = uCli.SetWriteBuffer(512 * 1024)
+		_ = uSrv.SetReadBuffer(512 * 1024)
+
+		cliConn, cliPeer := mustTCPPair(t)
+		defer cliConn.Close()
+		defer cliPeer.Close()
+
+		fake := &fakeKTLSTXLocker{
+			Conn:    cliConn,
+			tcpConn: cliConn,
+			beforeLock: func(call int64) {
+				if call == 1 {
+					time.Sleep(fallbackSpliceSlowThreshold + 20*time.Millisecond)
+				}
+			},
+		}
+		extractKTLSTXStateFn = func(net.Conn) (ktlsTXLocker, stats.Counter) {
+			return fake, nil
+		}
+
+		wantChunks := []int64{64 * 1024, 16 * 1024, 32 * 1024, 64 * 1024}
+		totalSize := 64*1024 + 16*1024 + 32*1024 + 64*1024
+		payload := make([]byte, totalSize)
+		for i := range payload {
+			payload[i] = byte(i*17 + 3)
+		}
+
+		writeErrCh := make(chan error, 1)
+		go func() {
+			_, err := uCli.Write(payload)
+			_ = uCli.CloseWrite()
+			writeErrCh <- err
+		}()
+
+		raw, err := uSrv.SyscallConn()
+		if err != nil {
+			t.Fatalf("SyscallConn: %v", err)
+		}
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			var avail int
+			_ = raw.Control(func(fd uintptr) {
+				avail, _ = unix.IoctlGetInt(int(fd), unix.TIOCINQ)
+			})
+			if avail >= totalSize {
+				break
+			}
+			time.Sleep(time.Millisecond)
+		}
+
+		got := make([]byte, totalSize)
+		readErrCh := make(chan error, 1)
+		go func() {
+			_, rerr := io.ReadFull(cliPeer, got)
+			readErrCh <- rerr
+		}()
+
+		ctx := session.ContextWithInbound(context.Background(), &session.Inbound{CanSpliceCopy: 2})
+		if err := CopyFallbackResponse(ctx, uSrv, fake, nil, buf.NewWriter(fake), nil); err != nil {
+			t.Fatalf("CopyFallbackResponse error = %v", err)
+		}
+		if err := <-writeErrCh; err != nil {
+			t.Fatalf("write error = %v", err)
+		}
+		if err := <-readErrCh; err != nil {
+			t.Fatalf("read error = %v", err)
+		}
+		if !bytes.Equal(got, payload) {
+			t.Fatal("payload mismatch")
+		}
+		fake.txMu.Lock()
+		gotChunks := append([]int64(nil), fake.chunks...)
+		fake.txMu.Unlock()
+		if len(gotChunks) < 4 {
+			t.Fatalf("chunks = %v, want at least 4 chunks starting with downshift/upshift %v", gotChunks, wantChunks)
+		}
+		if gotChunks[0] != 64*1024 || gotChunks[1] != 16*1024 || gotChunks[2] != 32*1024 || gotChunks[3] != 64*1024 {
+			t.Fatalf("chunks = %v, want %v", gotChunks, wantChunks)
+		}
+	})
+}
+
+func TestWaitBackendReadable_CloseDeadlineRST(t *testing.T) {
+	t.Run("close_wakeup", func(t *testing.T) {
+		uCli, uSrv := mustUnixStreamPair(t)
+		defer uCli.Close()
+		raw, err := uSrv.SyscallConn()
+		if err != nil {
+			t.Fatalf("SyscallConn: %v", err)
+		}
+		errCh := make(chan error, 1)
+		go func() {
+			_, _, _, rerr := waitBackendReadable(raw)
+			errCh <- rerr
+		}()
+		select {
+		case rerr := <-errCh:
+			t.Fatalf("returned early before Close: %v", rerr)
+		case <-time.After(30 * time.Millisecond):
+		}
+		_ = uSrv.Close()
+		select {
+		case rerr := <-errCh:
+			if !goerrors.Is(rerr, net.ErrClosed) {
+				t.Fatalf("err = %v, want net.ErrClosed", rerr)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("waitBackendReadable did not wake on Close")
+		}
+	})
+
+	t.Run("deadline_wakeup", func(t *testing.T) {
+		uCli, uSrv := mustUnixStreamPair(t)
+		defer uCli.Close()
+		raw, err := uSrv.SyscallConn()
+		if err != nil {
+			t.Fatalf("SyscallConn: %v", err)
+		}
+		errCh := make(chan error, 1)
+		go func() {
+			_, _, _, rerr := waitBackendReadable(raw)
+			errCh <- rerr
+		}()
+		select {
+		case rerr := <-errCh:
+			t.Fatalf("returned early before deadline: %v", rerr)
+		case <-time.After(30 * time.Millisecond):
+		}
+		if err := uSrv.SetReadDeadline(time.Now().Add(20 * time.Millisecond)); err != nil {
+			t.Fatalf("SetReadDeadline: %v", err)
+		}
+		select {
+		case rerr := <-errCh:
+			if !goerrors.Is(rerr, os.ErrDeadlineExceeded) {
+				t.Fatalf("err = %v, want os.ErrDeadlineExceeded", rerr)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("waitBackendReadable did not wake on read deadline")
+		}
+	})
+
+	t.Run("tcp_rst", func(t *testing.T) {
+		peer, srv := mustTCPPair(t)
+		defer srv.Close()
+		raw, err := srv.SyscallConn()
+		if err != nil {
+			t.Fatalf("SyscallConn: %v", err)
+		}
+		type res struct {
+			eof bool
+			err error
+		}
+		resCh := make(chan res, 1)
+		go func() {
+			_, eof, _, rerr := waitBackendReadable(raw)
+			resCh <- res{eof: eof, err: rerr}
+		}()
+		select {
+		case r := <-resCh:
+			t.Fatalf("returned early before RST: %+v", r)
+		case <-time.After(30 * time.Millisecond):
+		}
+		if err := peer.SetLinger(0); err != nil {
+			t.Fatalf("SetLinger(0): %v", err)
+		}
+		_ = peer.Close()
+		select {
+		case r := <-resCh:
+			if r.eof || !goerrors.Is(r.err, unix.ECONNRESET) {
+				t.Fatalf("got (eof=%v, err=%v), want (false, ECONNRESET)", r.eof, r.err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("waitBackendReadable did not wake on TCP RST")
+		}
+	})
+}
+
+type partialErrTXLocker struct {
+	net.Conn
+	tcpConn *net.TCPConn
+	n       int64
+	err     error
+	calls   atomic.Int64
+}
+
+func (l *partialErrTXLocker) TCPConn() *net.TCPConn { return l.tcpConn }
+
+func (l *partialErrTXLocker) WithTXLock(fn func(tcpConn *net.TCPConn) (int64, error)) (int64, error) {
+	l.calls.Add(1)
+	return l.n, l.err
+}
+
+type failOnWriteMultiBuffer struct {
+	calls atomic.Int64
+}
+
+func (w *failOnWriteMultiBuffer) WriteMultiBuffer(mb buf.MultiBuffer) error {
+	w.calls.Add(1)
+	buf.ReleaseMulti(mb)
+	return goerrors.New("unexpected userspace fallback write")
+}
+
+func TestCopyFallbackResponse_KTLSSplice_PartialWriteErrorNoFallback(t *testing.T) {
+	oldExtract := extractKTLSTXStateFn
+	t.Cleanup(func() { extractKTLSTXStateFn = oldExtract })
+
+	uCli, uSrv := mustUnixStreamPair(t)
+	cliConn, cliPeer := mustTCPPair(t)
+	defer cliConn.Close()
+	defer cliPeer.Close()
+
+	sentinel := goerrors.New("injected partial splice error")
+	const partialN int64 = 1234
+	locker := &partialErrTXLocker{Conn: cliConn, tcpConn: cliConn, n: partialN, err: sentinel}
+	extractKTLSTXStateFn = func(c net.Conn) (ktlsTXLocker, stats.Counter) {
+		if sc, ok := c.(*stat.CounterConnection); ok && sc != nil {
+			return locker, sc.WriteCounter
+		}
+		return locker, nil
+	}
+
+	rc := &atomicCounter{}
+	wc := &atomicCounter{}
+	sc := &atomicCounter{}
+	fallbackWriter := &failOnWriteMultiBuffer{}
+	wrappedBackend := &stat.CounterConnection{Connection: uSrv, ReadCounter: rc}
+	wrappedClient := &stat.CounterConnection{Connection: locker, WriteCounter: wc}
+	statWriter := &dispatcher.SizeStatWriter{Writer: fallbackWriter, Counter: sc}
+
+	if _, err := uCli.Write(bytes.Repeat([]byte("X"), 8192)); err != nil {
+		t.Fatalf("uCli.Write: %v", err)
+	}
+	_ = uCli.CloseWrite()
+
+	timerCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	timer := signal.CancelAfterInactivity(timerCtx, cancel, 5*time.Second)
+	defer timer.SetTimeout(0)
+
+	ctx := session.ContextWithInbound(timerCtx, &session.Inbound{CanSpliceCopy: 2})
+	err := CopyFallbackResponse(ctx, wrappedBackend, wrappedClient, nil, statWriter, timer)
+	if !goerrors.Is(err, sentinel) {
+		t.Fatalf("err = %v, want %v", err, sentinel)
+	}
+	if rc.Value() != partialN || wc.Value() != partialN || sc.Value() != partialN {
+		t.Fatalf("counters = (rc=%d, wc=%d, sc=%d), want all %d", rc.Value(), wc.Value(), sc.Value(), partialN)
+	}
+	if fallbackWriter.calls.Load() != 0 {
+		t.Fatalf("userspace fallback writer called %d times, want 0", fallbackWriter.calls.Load())
+	}
+	if locker.calls.Load() != 1 {
+		t.Fatalf("WithTXLock calls = %d, want 1", locker.calls.Load())
 	}
 }

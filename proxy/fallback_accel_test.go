@@ -56,6 +56,127 @@ func TestCopyFallbackRequestFlushesPreludeBeforeRawHandoff(t *testing.T) {
 	}
 }
 
+func TestCopyFallbackResponseFlushesPreludeBeforeRawHandoff(t *testing.T) {
+	t.Run("hook_order", func(t *testing.T) {
+		oldCopyRaw := copyRawConnIfExistFn
+		oldEligible := fallbackRawHandoffEligibleFn
+		t.Cleanup(func() {
+			copyRawConnIfExistFn = oldCopyRaw
+			fallbackRawHandoffEligibleFn = oldEligible
+		})
+
+		fallbackRawHandoffEligibleFn = func(net.Conn) bool { return true }
+
+		var written bytes.Buffer
+		copyRawConnIfExistFn = func(ctx context.Context, readerConn, writerConn net.Conn, writer buf.Writer, timer *signal.ActivityTimer, inTimer *signal.ActivityTimer) error {
+			if got := written.String(); got != "RESP-HEAD" {
+				t.Fatalf("buffered prelude = %q, want %q before raw handoff", got, "RESP-HEAD")
+			}
+			return nil
+		}
+
+		reader := &buf.BufferedReader{
+			Reader: &buf.SingleReader{Reader: strings.NewReader("tail")},
+			Buffer: buf.MultiBuffer{buf.FromBytes([]byte("RESP-HEAD"))},
+		}
+		ctx := session.ContextWithInbound(context.Background(), &session.Inbound{CanSpliceCopy: 1})
+		if err := CopyFallbackResponse(ctx, testEOFConn{}, testEOFConn{}, reader, buf.NewWriter(&written), nil); err != nil {
+			t.Fatalf("CopyFallbackResponse() error = %v", err)
+		}
+		if got := reader.BufferedBytes(); got != 0 {
+			t.Fatalf("BufferedBytes = %d, want 0 after prelude flush", got)
+		}
+	})
+
+	t.Run("tcp_e2e_order", func(t *testing.T) {
+		backendSrc, backendConn := mustTCPPair(t)
+		defer backendSrc.Close()
+		defer backendConn.Close()
+
+		clientConn, clientDst := mustTCPPair(t)
+		defer clientConn.Close()
+		defer clientDst.Close()
+
+		go func() {
+			_, _ = backendSrc.Write([]byte("BODY-TAIL"))
+			_ = backendSrc.Close()
+		}()
+
+		reader := &buf.BufferedReader{
+			Reader: buf.NewReader(backendConn),
+			Buffer: buf.MultiBuffer{buf.FromBytes([]byte("PRELUDE-"))},
+		}
+		ctx := session.ContextWithInbound(context.Background(), &session.Inbound{CanSpliceCopy: 1})
+		if err := CopyFallbackResponse(ctx, backendConn, clientConn, reader, buf.NewWriter(clientConn), nil); err != nil {
+			t.Fatalf("CopyFallbackResponse() error = %v", err)
+		}
+		_ = clientConn.Close()
+
+		got, err := io.ReadAll(clientDst)
+		if err != nil {
+			t.Fatalf("ReadAll() error = %v", err)
+		}
+		if string(got) != "PRELUDE-BODY-TAIL" {
+			t.Fatalf("payload = %q, want %q", string(got), "PRELUDE-BODY-TAIL")
+		}
+	})
+}
+
+func TestCopyFallbackNilGuards(t *testing.T) {
+	ctx := session.ContextWithInbound(context.Background(), &session.Inbound{CanSpliceCopy: 3})
+
+	if err := CopyFallbackResponse(ctx, nil, nil, nil, nil, nil); err == nil {
+		t.Fatal("CopyFallbackResponse(nil, nil, nil, nil) expected error")
+	}
+	if err := CopyFallbackResponse(ctx, nil, testEOFConn{}, nil, buf.Discard, nil); err == nil {
+		t.Fatal("CopyFallbackResponse with nil reader and nil backendConn expected error")
+	}
+
+	if err := CopyFallbackRequest(ctx, nil, nil, nil, nil, nil); err == nil {
+		t.Fatal("CopyFallbackRequest(nil, nil, nil, nil) expected error")
+	}
+	if err := CopyFallbackRequest(ctx, testEOFConn{}, nil, &buf.SingleReader{Reader: strings.NewReader("")}, nil, nil); err == nil {
+		t.Fatal("CopyFallbackRequest with nil writer and nil backendConn expected error")
+	}
+	if err := CopyFallbackRequest(ctx, nil, testEOFConn{}, nil, buf.Discard, nil); err == nil {
+		t.Fatal("CopyFallbackRequest with nil reader and nil clientConn expected error")
+	}
+
+	t.Run("request_synthesizes_nil_reader_and_writer", func(t *testing.T) {
+		cliPeer, cliConn := net.Pipe()
+		defer cliPeer.Close()
+		defer cliConn.Close()
+		beConn, bePeer := net.Pipe()
+		defer beConn.Close()
+		defer bePeer.Close()
+
+		go func() {
+			_, _ = cliPeer.Write([]byte("req-payload"))
+			_ = cliPeer.Close()
+		}()
+		gotCh := make(chan []byte, 1)
+		go func() {
+			b, _ := io.ReadAll(bePeer)
+			gotCh <- b
+		}()
+
+		if err := CopyFallbackRequest(ctx, cliConn, beConn, nil, nil, nil); err != nil {
+			t.Fatalf("CopyFallbackRequest() error = %v", err)
+		}
+		_ = beConn.Close()
+		if got := string(<-gotCh); got != "req-payload" {
+			t.Fatalf("got = %q, want %q", got, "req-payload")
+		}
+	})
+
+	t.Run("typed_nil_buffered_reader_safe", func(t *testing.T) {
+		var nilBR *buf.BufferedReader
+		if err := flushFallbackBufferedPrelude(nilBR, buf.Discard, nil); err != nil {
+			t.Fatalf("flushFallbackBufferedPrelude(nilBR) = %v, want nil", err)
+		}
+	})
+}
+
 func TestCopyFallbackResponseForcedUserspacePreservesPayload(t *testing.T) {
 	oldCopyRaw := copyRawConnIfExistFn
 	oldEligible := fallbackRawHandoffEligibleFn

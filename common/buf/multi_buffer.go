@@ -24,9 +24,10 @@ func ReadAllToBytes(reader io.Reader) ([]byte, error) {
 }
 
 // ReadAllLimitedToBytes reads content from reader with an upper size bound.
-// It returns an error once the payload exceeds maxBytes.
+// maxBytes must be in (0, 64 MiB] (capped by ReadFrom's maxReadFromBytes limit).
+// It returns an error if maxBytes is out of range or the payload exceeds maxBytes.
 func ReadAllLimitedToBytes(reader io.Reader, maxBytes int64) ([]byte, error) {
-	if maxBytes <= 0 {
+	if maxBytes <= 0 || maxBytes > maxReadFromBytes {
 		return nil, errors.New("invalid max bytes: ", maxBytes)
 	}
 

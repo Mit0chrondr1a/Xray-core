@@ -42,22 +42,25 @@ func CountSize(sc *SizeCounter) CopyOption {
 	}
 }
 
+func noopCopyOption(*copyHandler) {}
+
 // AddToStatCounter a CopyOption add to stat counter.
 // Updates are batched to reduce atomic operations on the counter.
 func AddToStatCounter(sc stats.Counter) CopyOption {
+	if sc == nil {
+		return noopCopyOption
+	}
 	return func(handler *copyHandler) {
 		var accumulated int64
 		handler.onData = append(handler.onData, func(b MultiBuffer) {
 			accumulated += int64(b.Len())
 			if accumulated >= 65536 { // Flush every 64KB
-				if sc != nil {
-					sc.Add(accumulated)
-				}
+				sc.Add(accumulated)
 				accumulated = 0
 			}
 		})
 		handler.onExit = append(handler.onExit, func() {
-			if sc != nil && accumulated > 0 {
+			if accumulated > 0 {
 				sc.Add(accumulated)
 			}
 		})

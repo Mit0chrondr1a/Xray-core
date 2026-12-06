@@ -300,6 +300,54 @@ func TestXtlsFilterTlsNilBuffer(t *testing.T) {
 	XtlsFilterTls(buf.MultiBuffer{nil}, ts, context.Background())
 }
 
+func TestXtlsFilterTlsServerHelloMalformedSessionIDLen(t *testing.T) {
+	makeServerHello := func(sessionIDLen byte) []byte {
+		data := make([]byte, 90)
+		data[0] = 0x16
+		data[1] = 0x03
+		data[2] = 0x03
+		data[3] = 0x00
+		data[4] = byte(len(data) - 5)
+		data[5] = 0x02
+		data[43] = sessionIDLen
+		// Place a valid TLS 1.3 cipher at offset 43+32+1..43+32+3 (76..78) to catch clamping.
+		data[76] = 0x13
+		data[77] = 0x01
+		copy(data[80:], Tls13SupportedVersions)
+		return data
+	}
+
+	for _, tc := range []struct {
+		name         string
+		sessionIDLen byte
+		wantCipher   uint16
+		wantEnable   bool
+	}{
+		{name: "valid_max_32", sessionIDLen: 32, wantCipher: 0x1301, wantEnable: true},
+		{name: "malformed_33", sessionIDLen: 33, wantCipher: 0, wantEnable: false},
+		{name: "malformed_255", sessionIDLen: 255, wantCipher: 0, wantEnable: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := buf.New()
+			b.Write(makeServerHello(tc.sessionIDLen))
+			mb := buf.MultiBuffer{b}
+			defer buf.ReleaseMulti(mb)
+
+			ts := NewTrafficState(nil)
+			XtlsFilterTls(mb, ts, context.Background())
+			if !ts.IsTLS || !ts.IsTLS12orAbove {
+				t.Fatalf("expected IsTLS=true and IsTLS12orAbove=true, got (%v, %v)", ts.IsTLS, ts.IsTLS12orAbove)
+			}
+			if ts.Cipher != tc.wantCipher {
+				t.Fatalf("Cipher = 0x%04x, want 0x%04x", ts.Cipher, tc.wantCipher)
+			}
+			if ts.EnableXtls != tc.wantEnable {
+				t.Fatalf("EnableXtls = %v, want %v", ts.EnableXtls, tc.wantEnable)
+			}
+		})
+	}
+}
+
 // --- UnwrapRawConn ---
 
 func TestUnwrapRawConnNil(t *testing.T) {
@@ -317,16 +365,16 @@ func TestUnwrapRawConnNil(t *testing.T) {
 
 func TestUnwrapRawConnTypedNilAndZeroValueSafety(t *testing.T) {
 	var (
-		nilReality     *reality.Conn
-		nilRealityU    *reality.UConn
-		nilTLS         *tls.Conn
-		nilTLSU        *tls.UConn
-		nilStat        *stat.CounterConnection
-		nilProxyProto  *proxyproto.Conn
-		zeroReality    = &reality.Conn{}
-		zeroRealityU   = &reality.UConn{}
-		zeroTLS        = &tls.Conn{}
-		zeroTLSU       = &tls.UConn{}
+		nilReality    *reality.Conn
+		nilRealityU   *reality.UConn
+		nilTLS        *tls.Conn
+		nilTLSU       *tls.UConn
+		nilStat       *stat.CounterConnection
+		nilProxyProto *proxyproto.Conn
+		zeroReality   = &reality.Conn{}
+		zeroRealityU  = &reality.UConn{}
+		zeroTLS       = &tls.Conn{}
+		zeroTLSU      = &tls.UConn{}
 	)
 
 	cases := []struct {
@@ -357,24 +405,102 @@ func TestUnwrapRawConnTypedNilAndZeroValueSafety(t *testing.T) {
 	}
 }
 
+type fakeKeyCaptureConn struct {
+	net.Conn
+	cleared int
+}
+
+func (c *fakeKeyCaptureConn) ClearKeyCapture() {
+	c.cleared++
+}
+
 func TestDisableRealityRecordCapSafety(t *testing.T) {
 	var (
 		nilReality *reality.Conn
+		nilTLS     *tls.Conn
 		nilStat    *stat.CounterConnection
+		nilKC      *fakeKeyCaptureConn
 	)
 	DisableRealityRecordCap(nil)
 	DisableRealityRecordCap(nilReality)
+	DisableRealityRecordCap(nilTLS)
 	DisableRealityRecordCap(nilStat)
+	DisableRealityRecordCap(nilKC)
 	DisableRealityRecordCap(&stat.CounterConnection{Connection: nilReality})
+	DisableRealityRecordCap(&stat.CounterConnection{Connection: nilTLS})
+	DisableRealityRecordCap(&stat.CounterConnection{Connection: nilKC})
 	DisableRealityRecordCap(&stat.CounterConnection{Connection: &reality.Conn{}})
+	DisableRealityRecordCap(&stat.CounterConnection{Connection: &tls.Conn{}})
 	DisableRealityRecordCap(testEOFConn{})
+
+	kc := &fakeKeyCaptureConn{Conn: testEOFConn{}}
+	DisableRealityRecordCap(kc)
+	if kc.cleared != 1 {
+		t.Fatalf("ClearKeyCapture calls = %d, want 1", kc.cleared)
+	}
+	DisableRealityRecordCap(&stat.CounterConnection{Connection: kc})
+	if kc.cleared != 2 {
+		t.Fatalf("ClearKeyCapture calls after CounterConnection unwrap = %d, want 2", kc.cleared)
+	}
+}
+
+func TestCopyRawConnIfExistTypedNilAndNilStatCounter(t *testing.T) {
+	t.Run("typed_nil_tcp_writer_falls_back_to_readv", func(t *testing.T) {
+		var nilTCP *net.TCPConn
+		var out bytes.Buffer
+		server, client := net.Pipe()
+		defer server.Close()
+		defer client.Close()
+		go func() {
+			_, _ = server.Write([]byte("readv-ok"))
+			_ = server.Close()
+		}()
+		ctx := session.ContextWithInbound(context.Background(), &session.Inbound{CanSpliceCopy: 1})
+		ctx = session.ContextWithOutbounds(ctx, []*session.Outbound{{CanSpliceCopy: 1}})
+		if err := CopyRawConnIfExist(ctx, client, nilTCP, buf.NewWriter(&out), nil, nil); err != nil {
+			t.Fatalf("CopyRawConnIfExist() error = %v", err)
+		}
+		if out.String() != "readv-ok" {
+			t.Fatalf("out = %q, want %q", out.String(), "readv-ok")
+		}
+	})
+
+	t.Run("nil_size_stat_writer_counter_does_not_panic", func(t *testing.T) {
+		srcPeer, srcConn := mustTCPPair(t)
+		defer srcPeer.Close()
+		defer srcConn.Close()
+		dstConn, dstPeer := mustTCPPair(t)
+		defer dstConn.Close()
+		defer dstPeer.Close()
+
+		const payload = "splice-nil-counter"
+		go func() {
+			_, _ = srcPeer.Write([]byte(payload))
+			_ = srcPeer.Close()
+		}()
+
+		ctx := session.ContextWithInbound(context.Background(), &session.Inbound{CanSpliceCopy: 1})
+		ctx = session.ContextWithOutbounds(ctx, []*session.Outbound{{CanSpliceCopy: 1}})
+		sw := &dispatcher.SizeStatWriter{Writer: buf.NewWriter(dstConn), Counter: nil}
+		if err := CopyRawConnIfExist(ctx, srcConn, dstConn, sw, nil, nil); err != nil {
+			t.Fatalf("CopyRawConnIfExist() error = %v", err)
+		}
+		_ = dstConn.Close()
+		got, err := io.ReadAll(dstPeer)
+		if err != nil {
+			t.Fatalf("ReadAll() error = %v", err)
+		}
+		if string(got) != payload {
+			t.Fatalf("got = %q, want %q", string(got), payload)
+		}
+	})
 }
 
 type unitTestCounter struct {
 	v atomic.Int64
 }
 
-func (c *unitTestCounter) Value() int64    { return c.v.Load() }
+func (c *unitTestCounter) Value() int64      { return c.v.Load() }
 func (c *unitTestCounter) Set(v int64) int64 { return c.v.Swap(v) }
 func (c *unitTestCounter) Add(v int64) int64 { return c.v.Add(v) }
 

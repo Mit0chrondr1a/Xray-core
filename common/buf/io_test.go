@@ -21,7 +21,7 @@ type mockStatCounter struct {
 	val atomic.Int64
 }
 
-func (c *mockStatCounter) Value() int64    { return c.val.Load() }
+func (c *mockStatCounter) Value() int64      { return c.val.Load() }
 func (c *mockStatCounter) Set(v int64) int64 { return c.val.Swap(v) }
 func (c *mockStatCounter) Add(v int64) int64 { return c.val.Add(v) }
 
@@ -52,6 +52,7 @@ func (c *mockBatchConn) Write(b []byte) (int, error) {
 	}
 	return c.writtenBuf.Write(b)
 }
+
 func (c *mockBatchConn) WriteMultiBuffer(mb MultiBuffer) error {
 	c.multiCalls++
 	c.releasedBuffers += len(mb)
@@ -516,5 +517,19 @@ func TestNewWriterHalfCloseBatchConn(t *testing.T) {
 				}
 			})
 		})
+	}
+}
+
+func TestNewWriterAndReaderTypedNilCounterConnection(t *testing.T) {
+	var nilStat *stat.CounterConnection
+
+	w := NewWriter(nilStat)
+	if _, ok := w.(*SequentialWriter); !ok {
+		t.Fatalf("NewWriter(typed-nil *CounterConnection) = %T, want *SequentialWriter", w)
+	}
+
+	r := NewReader(nilStat)
+	if _, ok := r.(*SingleReader); !ok {
+		t.Fatalf("NewReader(typed-nil *CounterConnection) = %T, want *SingleReader", r)
 	}
 }
