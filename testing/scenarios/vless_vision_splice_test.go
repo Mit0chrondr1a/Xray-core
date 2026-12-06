@@ -2,17 +2,25 @@ package scenarios
 
 import (
 	"bytes"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	gotls "crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
 	"fmt"
 	"io"
+	"math/big"
 	gonet "net"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 
+	goreality "github.com/xtls/reality"
 	"github.com/xtls/xray-core/app/log"
 	"github.com/xtls/xray-core/app/proxyman"
 	"github.com/xtls/xray-core/common"
@@ -293,19 +301,76 @@ func TestVlessXtlsVisionSplicesResponseOnGoTLSInbound(t *testing.T) {
 	runVisionSpliceScenario(t, serverStream, clientStream)
 }
 
+func startLocalRealityDestServer(t *testing.T, serverName string) string {
+	t.Helper()
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	common.Must(err)
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject: pkix.Name{
+			CommonName:   serverName,
+			Organization: []string{strings.Repeat("x", 512)},
+		},
+		DNSNames:    []string{serverName},
+		NotBefore:   time.Now().Add(-time.Hour),
+		NotAfter:    time.Now().Add(time.Hour),
+		KeyUsage:    x509.KeyUsageDigitalSignature,
+		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
+	common.Must(err)
+	pair := gotls.Certificate{Certificate: [][]byte{der}, PrivateKey: priv}
+
+	ln, err := gonet.Listen("tcp", "127.0.0.1:0")
+	common.Must(err)
+	destAddr := ln.Addr().String()
+	for _, alpnKey := range []string{"0", "1", "2"} {
+		k := destAddr + " " + serverName + " " + alpnKey
+		goreality.GlobalPostHandshakeRecordsLens.Store(k, []int{})
+		t.Cleanup(func() { goreality.GlobalPostHandshakeRecordsLens.Delete(k) })
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn gonet.Conn) {
+				defer conn.Close()
+				_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
+				tc := gotls.Server(conn, &gotls.Config{
+					Certificates:           []gotls.Certificate{pair},
+					MinVersion:             gotls.VersionTLS13,
+					MaxVersion:             gotls.VersionTLS13,
+					NextProtos:             []string{"h2", "http/1.1"},
+					SessionTicketsDisabled: true,
+				})
+				_ = tc.Handshake()
+				_, _ = io.Copy(io.Discard, tc)
+			}(c)
+		}
+	}()
+	return destAddr
+}
+
 func TestVlessXtlsVisionSplicesResponseOnGoRealityInbound(t *testing.T) {
 	privateKey, _ := base64.RawURLEncoding.DecodeString("aGSYystUbf59_9_6LKRxD27rmSW_-2_nyd9YG_Gwbks")
 	publicKey, _ := base64.RawURLEncoding.DecodeString("E59WjnvZcQMu7tR7_BgyhycuEdBS-CtKxfImRCdAvFM")
 	shortIds := [][]byte{make([]byte, 8)}
 	hex.Decode(shortIds[0], []byte("0123456789abcdef"))
 
+	const serverName = "reality.dest.test"
+	destAddr := startLocalRealityDestServer(t, serverName)
+
 	serverStream := &internet.StreamConfig{
 		ProtocolName: "tcp",
 		SecurityType: serial.GetMessageType(&reality.Config{}),
 		SecuritySettings: []*serial.TypedMessage{
 			serial.ToTypedMessage(&reality.Config{
-				Dest:        "www.google.com:443", // same external dest as TestVlessXtlsVisionReality
-				ServerNames: []string{"www.google.com"},
+				Dest:        destAddr,
+				ServerNames: []string{serverName},
 				PrivateKey:  privateKey,
 				ShortIds:    shortIds,
 				Type:        "tcp",
@@ -322,7 +387,7 @@ func TestVlessXtlsVisionSplicesResponseOnGoRealityInbound(t *testing.T) {
 		SecuritySettings: []*serial.TypedMessage{
 			serial.ToTypedMessage(&reality.Config{
 				Fingerprint: "chrome",
-				ServerName:  "www.google.com",
+				ServerName:  serverName,
 				PublicKey:   publicKey,
 				ShortId:     shortIds[0],
 				SpiderX:     "/",

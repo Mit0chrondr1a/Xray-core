@@ -13,6 +13,7 @@ import (
 	gotls "crypto/tls"
 	"crypto/x509"
 	"encoding/binary"
+	"flag"
 	"fmt"
 	"io"
 	gonet "net"
@@ -23,10 +24,10 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"testing"
 	"time"
 	"unsafe"
 
+	"github.com/pires/go-proxyproto"
 	utls "github.com/refraction-networking/utls"
 	"github.com/xtls/reality"
 	"github.com/xtls/xray-core/common/buf"
@@ -55,23 +56,30 @@ const tlsCloseTimeout = 250 * time.Millisecond
 
 // ktlsSupportedFn gates recordCapConn/KeyCapture wrapping on cached Linux kTLS
 // availability; tests may override it on hosts without tls.ko loaded.
-var ktlsSupportedFn = tls.KTLSSupportedCached
+var ktlsSupportedFn atomic.Pointer[func() bool]
+
+func isKTLSSupported() bool {
+	if fn := ktlsSupportedFn.Load(); fn != nil && *fn != nil {
+		return (*fn)()
+	}
+	return tls.KTLSSupportedCached()
+}
 
 // OverrideKTLSSupportedForTest temporarily overrides cached kernel kTLS
 // detection for cross-package tests on hosts without tls.ko loaded.
 // Panics if called outside `go test`.
 func OverrideKTLSSupportedForTest(fn func() bool) func() {
-	if !testing.Testing() {
+	if flag.Lookup("test.v") == nil {
 		panic("reality: OverrideKTLSSupportedForTest called outside test")
 	}
-	prev := ktlsSupportedFn
-	if fn == nil {
-		ktlsSupportedFn = tls.KTLSSupportedCached
-	} else {
-		ktlsSupportedFn = fn
+	var next *func() bool
+	if fn != nil {
+		f := fn
+		next = &f
 	}
+	prev := ktlsSupportedFn.Swap(next)
 	return func() {
-		ktlsSupportedFn = prev
+		ktlsSupportedFn.Store(prev)
 	}
 }
 
@@ -138,19 +146,50 @@ func (c *Conn) CloseWrite() error {
 		return gonet.ErrClosed
 	}
 	if c.suppressCloseNotify.Load() {
-		raw := c.Conn.NetConn()
-		if tc, ok := tls.UnwrapTCPConn(raw); ok {
-			return tc.CloseWrite()
-		}
-		if cw, ok := raw.(interface{ CloseWrite() error }); ok {
-			return cw.CloseWrite()
-		}
-		return nil
+		return closeWriteRaw(c.Conn.NetConn())
 	}
 	return c.Conn.CloseWrite()
 }
 
+func closeWriteRaw(raw gonet.Conn) error {
+	for range 8 {
+		if raw == nil {
+			return nil
+		}
+		switch conn := raw.(type) {
+		case *gonet.TCPConn:
+			if conn == nil {
+				return nil
+			}
+			return conn.CloseWrite()
+		case *recordCapConn:
+			if conn == nil {
+				return nil
+			}
+			return conn.CloseWrite()
+		case *proxyproto.Conn:
+			if conn == nil {
+				return nil
+			}
+			if tc, ok := conn.TCPConn(); ok && tc != nil {
+				return tc.CloseWrite()
+			}
+			raw = conn.Raw()
+		case interface{ CloseWrite() error }:
+			return conn.CloseWrite()
+		case interface{ UnwrapConn() gonet.Conn }:
+			raw = conn.UnwrapConn()
+		default:
+			return nil
+		}
+	}
+	return nil
+}
+
 func (c *Conn) SuppressCloseNotify() {
+	if c == nil {
+		return
+	}
 	c.suppressCloseNotify.Store(true)
 }
 
@@ -372,7 +411,7 @@ func (c *Conn) HandshakeAddress() net.Address {
 }
 
 func Server(c net.Conn, config *reality.Config) (net.Conn, error) {
-	if runtime.GOOS == "linux" && config != nil && !tls.KTLSDisabled() && ktlsSupportedFn() {
+	if runtime.GOOS == "linux" && config != nil && !tls.KTLSDisabled() && isKTLSSupported() {
 		if capConn := newRecordCapConn(c); capConn != nil {
 			capture := tls.NewKeyCapture(capConn.EnableCap)
 			capConn.onAutoDisable = capture.Clear
@@ -408,12 +447,21 @@ type UConn struct {
 }
 
 func (c *UConn) SuppressCloseNotify() {
+	if c == nil {
+		return
+	}
 	c.suppressCloseNotify.Store(true)
 }
 
 func (c *UConn) Close() error {
+	if c == nil || c.UConn == nil {
+		return nil
+	}
 	if c.suppressCloseNotify.Load() {
-		return c.NetConn().Close()
+		if raw := c.NetConn(); raw != nil {
+			return raw.Close()
+		}
+		return nil
 	}
 	return c.UConn.Close()
 }
@@ -540,12 +588,15 @@ func UClient(c net.Conn, config *Config, ctx context.Context, dest net.Destinati
 		if ecdhe == nil {
 			return nil, errors.New("Current fingerprint ", uConn.ClientHelloID.Client, uConn.ClientHelloID.Version, " does not support TLS 1.3, REALITY handshake cannot establish.")
 		}
-		if uConn.AuthKey, err = ecdhe.ECDH(publicKey); err != nil {
+		sharedKey, err := ecdhe.ECDH(publicKey)
+		if err != nil {
 			return nil, errors.New("REALITY: nil sharedKey").Base(err)
 		}
-		if uConn.AuthKey, err = hkdf.Key(sha256.New, uConn.AuthKey, hello.Random[:20], "REALITY", 32); err != nil {
+		defer clear(sharedKey)
+		if uConn.AuthKey, err = hkdf.Key(sha256.New, sharedKey, hello.Random[:20], "REALITY", 32); err != nil {
 			return nil, errors.New("REALITY: nil authKey").Base(err)
 		}
+		defer clear(uConn.AuthKey)
 		aead := crypto.NewAesGcm(uConn.AuthKey)
 		if config.Show {
 			errors.LogDebug(ctx, "REALITY localAddr: ", localAddr, "\tAuthKey derived\tAEAD: ", fmt.Sprintf("%T", aead))
@@ -556,10 +607,7 @@ func UClient(c net.Conn, config *Config, ctx context.Context, dest net.Destinati
 	if err := uConn.HandshakeContext(ctx); err != nil {
 		return nil, err
 	}
-	// Zero auth key — no longer needed after handshake verification
-	for i := range uConn.AuthKey {
-		uConn.AuthKey[i] = 0
-	}
+	clear(uConn.AuthKey)
 	uConn.AuthKey = nil
 	if config.Show {
 		errors.LogDebug(ctx, "REALITY localAddr: ", localAddr, "\tuConn.Verified: ", uConn.Verified)

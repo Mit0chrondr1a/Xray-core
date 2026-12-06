@@ -325,6 +325,7 @@ func (h *Handler) Process(ctx context.Context, network net.Network, connection s
 	if realityConn, ok := iConn.(*reality.Conn); ok && realityConn != nil {
 		defer realityConn.DisableRecordCap()
 	}
+	defer clearKeyCapture(iConn)
 
 	if h.decryption != nil {
 		var err error
@@ -562,7 +563,7 @@ func (h *Handler) Process(ctx context.Context, network net.Network, connection s
 				return nil
 			}
 
-			if err := task.Run(ctx, task.OnSuccess(postRequest, task.Close(serverWriter)), task.OnSuccess(getResponse, task.Close(writer))); err != nil {
+			if err := task.Run(ctx, task.OnSuccess(postRequest, closeFallbackWriter(conn, serverWriter)), task.OnSuccess(getResponse, task.Close(writer))); err != nil {
 				common.Interrupt(serverReader)
 				common.Interrupt(serverWriter)
 				return errors.New("fallback ends").Base(err)
@@ -614,6 +615,7 @@ func (h *Handler) Process(ctx context.Context, network net.Network, connection s
 		if realityConn, ok := iConn.(*reality.Conn); ok {
 			realityConn.DisableRecordCap()
 		}
+		clearKeyCapture(iConn)
 		if account.Flow == requestAddons.Flow {
 			inbound.CanSpliceCopy = 2
 			switch request.Command {
@@ -745,6 +747,8 @@ func promoteNonVisionKTLS(ctx context.Context, iConn net.Conn, cmd protocol.Requ
 			if err := c.HandshakeAndEnableKTLS(ctx); err != nil {
 				return errors.New("kTLS enable failed for non-Vision VLESS TLS connection").Base(err)
 			}
+		} else {
+			clearKeyCapture(c)
 		}
 	case *reality.Conn:
 		if c == nil {
@@ -757,6 +761,33 @@ func promoteNonVisionKTLS(ctx context.Context, iConn net.Conn, cmd protocol.Requ
 		} else {
 			c.DisableRecordCap()
 		}
+	default:
+		if !shouldPromoteNonVisionKTLS(cmd) {
+			clearKeyCapture(iConn)
+		}
 	}
 	return nil
+}
+
+func clearKeyCapture(conn net.Conn) {
+	if conn == nil {
+		return
+	}
+	if tc, ok := conn.(*tls.Conn); ok && tc == nil {
+		return
+	}
+	if kc, ok := conn.(interface{ ClearKeyCapture() }); ok {
+		kc.ClearKeyCapture()
+	}
+}
+
+func closeFallbackWriter(conn net.Conn, w buf.Writer) func() error {
+	return func() error {
+		if conn != nil {
+			if cw, ok := stat.TryUnwrapStatsConn(conn).(interface{ CloseWrite() error }); ok {
+				return cw.CloseWrite()
+			}
+		}
+		return common.Close(w)
+	}
 }

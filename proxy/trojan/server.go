@@ -537,11 +537,22 @@ func (s *Server) fallback(ctx context.Context, err error, sessionPolicy policy.S
 		return nil
 	}
 
-	if err := task.Run(ctx, task.OnSuccess(postRequest, task.Close(serverWriter)), task.OnSuccess(getResponse, task.Close(writer))); err != nil {
+	if err := task.Run(ctx, task.OnSuccess(postRequest, closeFallbackWriter(conn, serverWriter)), task.OnSuccess(getResponse, task.Close(writer))); err != nil {
 		_ = common.Interrupt(serverReader)
 		_ = common.Interrupt(serverWriter)
 		return errors.New("fallback ends").Base(err)
 	}
 
 	return nil
+}
+
+func closeFallbackWriter(conn net.Conn, w buf.Writer) func() error {
+	return func() error {
+		if conn != nil {
+			if cw, ok := stat.TryUnwrapStatsConn(conn).(interface{ CloseWrite() error }); ok {
+				return cw.CloseWrite()
+			}
+		}
+		return common.Close(w)
+	}
 }

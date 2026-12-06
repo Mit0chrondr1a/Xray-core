@@ -16,6 +16,8 @@ import (
 	"io"
 	"math/big"
 	gonet "net"
+	"os"
+	"path/filepath"
 	"reflect"
 	"runtime"
 	"strings"
@@ -24,6 +26,7 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/pires/go-proxyproto"
 	goreality "github.com/xtls/reality"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/net"
@@ -135,6 +138,7 @@ func (d *testPolicyDispatcher) Close() error      { return nil }
 func (d *testPolicyDispatcher) Dispatch(ctx context.Context, dest net.Destination) (*transport.Link, error) {
 	return nil, errors.New("unexpected Dispatch")
 }
+
 func (d *testPolicyDispatcher) DispatchLink(ctx context.Context, dest net.Destination, link *transport.Link) error {
 	if d.onDispatchLink != nil {
 		return d.onDispatchLink(ctx, dest, link)
@@ -159,7 +163,9 @@ func (m *testReverseOutboundManager) GetDefaultHandler() outbound.Handler { retu
 func (m *testReverseOutboundManager) AddHandler(ctx context.Context, handler outbound.Handler) error {
 	return nil
 }
+
 func (m *testReverseOutboundManager) RemoveHandler(ctx context.Context, tag string) error { return nil }
+
 func (m *testReverseOutboundManager) ListHandlers(ctx context.Context) []outbound.Handler { return nil }
 
 func isRealityRecordCapActive(t *testing.T, rc *reality.Conn) bool {
@@ -276,7 +282,23 @@ func startDummyRealityDest(t *testing.T) (string, func()) {
 	}
 }
 
-func handshakeRealityPair(t *testing.T, destAddr string) (gonet.Conn, *reality.Conn, func()) {
+func requireKTLSRequested() bool {
+	v := strings.TrimSpace(os.Getenv("XRAY_REQUIRE_KTLS"))
+	return v == "1" || strings.EqualFold(v, "true") || strings.EqualFold(v, "on")
+}
+
+func assertRealityKTLS(t *testing.T, label string, active bool) {
+	t.Helper()
+	supported := tls.KTLSSupported()
+	if requireKTLSRequested() && !supported {
+		t.Fatalf("XRAY_REQUIRE_KTLS is set, but kernel kTLS is not supported on this host (%s)", label)
+	}
+	if supported && !active {
+		t.Fatalf("expected KTLSActive() == true on kTLS-capable kernel for %s", label)
+	}
+}
+
+func handshakeRealityPairWithProxy(t *testing.T, destAddr string, proxyVer byte, srcAddr, dstAddr *gonet.TCPAddr) (gonet.Conn, *reality.Conn, func()) {
 	t.Helper()
 	priv, _ := base64.RawURLEncoding.DecodeString("aGSYystUbf59_9_6LKRxD27rmSW_-2_nyd9YG_Gwbks")
 	pub, _ := base64.RawURLEncoding.DecodeString("E59WjnvZcQMu7tR7_BgyhycuEdBS-CtKxfImRCdAvFM")
@@ -287,6 +309,22 @@ func handshakeRealityPair(t *testing.T, destAddr string) (gonet.Conn, *reality.C
 	deadline := time.Now().Add(5 * time.Second)
 	_ = cli.SetDeadline(deadline)
 	_ = srv.SetDeadline(deadline)
+
+	var srvIn gonet.Conn = srv
+	if proxyVer != 0 {
+		var hdrBuf bytes.Buffer
+		if _, err := proxyproto.HeaderProxyFromAddrs(proxyVer, srcAddr, dstAddr).WriteTo(&hdrBuf); err != nil {
+			_ = cli.Close()
+			_ = srv.Close()
+			t.Fatalf("format PROXY v%d header: %v", proxyVer, err)
+		}
+		if _, err := cli.Write(hdrBuf.Bytes()); err != nil {
+			_ = cli.Close()
+			_ = srv.Close()
+			t.Fatalf("cli.Write PROXY v%d header: %v", proxyVer, err)
+		}
+		srvIn = proxyproto.NewConn(srv)
+	}
 
 	srvCfg := (&reality.Config{
 		Type:        "tcp",
@@ -308,7 +346,7 @@ func handshakeRealityPair(t *testing.T, destAddr string) (gonet.Conn, *reality.C
 	}
 	srvCh := make(chan srvRes, 1)
 	go func() {
-		c, err := reality.Server(srv, srvCfg)
+		c, err := reality.Server(srvIn, srvCfg)
 		srvCh <- srvRes{c: c, err: err}
 	}()
 
@@ -334,6 +372,11 @@ func handshakeRealityPair(t *testing.T, destAddr string) (gonet.Conn, *reality.C
 		_ = uConn.Close()
 		_ = rc.Close()
 	}
+}
+
+func handshakeRealityPair(t *testing.T, destAddr string) (gonet.Conn, *reality.Conn, func()) {
+	t.Helper()
+	return handshakeRealityPairWithProxy(t, destAddr, 0, nil, nil)
 }
 
 func newTestUser(t *testing.T, email, idStr, flow, rvsTag string) *protocol.MemoryUser {
@@ -459,6 +502,7 @@ func TestHandlerProcess_RealityKTLSPolicyGating_E2E(t *testing.T) {
 		if isRealityRecordCapActive(t, rc) {
 			t.Fatal("expected recordCapConn disarmed after fallback promotion")
 		}
+		assertRealityKTLS(t, "fallback", rc.KTLSActive())
 		// Client still sends uplink bytes after receiving server close_notify.
 		if _, err := uConn.Write(trailingUplink); err != nil {
 			t.Fatalf("client write trailing uplink after server CloseWrite: %v", err)
@@ -547,9 +591,7 @@ func TestHandlerProcess_RealityKTLSPolicyGating_E2E(t *testing.T) {
 		if seenCapped {
 			t.Fatal("recordCapConn remained active during non-Vision TCP data phase")
 		}
-		if tls.KTLSSupported() && !seenKTLS {
-			t.Fatal("expected KTLSActive() == true on kTLS-capable kernel for non-Vision TCP")
-		}
+		assertRealityKTLS(t, "non-Vision TCP", seenKTLS)
 	})
 
 	t.Run("non_vision_tcp_with_vless_encryption", func(t *testing.T) {
@@ -574,9 +616,11 @@ func TestHandlerProcess_RealityKTLSPolicyGating_E2E(t *testing.T) {
 		ctx := session.ContextWithInbound(context.Background(), &session.Inbound{Conn: wrapped})
 
 		var seenCapped bool
+		var seenKTLS bool
 		disp := &testPolicyDispatcher{
 			onDispatchLink: func(dctx context.Context, dest net.Destination, link *transport.Link) error {
 				seenCapped = isRealityRecordCapActive(t, rc)
+				seenKTLS = rc.KTLSActive()
 				mb, rerr := link.Reader.ReadMultiBuffer()
 				if rerr != nil {
 					return rerr
@@ -633,6 +677,7 @@ func TestHandlerProcess_RealityKTLSPolicyGating_E2E(t *testing.T) {
 		if seenCapped {
 			t.Fatal("recordCapConn remained active with VLESS encryption")
 		}
+		assertRealityKTLS(t, "non-Vision TCP with VLESS encryption", seenKTLS)
 	})
 
 	t.Run("vision_tcp_strictly_excludes_ktls_and_disarms_record_cap", func(t *testing.T) {
@@ -870,4 +915,261 @@ func TestHandlerProcess_RealityKTLSPolicyGating_E2E(t *testing.T) {
 			t.Fatalf("Reverse gating mismatch: canSplice=%d capped=%v ktls=%v", seenCanSplice, seenCapped, seenKTLS)
 		}
 	})
+
+	t.Run("fallback_client_uplink_half_close_propagates_eof", func(t *testing.T) {
+		networks := []string{"tcp"}
+		if runtime.GOOS == "linux" {
+			networks = append(networks, "unix")
+		}
+		for _, fbNet := range networks {
+			t.Run(fbNet, func(t *testing.T) {
+				var fbLn gonet.Listener
+				var fbDest string
+				var err error
+				if fbNet == "tcp" {
+					fbLn, err = gonet.ListenTCP("tcp4", &gonet.TCPAddr{IP: gonet.IPv4(127, 0, 0, 1)})
+					if err != nil {
+						t.Fatalf("ListenTCP: %v", err)
+					}
+					fbDest = fbLn.Addr().String()
+				} else {
+					fbDest = filepath.Join(t.TempDir(), "fb.sock")
+					fbLn, err = gonet.ListenUnix("unix", &gonet.UnixAddr{Name: fbDest, Net: "unix"})
+					if err != nil {
+						t.Fatalf("ListenUnix: %v", err)
+					}
+				}
+				defer fbLn.Close()
+
+				reqBody := []byte("POST /half-close HTTP/1.1\r\nHost: example.com\r\n\r\nuplink-body-awaiting-eof")
+				respBody := []byte("HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nDONE")
+
+				backendErrCh := make(chan error, 1)
+				go func() {
+					c, aerr := fbLn.Accept()
+					if aerr != nil {
+						backendErrCh <- aerr
+						return
+					}
+					defer c.Close()
+					_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+
+					// Wait for client uplink EOF before emitting response.
+					gotReq, rerr := io.ReadAll(c)
+					if rerr != nil {
+						backendErrCh <- rerr
+						return
+					}
+					if !bytes.Equal(gotReq, reqBody) {
+						backendErrCh <- errors.New("backend request mismatch: " + string(gotReq))
+						return
+					}
+					if _, werr := c.Write(respBody); werr != nil {
+						backendErrCh <- werr
+						return
+					}
+					backendErrCh <- nil
+				}()
+
+				uConn, rc, cleanup := handshakeRealityPair(t, destAddr)
+				defer cleanup()
+
+				wrapped := &stat.CounterConnection{Connection: rc}
+				h := &Handler{
+					policyManager: policy.DefaultManager{},
+					validator:     newValidator(t),
+					ctx:           context.Background(),
+					fallbacks: map[string]map[string]map[string]*Fallback{
+						"": {"": {"": {Type: fbNet, Dest: fbDest}}},
+					},
+				}
+				ctx := session.ContextWithInbound(context.Background(), &session.Inbound{Conn: wrapped})
+
+				procErrCh := make(chan error, 1)
+				go func() {
+					procErrCh <- h.Process(ctx, net.Network_TCP, wrapped, &testPolicyDispatcher{})
+				}()
+
+				if _, err := uConn.Write(reqBody); err != nil {
+					t.Fatalf("client write reqBody: %v", err)
+				}
+				cw, ok := uConn.(interface{ CloseWrite() error })
+				if !ok {
+					t.Fatal("uConn does not implement CloseWrite")
+				}
+				if err := cw.CloseWrite(); err != nil {
+					t.Fatalf("client CloseWrite: %v", err)
+				}
+
+				gotResp, err := io.ReadAll(uConn)
+				if err != nil {
+					t.Fatalf("client ReadAll respBody: %v", err)
+				}
+				if !bytes.Equal(gotResp, respBody) {
+					t.Fatalf("response = %q, want %q", gotResp, respBody)
+				}
+				assertRealityKTLS(t, "fallback uplink half-close "+fbNet, rc.KTLSActive())
+				if err := <-backendErrCh; err != nil {
+					t.Fatalf("backend error: %v", err)
+				}
+				if err := <-procErrCh; err != nil {
+					t.Fatalf("Handler.Process error: %v", err)
+				}
+			})
+		}
+	})
+
+	t.Run("fallback_xver_prelude_ordering_with_proxyproto", func(t *testing.T) {
+		srcAddr := &gonet.TCPAddr{IP: gonet.ParseIP("198.51.100.77"), Port: 42123}
+		dstAddr := &gonet.TCPAddr{IP: gonet.ParseIP("203.0.113.55"), Port: 443}
+		firstPrelude := []byte("GET /xver-order HTTP/1.1\r\nHost: example.com\r\n\r\n")
+		tailPayload := []byte("trailing-fallback-payload")
+		respBody := []byte("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK")
+
+		for _, xver := range []uint64{1, 2} {
+			name := "xver_v1"
+			if xver == 2 {
+				name = "xver_v2"
+			}
+			t.Run(name, func(t *testing.T) {
+				fbLn, err := gonet.ListenTCP("tcp4", &gonet.TCPAddr{IP: gonet.IPv4(127, 0, 0, 1)})
+				if err != nil {
+					t.Fatalf("ListenTCP: %v", err)
+				}
+				defer fbLn.Close()
+
+				var wantProxy bytes.Buffer
+				if _, err := proxyproto.HeaderProxyFromAddrs(byte(xver), srcAddr, dstAddr).WriteTo(&wantProxy); err != nil {
+					t.Fatalf("HeaderProxyFromAddrs v%d: %v", xver, err)
+				}
+				wantWire := append(append(append([]byte(nil), wantProxy.Bytes()...), firstPrelude...), tailPayload...)
+
+				backendErrCh := make(chan error, 1)
+				go func() {
+					c, aerr := fbLn.AcceptTCP()
+					if aerr != nil {
+						backendErrCh <- aerr
+						return
+					}
+					defer c.Close()
+					_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+
+					gotWire, rerr := io.ReadAll(c)
+					if rerr != nil {
+						backendErrCh <- rerr
+						return
+					}
+					if !bytes.Equal(gotWire, wantWire) {
+						backendErrCh <- errors.New("PROXY header + prelude ordering mismatch")
+						return
+					}
+					if _, werr := c.Write(respBody); werr != nil {
+						backendErrCh <- werr
+						return
+					}
+					backendErrCh <- nil
+				}()
+
+				uConn, rc, cleanup := handshakeRealityPairWithProxy(t, destAddr, byte(xver), srcAddr, dstAddr)
+				defer cleanup()
+
+				wrapped := &stat.CounterConnection{Connection: rc}
+				h := &Handler{
+					policyManager: policy.DefaultManager{},
+					validator:     newValidator(t),
+					ctx:           context.Background(),
+					fallbacks: map[string]map[string]map[string]*Fallback{
+						"": {"": {"": {Type: "tcp", Dest: fbLn.Addr().String(), Xver: xver}}},
+					},
+				}
+				ctx := session.ContextWithInbound(context.Background(), &session.Inbound{Conn: wrapped})
+
+				procErrCh := make(chan error, 1)
+				go func() {
+					procErrCh <- h.Process(ctx, net.Network_TCP, wrapped, &testPolicyDispatcher{})
+				}()
+
+				if _, err := uConn.Write(firstPrelude); err != nil {
+					t.Fatalf("write firstPrelude: %v", err)
+				}
+				if _, err := uConn.Write(tailPayload); err != nil {
+					t.Fatalf("write tailPayload: %v", err)
+				}
+				if err := uConn.(interface{ CloseWrite() error }).CloseWrite(); err != nil {
+					t.Fatalf("client CloseWrite: %v", err)
+				}
+
+				gotResp, err := io.ReadAll(uConn)
+				if err != nil {
+					t.Fatalf("client ReadAll resp: %v", err)
+				}
+				if !bytes.Equal(gotResp, respBody) {
+					t.Fatalf("response = %q, want %q", gotResp, respBody)
+				}
+				assertRealityKTLS(t, name, rc.KTLSActive())
+				if got := rc.RemoteAddr().String(); got != srcAddr.String() {
+					t.Fatalf("rc.RemoteAddr() = %q, want %q", got, srcAddr.String())
+				}
+				if err := <-backendErrCh; err != nil {
+					t.Fatalf("backend error: %v", err)
+				}
+				if err := <-procErrCh; err != nil {
+					t.Fatalf("Handler.Process error: %v", err)
+				}
+			})
+		}
+	})
+}
+
+type mockKeyCaptureConn struct {
+	gonet.Conn
+	cleared atomic.Int32
+}
+
+func (m *mockKeyCaptureConn) ClearKeyCapture() {
+	m.cleared.Add(1)
+}
+
+func TestClearKeyCaptureOnNonPromotedPaths(t *testing.T) {
+	var nilTLS *tls.Conn
+	clearKeyCapture(nil)
+	clearKeyCapture(nilTLS)
+
+	for _, cmd := range []protocol.RequestCommand{
+		protocol.RequestCommandUDP,
+		protocol.RequestCommandMux,
+		protocol.RequestCommandRvs,
+	} {
+		mc := &mockKeyCaptureConn{}
+		if err := promoteNonVisionKTLS(context.Background(), mc, cmd); err != nil {
+			t.Fatalf("promoteNonVisionKTLS(%v) = %v", cmd, err)
+		}
+		if mc.cleared.Load() != 1 {
+			t.Fatalf("cmd %v: ClearKeyCapture calls = %d, want 1", cmd, mc.cleared.Load())
+		}
+	}
+
+	tcpMC := &mockKeyCaptureConn{}
+	if err := promoteNonVisionKTLS(context.Background(), tcpMC, protocol.RequestCommandTCP); err != nil {
+		t.Fatalf("promoteNonVisionKTLS(TCP) = %v", err)
+	}
+	if tcpMC.cleared.Load() != 0 {
+		t.Fatalf("TCP cmd should not clear before promotion, calls = %d", tcpMC.cleared.Load())
+	}
+
+	// Early exit from Handler.Process must clear via defer after unwrapping stats conn.
+	p1, p2 := gonet.Pipe()
+	_ = p1.Close()
+	defer p2.Close()
+	earlyMC := &mockKeyCaptureConn{Conn: p2}
+	wrapped := &stat.CounterConnection{Connection: earlyMC}
+	h := &Handler{
+		policyManager: policy.DefaultManager{},
+		validator:     new(vless.MemoryValidator),
+		ctx:           context.Background(),
+	}
+	_ = h.Process(context.Background(), net.Network_TCP, wrapped, &testPolicyDispatcher{})
+	if earlyMC.cleared.Load() == 0 {
+		t.Fatal("expected Handler.Process early exit to call ClearKeyCapture()")
+	}
 }

@@ -12,7 +12,7 @@ import (
 
 const (
 	tlsRecordHeaderLen     = 5
-	maxTLSRecordCiphertext = 16384 + 2048 // matches github.com/xtls/reality maxCiphertext
+	maxTLSRecordCiphertext = 16384 + 256 // RFC 8446 §5.2
 	maxCappedRecords       = 16
 )
 
@@ -40,9 +40,9 @@ type recordCapConn struct {
 }
 
 var (
-	_ io.ReaderFrom                                    = (*recordCapConn)(nil)
-	_ io.WriterTo                                      = (*recordCapConn)(nil)
-	_ interface{ CloseWrite() error }                  = (*recordCapConn)(nil)
+	_ io.ReaderFrom                                           = (*recordCapConn)(nil)
+	_ io.WriterTo                                             = (*recordCapConn)(nil)
+	_ interface{ CloseWrite() error }                         = (*recordCapConn)(nil)
 	_ interface{ UnderlyingTCPConn() (*gonet.TCPConn, bool) } = (*recordCapConn)(nil)
 )
 
@@ -121,7 +121,7 @@ func (c *recordCapConn) Read(p []byte) (int, error) {
 				verMinor := c.hdr[2]
 				recLen := int(binary.BigEndian.Uint16(c.hdr[3:5]))
 				c.hdrRead = 0
-				if ct < 20 || ct > 23 || verMajor != 0x03 || verMinor > 0x04 || recLen > maxTLSRecordCiphertext {
+				if ct < 20 || ct > 23 || verMajor != 0x03 || verMinor != 0x03 || recLen > maxTLSRecordCiphertext {
 					c.autoDisable()
 					return n, err
 				}
@@ -155,6 +155,9 @@ func (c *recordCapConn) Read(p []byte) (int, error) {
 // CloseWrite half-closes the write side of the underlying TCP socket,
 // satisfying github.com/xtls/reality's CloseWriteConn assertion.
 func (c *recordCapConn) CloseWrite() error {
+	if c == nil || c.tcp == nil {
+		return gonet.ErrClosed
+	}
 	return c.tcp.CloseWrite()
 }
 
@@ -185,11 +188,17 @@ func (c *recordCapConn) WriteTo(w io.Writer) (int64, error) {
 // UnderlyingTCPConn delegates to tls.UnwrapTCPConn so unread proxyproto buffers
 // still fail closed.
 func (c *recordCapConn) UnderlyingTCPConn() (*gonet.TCPConn, bool) {
+	if c == nil {
+		return nil, false
+	}
 	return tls.UnwrapTCPConn(c.Conn)
 }
 
 // UnwrapConn returns the wrapped underlying connection.
 func (c *recordCapConn) UnwrapConn() gonet.Conn {
+	if c == nil {
+		return nil
+	}
 	return c.Conn
 }
 

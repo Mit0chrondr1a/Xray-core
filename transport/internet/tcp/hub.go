@@ -7,6 +7,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/pires/go-proxyproto"
 	goreality "github.com/xtls/reality"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/errors"
@@ -18,9 +19,9 @@ import (
 )
 
 // maxConcurrentHandshakes is the maximum number of concurrent TLS/REALITY
-// handshakes per TCP listener. Once the handshake completes, the semaphore
-// is released so it only gates CPU-intensive handshake work, not session
-// lifetime.
+// handshakes per TCP listener. Authenticated connections release the slot once
+// the handshake completes; unauthenticated REALITY MirrorConn probes hold a
+// slot for their session lifetime.
 const maxConcurrentHandshakes = 32768
 
 // Listener is an internet.Listener that listens for TCP connections.
@@ -115,7 +116,15 @@ func (v *Listener) keepAccepting() {
 			select {
 			case v.connSemaphore <- struct{}{}:
 			default:
-				errors.LogWarning(context.Background(), "TCP connection limit reached (", maxConcurrentHandshakes, "), rejecting connection from ", conn.RemoteAddr())
+				var remoteAddr net.Addr
+				if pc, ok := conn.(*proxyproto.Conn); ok && pc != nil {
+					if raw := pc.Raw(); raw != nil {
+						remoteAddr = raw.RemoteAddr()
+					}
+				} else {
+					remoteAddr = conn.RemoteAddr()
+				}
+				errors.LogWarning(context.Background(), "TCP connection limit reached (", maxConcurrentHandshakes, "), rejecting connection from ", remoteAddr)
 				_ = conn.Close()
 				continue
 			}
@@ -146,10 +155,25 @@ func (v *Listener) keepAccepting() {
 			}
 			releaseHandshake()
 			if v.authConfig != nil {
-				conn = v.authConfig.Server(conn)
+				if wrapped := v.authConfig.Server(conn); wrapped != conn {
+					disarmWrappedConn(conn)
+					conn = wrapped
+				}
 			}
 			v.addConn(stat.Connection(conn))
 		}(conn)
+	}
+}
+
+func disarmWrappedConn(conn net.Conn) {
+	if rc, ok := conn.(*reality.Conn); ok && rc != nil {
+		rc.DisableRecordCap()
+	}
+	if tc, ok := conn.(*tls.Conn); ok && tc == nil {
+		return
+	}
+	if kc, ok := conn.(interface{ ClearKeyCapture() }); ok {
+		kc.ClearKeyCapture()
 	}
 }
 
