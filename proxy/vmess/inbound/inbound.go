@@ -3,6 +3,7 @@ package inbound
 import (
 	"context"
 	"io"
+	"reflect"
 	"strings"
 	"sync"
 	"time"
@@ -187,6 +188,16 @@ func (h *Handler) RemoveUser(ctx context.Context, email string) error {
 	return nil
 }
 
+func disableRecordCapOnly(conn net.Conn) {
+	conn = stat.TryUnwrapStatsConn(conn)
+	if d, ok := conn.(interface{ DisableRecordCap() }); ok {
+		if v := reflect.ValueOf(d); v.Kind() == reflect.Pointer && v.IsNil() {
+			return
+		}
+		d.DisableRecordCap()
+	}
+}
+
 // Process implements proxy.Inbound.Process().
 func (h *Handler) Process(ctx context.Context, network net.Network, connection stat.Connection, dispatcher routing.Dispatcher) error {
 	sessionPolicy := h.policyManager.ForLevel(0)
@@ -195,7 +206,8 @@ func (h *Handler) Process(ctx context.Context, network net.Network, connection s
 	}
 
 	iConn := stat.TryUnwrapStatsConn(connection)
-	proxy.DisableRealityRecordCap(iConn)
+	disableRecordCapOnly(iConn)
+	defer proxy.DisableRealityRecordCap(iConn)
 	_, isDrain := iConn.(*net.TCPConn)
 	if !isDrain {
 		_, isDrain = iConn.(*net.UnixConn)
@@ -222,6 +234,8 @@ func (h *Handler) Process(ctx context.Context, network net.Network, connection s
 				return errors.New("kTLS enable failed for VMess TLS connection").Base(err)
 			}
 		}
+	} else {
+		proxy.DisableRealityRecordCap(iConn)
 	}
 
 	if request.Command != protocol.RequestCommandMux {
