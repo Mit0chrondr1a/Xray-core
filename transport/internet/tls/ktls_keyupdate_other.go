@@ -19,10 +19,10 @@ func (h *KTLSKeyUpdateHandler) InitiateUpdate() error { return nil }
 // Close is a no-op on non-Linux platforms.
 func (h *KTLSKeyUpdateHandler) Close() {}
 
-// IsClosed always returns false on non-Linux platforms.
-func (h *KTLSKeyUpdateHandler) IsClosed() bool { return false }
+// IsClosed always returns true on non-Linux platforms.
+func (h *KTLSKeyUpdateHandler) IsClosed() bool { return true }
 
-func newKTLSKeyUpdateHandler(rawConn syscall.RawConn, cipherSuiteID uint16, rxSecret, txSecret []byte) *KTLSKeyUpdateHandler {
+func newKTLSKeyUpdateHandler(rawConn syscall.RawConn, cipherSuiteID uint16, isClient bool, rxSecret, txSecret []byte) *KTLSKeyUpdateHandler {
 	return nil
 }
 

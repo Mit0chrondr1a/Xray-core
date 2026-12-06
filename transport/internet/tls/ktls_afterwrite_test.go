@@ -4,6 +4,8 @@ package tls
 
 import (
 	"bytes"
+	"crypto"
+	"crypto/hkdf"
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
@@ -39,7 +41,7 @@ func newTestKTLSState(t *testing.T) (st *KTLSState, peer *net.TCPConn, handler *
 	for i := range secret {
 		secret[i] = byte(i + 1)
 	}
-	h := newKTLSKeyUpdateHandler(nil, 0x1301, secret, secret)
+	h := newKTLSKeyUpdateHandler(nil, 0x1301, false, secret, secret)
 	if h == nil {
 		t.Fatal("expected non-nil handler for TLS_AES_128_GCM_SHA256")
 	}
@@ -154,7 +156,7 @@ func TestKTLSStateWrite_ThresholdRotationAndRecovery(t *testing.T) {
 		t.Fatal("should not close or mark txBroken before maxRotationFailures")
 	}
 
-	// Next write retries rotation and succeeds, resetting rotationFailures to 0.
+	// Next write rotates pre-write (resetting rotationFailures to 0) and then sends "ok" (1 record under the new key).
 	n, err = st.Write([]byte("ok"))
 	if err != nil || n != 2 {
 		t.Fatalf("expected (2, nil) on recovered rotation, got (%d, %v)", n, err)
@@ -162,8 +164,8 @@ func TestKTLSStateWrite_ThresholdRotationAndRecovery(t *testing.T) {
 	if got := h.rotationFailures.Load(); got != 0 {
 		t.Fatalf("expected rotationFailures reset to 0, got %d", got)
 	}
-	if got := h.writeRecords.Load(); got != 0 {
-		t.Fatalf("expected writeRecords reset to 0 after successful rotation, got %d", got)
+	if got := h.writeRecords.Load(); got != 1 {
+		t.Fatalf("expected writeRecords=1 for post-rotation write, got %d", got)
 	}
 }
 
@@ -317,6 +319,7 @@ func TestKTLSState_UDSSpliceInterleavedWithControlRecords(t *testing.T) {
 	}
 
 	st, peer, h, closes := newTestKTLSState(t)
+	h.isClient = true
 	promoted := &Conn{}
 	promoted.ktls.Store(st)
 	if promoted.KTLSState() != st {
@@ -480,9 +483,70 @@ func TestKTLSStateWithTXLock_PartialWriteWithErrorDoesNotRotate(t *testing.T) {
 	if got := h.writeRecords.Load(); got != keyUpdateThreshold {
 		t.Fatalf("writeRecords = %d, want %d", got, keyUpdateThreshold)
 	}
+	if h.txReconcileOps != 1 || h.txReconcileBytes != maxRecordPayload {
+		t.Fatalf("reconcile counters = (%d, %d), want (1, %d)", h.txReconcileOps, h.txReconcileBytes, maxRecordPayload)
+	}
 	if h.txBroken.Load() || closes.Load() != 0 {
 		t.Fatalf("unexpected txBroken=%v closes=%d", h.txBroken.Load(), closes.Load())
 	}
+
+	// Next WithTXLock rotates pre-write before invoking fn.
+	var seq []string
+	h.sendRecordFn = func(byte, []byte) (bool, error) {
+		seq = append(seq, "SEND_KU")
+		return true, nil
+	}
+	h.setCryptoInfoFn = func(dir int, _ uint16, _ uint16, _, _, _ []byte) error {
+		if dir == TLS_TX {
+			seq = append(seq, "SET_TX")
+		}
+		return nil
+	}
+	h.rotationFailures.Store(2)
+	n, err = st.WithTXLock(func(*net.TCPConn) (int64, error) {
+		seq = append(seq, "FN")
+		return 10, nil
+	})
+	if err != nil || n != 10 {
+		t.Fatalf("subsequent WithTXLock = (%d, %v), want (10, nil)", n, err)
+	}
+	if len(seq) != 3 || seq[0] != "SEND_KU" || seq[1] != "SET_TX" || seq[2] != "FN" {
+		t.Fatalf("unexpected pre-write rotation order: %v", seq)
+	}
+	if h.rotationFailures.Load() != 0 {
+		t.Fatalf("rotationFailures = %d, want 0", h.rotationFailures.Load())
+	}
+	if got := h.writeRecords.Load(); got != 1 {
+		t.Fatalf("writeRecords = %d, want 1", got)
+	}
+}
+
+func TestRotateTXLocked_ResetsRotationFailuresOnInitiateAndPeerKeyUpdate(t *testing.T) {
+	st, _, h, _ := newTestKTLSState(t)
+	h.sendRecordFn = func(byte, []byte) (bool, error) { return true, nil }
+	h.setCryptoInfoFn = func(int, uint16, uint16, []byte, []byte, []byte) error { return nil }
+
+	h.rotationFailures.Store(2)
+	if err := h.InitiateUpdate(); err != nil {
+		t.Fatalf("InitiateUpdate: %v", err)
+	}
+	if got := h.rotationFailures.Load(); got != 0 {
+		t.Fatalf("rotationFailures after InitiateUpdate = %d, want 0", got)
+	}
+
+	h.rotationFailures.Store(2)
+	h.recvRecordFn = func(dst []byte) (byte, int, error) {
+		msg := []byte{typeKeyUpdate, 0, 0, 1, 1}
+		copy(dst, msg)
+		return recordTypeHandshake, len(msg), nil
+	}
+	if err := h.Handle(); err != nil {
+		t.Fatalf("Handle KeyUpdate(1): %v", err)
+	}
+	if got := h.rotationFailures.Load(); got != 0 {
+		t.Fatalf("rotationFailures after peer KeyUpdate(1) = %d, want 0", got)
+	}
+	_ = st.Close(true)
 }
 
 func TestReadKTLSTXRecSeq_AllSuitesAndZeroing(t *testing.T) {
@@ -891,45 +955,193 @@ func TestDeriveKeysFromCapture_EmptySecrets(t *testing.T) {
 }
 
 func TestDeriveKeysFromCapture_ValidSecrets(t *testing.T) {
-	capture := &KeyCapture{
-		clientSecret: make([]byte, 32),
-		serverSecret: make([]byte, 32),
+	mustHex := func(s string) []byte {
+		t.Helper()
+		b, err := hex.DecodeString(s)
+		if err != nil {
+			t.Fatalf("hex.DecodeString: %v", err)
+		}
+		return b
 	}
-	for i := range capture.clientSecret {
-		capture.clientSecret[i] = byte(i)
+	rfcExpand := func(h crypto.Hash, secret []byte, label string, length int) []byte {
+		t.Helper()
+		fullLabel := "tls13 " + label
+		info := make([]byte, 0, 2+1+len(fullLabel)+1)
+		info = append(info, byte(length>>8), byte(length), byte(len(fullLabel)))
+		info = append(info, fullLabel...)
+		info = append(info, 0)
+		out, err := hkdf.Expand(h.New, secret, string(info), length)
+		if err != nil {
+			t.Fatalf("hkdf.Expand(%s): %v", label, err)
+		}
+		return out
 	}
-	for i := range capture.serverSecret {
-		capture.serverSecret[i] = byte(i + 0x80)
+
+	// RFC 8448 §3 application traffic secrets (TLS_AES_128_GCM_SHA256).
+	rfcCliSecret := mustHex("9e40646ce79a7f9dc05af8889bce6552875afa0b06df0087f792ebb7c17504a5")
+	rfcCliKey := mustHex("17422dda596ed5d9acd890e3c63f5051")
+	rfcCliIV := mustHex("5b78923dee08579033e523d9")
+	rfcSrvSecret := mustHex("a11af9f05531f856ad47116b45a950328204b4f44bfb6b3a4b4f1f3fcb631643")
+	rfcSrvKey := mustHex("9f02283b6c9c07efc26bb9f2ac92e356")
+	rfcSrvIV := mustHex("cf782b88dd83549aadf1e984")
+
+	cliSecret48 := make([]byte, 48)
+	srvSecret48 := make([]byte, 48)
+	for i := range 48 {
+		cliSecret48[i] = byte(i + 1)
+		srvSecret48[i] = byte(0x80 + i)
+	}
+	cliSecret32 := make([]byte, 32)
+	srvSecret32 := make([]byte, 32)
+	for i := range 32 {
+		cliSecret32[i] = byte(0x20 + i)
+		srvSecret32[i] = byte(0xA0 + i)
 	}
 
 	tests := []struct {
-		name     string
-		suite    uint16
-		isClient bool
+		name      string
+		suite     uint16
+		hash      crypto.Hash
+		isClient  bool
+		cliSecret []byte
+		srvSecret []byte
+		wantTxKey []byte
+		wantTxIV  []byte
+		wantRxKey []byte
+		wantRxIV  []byte
+		wantLen   int
 	}{
-		{"AES-128-GCM client", 0x1301, true},
-		{"AES-128-GCM server", 0x1301, false},
-		{"AES-256-GCM client", 0x1302, true},
-		{"CHACHA20 client", 0x1303, true},
+		{
+			name:      "AES-128-GCM client (RFC 8448 §3)",
+			suite:     0x1301,
+			hash:      crypto.SHA256,
+			isClient:  true,
+			cliSecret: rfcCliSecret,
+			srvSecret: rfcSrvSecret,
+			wantTxKey: rfcCliKey,
+			wantTxIV:  rfcCliIV,
+			wantRxKey: rfcSrvKey,
+			wantRxIV:  rfcSrvIV,
+			wantLen:   16,
+		},
+		{
+			name:      "AES-128-GCM server swap (RFC 8448 §3)",
+			suite:     0x1301,
+			hash:      crypto.SHA256,
+			isClient:  false,
+			cliSecret: rfcCliSecret,
+			srvSecret: rfcSrvSecret,
+			wantTxKey: rfcSrvKey,
+			wantTxIV:  rfcSrvIV,
+			wantRxKey: rfcCliKey,
+			wantRxIV:  rfcCliIV,
+			wantLen:   16,
+		},
+		{
+			name:      "AES-256-GCM-SHA384 client (48B secret)",
+			suite:     0x1302,
+			hash:      crypto.SHA384,
+			isClient:  true,
+			cliSecret: cliSecret48,
+			srvSecret: srvSecret48,
+			wantTxKey: rfcExpand(crypto.SHA384, cliSecret48, "key", 32),
+			wantTxIV:  rfcExpand(crypto.SHA384, cliSecret48, "iv", 12),
+			wantRxKey: rfcExpand(crypto.SHA384, srvSecret48, "key", 32),
+			wantRxIV:  rfcExpand(crypto.SHA384, srvSecret48, "iv", 12),
+			wantLen:   32,
+		},
+		{
+			name:      "AES-256-GCM-SHA384 server swap (48B secret)",
+			suite:     0x1302,
+			hash:      crypto.SHA384,
+			isClient:  false,
+			cliSecret: cliSecret48,
+			srvSecret: srvSecret48,
+			wantTxKey: rfcExpand(crypto.SHA384, srvSecret48, "key", 32),
+			wantTxIV:  rfcExpand(crypto.SHA384, srvSecret48, "iv", 12),
+			wantRxKey: rfcExpand(crypto.SHA384, cliSecret48, "key", 32),
+			wantRxIV:  rfcExpand(crypto.SHA384, cliSecret48, "iv", 12),
+			wantLen:   32,
+		},
+		{
+			name:      "CHACHA20-POLY1305-SHA256 client",
+			suite:     0x1303,
+			hash:      crypto.SHA256,
+			isClient:  true,
+			cliSecret: cliSecret32,
+			srvSecret: srvSecret32,
+			wantTxKey: rfcExpand(crypto.SHA256, cliSecret32, "key", 32),
+			wantTxIV:  rfcExpand(crypto.SHA256, cliSecret32, "iv", 12),
+			wantRxKey: rfcExpand(crypto.SHA256, srvSecret32, "key", 32),
+			wantRxIV:  rfcExpand(crypto.SHA256, srvSecret32, "iv", 12),
+			wantLen:   32,
+		},
+		{
+			name:      "CHACHA20-POLY1305-SHA256 server swap",
+			suite:     0x1303,
+			hash:      crypto.SHA256,
+			isClient:  false,
+			cliSecret: cliSecret32,
+			srvSecret: srvSecret32,
+			wantTxKey: rfcExpand(crypto.SHA256, srvSecret32, "key", 32),
+			wantTxIV:  rfcExpand(crypto.SHA256, srvSecret32, "iv", 12),
+			wantRxKey: rfcExpand(crypto.SHA256, cliSecret32, "key", 32),
+			wantRxIV:  rfcExpand(crypto.SHA256, cliSecret32, "iv", 12),
+			wantLen:   32,
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
+			capture := &KeyCapture{
+				clientSecret: append([]byte(nil), tc.cliSecret...),
+				serverSecret: append([]byte(nil), tc.srvSecret...),
+			}
 			keys, err := deriveKeysFromCapture(capture, tc.suite, tc.isClient)
 			if err != nil {
 				t.Fatalf("deriveKeysFromCapture failed: %v", err)
 			}
 			defer keys.zero()
-			if len(keys.txKey) == 0 || len(keys.rxKey) == 0 {
-				t.Fatal("txKey or rxKey is empty")
+			if len(keys.txKey) != tc.wantLen || len(keys.rxKey) != tc.wantLen {
+				t.Fatalf("key lengths (%d, %d), want (%d, %d)", len(keys.txKey), len(keys.rxKey), tc.wantLen, tc.wantLen)
 			}
-			if len(keys.txIV) != 12 || len(keys.rxIV) != 12 {
-				t.Fatalf("IV lengths (%d, %d), want (12, 12)", len(keys.txIV), len(keys.rxIV))
+			if !bytes.Equal(keys.txKey, tc.wantTxKey) || !bytes.Equal(keys.txIV, tc.wantTxIV) {
+				t.Fatalf("tx key/iv mismatch: got (%x, %x), want (%x, %x)", keys.txKey, keys.txIV, tc.wantTxKey, tc.wantTxIV)
 			}
-			if len(keys.txSeq) != 8 {
-				t.Fatalf("txSeq length %d, want 8", len(keys.txSeq))
+			if !bytes.Equal(keys.rxKey, tc.wantRxKey) || !bytes.Equal(keys.rxIV, tc.wantRxIV) {
+				t.Fatalf("rx key/iv mismatch: got (%x, %x), want (%x, %x)", keys.rxKey, keys.rxIV, tc.wantRxKey, tc.wantRxIV)
+			}
+			// Verify RFC 8446 §7.2 "traffic upd" next-generation traffic secret vector.
+			gotUpd, err := expandLabel(tc.hash, keys.txSecret, "traffic upd", nil, tc.hash.Size())
+			if err != nil {
+				t.Fatalf("expandLabel traffic upd: %v", err)
+			}
+			wantUpd := rfcExpand(tc.hash, keys.txSecret, "traffic upd", tc.hash.Size())
+			if !bytes.Equal(gotUpd, wantUpd) {
+				t.Fatalf("traffic upd mismatch: got %x, want %x", gotUpd, wantUpd)
 			}
 		})
 	}
+
+	// Reject mismatched secret lengths (e.g. 32B secret for SHA-384, 48B for SHA-256).
+	t.Run("rejects wrong secret lengths", func(t *testing.T) {
+		bad := []struct {
+			suite uint16
+			cli   []byte
+			srv   []byte
+		}{
+			{0x1302, cliSecret32, srvSecret32},
+			{0x1302, cliSecret32, srvSecret48},
+			{0x1302, cliSecret48, srvSecret32},
+			{0x1301, cliSecret48, srvSecret48},
+			{0x1303, cliSecret48, srvSecret32},
+		}
+		for _, tc := range bad {
+			kc := &KeyCapture{clientSecret: tc.cli, serverSecret: tc.srv}
+			if _, err := deriveKeysFromCapture(kc, tc.suite, false); err == nil {
+				t.Fatalf("expected error for suite 0x%04x with lens (%d, %d)", tc.suite, len(tc.cli), len(tc.srv))
+			}
+		}
+	})
 }
 
 func TestKeyCaptureWriteAndSecrets(t *testing.T) {

@@ -30,7 +30,7 @@ var (
 
 func initProxyProtoLayout() {
 	f, ok := reflect.TypeOf(proxyproto.Conn{}).FieldByName("bufReader")
-	if !ok || f.Type != reflect.TypeOf((*bufio.Reader)(nil)) {
+	if !ok || len(f.Index) != 1 || f.Type != reflect.TypeOf((*bufio.Reader)(nil)) {
 		return
 	}
 	proxyProtoBufReaderOffset = f.Offset
@@ -50,29 +50,87 @@ func proxyProtoDrained(pc *proxyproto.Conn) bool {
 	return *brPtr == nil
 }
 
-// UnwrapTCPConn extracts the underlying *net.TCPConn when safe to operate directly
-// on the socket (including kTLS offload). It fails closed on unread wrappers
-// such as an unconsumed *proxyproto.Conn buffer.
-func UnwrapTCPConn(conn gonet.Conn) (*gonet.TCPConn, bool) {
+func isTypedNilConn(conn gonet.Conn) bool {
+	if conn == nil {
+		return true
+	}
+	switch c := conn.(type) {
+	case *gonet.TCPConn:
+		return c == nil
+	case *proxyproto.Conn:
+		return c == nil
+	}
+	rv := reflect.ValueOf(conn)
+	switch rv.Kind() {
+	case reflect.Ptr, reflect.Interface, reflect.Map, reflect.Slice, reflect.Chan, reflect.Func:
+		return rv.IsNil()
+	default:
+		return false
+	}
+}
+
+func unwrapTCPConn(conn gonet.Conn, requireDrained bool) (*gonet.TCPConn, bool) {
 	for range 8 {
-		if conn == nil {
+		if isTypedNilConn(conn) {
 			return nil, false
 		}
 		switch c := conn.(type) {
 		case *gonet.TCPConn:
-			return c, c != nil
-		case interface{ UnderlyingTCPConn() (*gonet.TCPConn, bool) }:
-			return c.UnderlyingTCPConn()
+			return c, true
 		case *proxyproto.Conn:
-			if c == nil || !proxyProtoDrained(c) {
+			if requireDrained && !proxyProtoDrained(c) {
 				return nil, false
 			}
 			conn = c.Raw()
+		case interface{ UnwrapConn() gonet.Conn }:
+			conn = c.UnwrapConn()
+		case interface{ UnderlyingTCPConn() (*gonet.TCPConn, bool) }:
+			tc, ok := c.UnderlyingTCPConn()
+			if !ok || tc == nil {
+				return nil, false
+			}
+			return tc, true
 		default:
 			return nil, false
 		}
 	}
 	return nil, false
+}
+
+// UnwrapTCPConn extracts the underlying *net.TCPConn when safe to operate directly
+// on the socket (including kTLS offload). It fails closed on unread wrappers
+// such as an unconsumed *proxyproto.Conn buffer.
+func UnwrapTCPConn(conn gonet.Conn) (*gonet.TCPConn, bool) {
+	return unwrapTCPConn(conn, true)
+}
+
+// unwrapRawTCPConn extracts the underlying *net.TCPConn without inspecting
+// *proxyproto.Conn.bufReader (immutable Raw() access for TCP eligibility and SHUT_WR).
+func unwrapRawTCPConn(conn gonet.Conn) (*gonet.TCPConn, bool) {
+	return unwrapTCPConn(conn, false)
+}
+
+func closeWriteRawConn(conn gonet.Conn) error {
+	if tc, ok := unwrapRawTCPConn(conn); ok {
+		return tc.CloseWrite()
+	}
+	for range 8 {
+		if isTypedNilConn(conn) {
+			return nil
+		}
+		if cw, ok := conn.(interface{ CloseWrite() error }); ok {
+			return cw.CloseWrite()
+		}
+		switch c := conn.(type) {
+		case *proxyproto.Conn:
+			conn = c.Raw()
+		case interface{ UnwrapConn() gonet.Conn }:
+			conn = c.UnwrapConn()
+		default:
+			return nil
+		}
+	}
+	return nil
 }
 
 // WriteCoalesced coalesces multi-buffer frames into pooled up-to-16 KiB chunks

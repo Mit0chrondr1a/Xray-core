@@ -52,8 +52,11 @@ func TestKeyCaptureOnServerTrafficSecretAndWrap(t *testing.T) {
 		}
 	})
 
+	var chainedMu sync.Mutex
 	var chained bytes.Buffer
 	prev := &testWriter{onWrite: func(p []byte) (int, error) {
+		chainedMu.Lock()
+		defer chainedMu.Unlock()
 		events = append(events, "chain")
 		return chained.Write(p)
 	}}
@@ -108,29 +111,50 @@ func TestKeyCaptureOnServerTrafficSecretAndWrap(t *testing.T) {
 	}
 
 	// Concurrent idempotent Clear() and Write() must be race-free.
+	clientLine := []byte("CLIENT_TRAFFIC_SECRET_0 0000 " + clientHex + "\n")
+	serverLine := []byte("SERVER_TRAFFIC_SECRET_0 0000 " + serverHex + "\n")
 	var wg sync.WaitGroup
 	for range 4 {
-		wg.Add(1)
+		wg.Add(2)
 		go func() {
 			defer wg.Done()
-			kc.Clear()
+			for range 16 {
+				kc.Clear()
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			for range 16 {
+				if _, err := w.Write(clientLine); err != nil {
+					t.Errorf("concurrent Write(client): %v", err)
+				}
+				if _, err := w.Write(serverLine); err != nil {
+					t.Errorf("concurrent Write(server): %v", err)
+				}
+			}
 		}()
 	}
 	wg.Wait()
 
 	// Post-Clear writes still chain to original writer, but do not repopulate secrets.
-	if _, err := w.Write([]byte("SERVER_TRAFFIC_SECRET_0 0000 " + serverHex + "\n")); err != nil {
+	if _, err := w.Write(serverLine); err != nil {
 		t.Fatal(err)
 	}
 	if cs2, ss2 := kc.secrets(); cs2 != nil || ss2 != nil {
 		t.Fatalf("expected nil secrets after Clear, got len=%d/%d", len(cs2), len(ss2))
 	}
-	if chained.Len() == 0 {
+	chainedMu.Lock()
+	chainedLen := chained.Len()
+	chainedMu.Unlock()
+	if chainedLen == 0 {
 		t.Fatal("expected original writer to receive chained lines")
 	}
 
-	// Nil receiver Clear and WrapKeyLogWriter are safe.
+	// Nil receiver Write, Clear, and WrapKeyLogWriter are safe.
 	var nilKC *KeyCapture
+	if n, err := nilKC.Write(serverLine); err != nil || n != len(serverLine) {
+		t.Fatalf("nil KeyCapture.Write = (%d, %v), want (%d, nil)", n, err, len(serverLine))
+	}
 	nilKC.Clear()
 	if got := nilKC.WrapKeyLogWriter(prev); got != prev {
 		t.Fatal("expected nil KeyCapture.WrapKeyLogWriter to return prev")

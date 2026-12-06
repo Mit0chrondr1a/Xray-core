@@ -10,6 +10,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"os"
 	"reflect"
 	"strings"
 	"sync"
@@ -20,6 +21,7 @@ import (
 	"unsafe"
 
 	"github.com/pires/go-proxyproto"
+	utls "github.com/refraction-networking/utls"
 	goreality "github.com/xtls/reality"
 	"github.com/xtls/xray-core/common/buf"
 	"golang.org/x/sys/unix"
@@ -76,8 +78,8 @@ func TestKTLSDisabledEnv(t *testing.T) {
 	cc := gotls.Client(raw, &gotls.Config{InsecureSkipVerify: true})
 	conn := &Conn{Conn: cc, isClient: true}
 	_ = conn.HandshakeContext(context.Background())
-	if st := TryEnableKTLS(conn); st.Enabled {
-		t.Fatal("expected TryEnableKTLS to stay disabled when XRAY_KTLS=0")
+	if st, err := TryEnableKTLS(conn); err != nil || st.Enabled {
+		t.Fatalf("expected TryEnableKTLS to stay disabled when XRAY_KTLS=0, got st=%+v err=%v", st, err)
 	}
 }
 
@@ -435,14 +437,18 @@ func makeHandshakeMsg(msgType byte, body []byte) []byte {
 	return out
 }
 
-func newMockHandler() *KTLSKeyUpdateHandler {
+func newMockHandlerWithRole(isClient bool) *KTLSKeyUpdateHandler {
 	rx := make([]byte, 32)
 	tx := make([]byte, 32)
 	for i := range rx {
 		rx[i] = byte(0x10 + i)
 		tx[i] = byte(0x80 + i)
 	}
-	return newKTLSKeyUpdateHandler(nil, gotls.TLS_AES_128_GCM_SHA256, rx, tx)
+	return newKTLSKeyUpdateHandler(nil, gotls.TLS_AES_128_GCM_SHA256, isClient, rx, tx)
+}
+
+func newMockHandler() *KTLSKeyUpdateHandler {
+	return newMockHandlerWithRole(true)
 }
 
 func TestControlRecordPump_RFC8446(t *testing.T) {
@@ -606,6 +612,8 @@ func TestControlRecordPump_RFC8446(t *testing.T) {
 
 	t.Run("invalid KeyUpdate update_requested, trailing bytes, rate limit", func(t *testing.T) {
 		h := newMockHandler()
+		var closed int
+		h.closeConn = func() error { closed++; return nil }
 		kuInvalid := makeHandshakeMsg(typeKeyUpdate, []byte{2})
 		h.recvRecordFn = func(dst []byte) (byte, int, error) {
 			copy(dst, kuInvalid)
@@ -614,8 +622,13 @@ func TestControlRecordPump_RFC8446(t *testing.T) {
 		if err := h.Handle(); err == nil {
 			t.Fatal("expected error for update_requested=2")
 		}
+		if !h.rxBroken.Load() || !h.txBroken.Load() || closed != 1 {
+			t.Fatalf("expected fail-closed on invalid update_requested, got rx=%v tx=%v closed=%d", h.rxBroken.Load(), h.txBroken.Load(), closed)
+		}
 
 		h = newMockHandler()
+		closed = 0
+		h.closeConn = func() error { closed++; return nil }
 		kuTrailing := append(makeHandshakeMsg(typeKeyUpdate, []byte{0}), makeHandshakeMsg(typeNewSessionTicket, []byte{1})...)
 		h.recvRecordFn = func(dst []byte) (byte, int, error) {
 			copy(dst, kuTrailing)
@@ -624,8 +637,13 @@ func TestControlRecordPump_RFC8446(t *testing.T) {
 		if err := h.Handle(); err == nil {
 			t.Fatal("expected error for trailing message after KeyUpdate in same record")
 		}
+		if !h.rxBroken.Load() || !h.txBroken.Load() || closed != 1 {
+			t.Fatalf("expected fail-closed on trailing data after KeyUpdate, got rx=%v tx=%v closed=%d", h.rxBroken.Load(), h.txBroken.Load(), closed)
+		}
 
 		h = newMockHandler()
+		closed = 0
+		h.closeConn = func() error { closed++; return nil }
 		now := time.Unix(1000, 0)
 		h.nowFn = func() time.Time { return now }
 		h.setCryptoInfoFn = func(int, uint16, uint16, []byte, []byte, []byte) error { return nil }
@@ -641,9 +659,20 @@ func TestControlRecordPump_RFC8446(t *testing.T) {
 		if err := h.Handle(); err == nil {
 			t.Fatal("expected rate-limit failure within 100ms")
 		}
+		if !h.rxBroken.Load() || !h.txBroken.Load() || closed != 1 {
+			t.Fatalf("expected terminal fail-closed on KeyUpdate rate limit, got rx=%v tx=%v closed=%d", h.rxBroken.Load(), h.txBroken.Load(), closed)
+		}
+		// Even after waiting past minKeyUpdateInterval, handler remains terminally closed.
 		now = now.Add(60 * time.Millisecond)
-		if err := h.Handle(); err != nil {
-			t.Fatalf("KeyUpdate after >=100ms should succeed: %v", err)
+		if err := h.Handle(); !errors.Is(err, net.ErrClosed) {
+			t.Fatalf("expected net.ErrClosed after rate-limit fail-closed, got %v", err)
+		}
+		st := &KTLSState{Enabled: true, TxReady: true, RxReady: true, tcpConn: &net.TCPConn{}, keyUpdateHandler: h}
+		if _, err := st.Read(make([]byte, 8)); !errors.Is(err, net.ErrClosed) {
+			t.Fatalf("expected net.ErrClosed on Read after rate-limit fail-closed, got %v", err)
+		}
+		if _, err := st.Write([]byte("x")); !errors.Is(err, net.ErrClosed) {
+			t.Fatalf("expected net.ErrClosed on Write after rate-limit fail-closed, got %v", err)
 		}
 	})
 
@@ -706,34 +735,48 @@ func TestControlRecordPump_RFC8446(t *testing.T) {
 	})
 
 	t.Run("empty handshake, ChangeCipherSpec, unknown type, oversized length, Close zeroes secrets", func(t *testing.T) {
-		h := newMockHandler()
-		h.recvRecordFn = func([]byte) (byte, int, error) { return recordTypeHandshake, 0, nil }
-		if err := h.Handle(); err == nil {
-			t.Fatal("expected error for empty handshake record")
+		assertFailsClosed := func(label string, fn func(dst []byte) (byte, int, error)) {
+			t.Helper()
+			h := newMockHandler()
+			var closed int
+			h.closeConn = func() error { closed++; return nil }
+			h.recvRecordFn = fn
+			err := h.Handle()
+			if err == nil || errors.Is(err, net.ErrClosed) {
+				t.Fatalf("%s: expected protocol error, got %v", label, err)
+			}
+			if !h.rxBroken.Load() || !h.txBroken.Load() || closed != 1 {
+				t.Fatalf("%s: expected fail-closed, got rx=%v tx=%v closed=%d", label, h.rxBroken.Load(), h.txBroken.Load(), closed)
+			}
 		}
-		h.recvRecordFn = func(dst []byte) (byte, int, error) { dst[0] = 1; return recordTypeChangeCipherSpec, 1, nil }
-		if err := h.Handle(); err == nil {
-			t.Fatal("expected error for CCS")
-		}
-		h.recvRecordFn = func(dst []byte) (byte, int, error) {
+		assertFailsClosed("empty handshake", func([]byte) (byte, int, error) {
+			return recordTypeHandshake, 0, nil
+		})
+		assertFailsClosed("CCS", func(dst []byte) (byte, int, error) {
+			dst[0] = 1
+			return recordTypeChangeCipherSpec, 1, nil
+		})
+		assertFailsClosed("unknown handshake msgType", func(dst []byte) (byte, int, error) {
 			m := makeHandshakeMsg(13, []byte{1})
 			copy(dst, m)
 			return recordTypeHandshake, len(m), nil
-		}
-		if err := h.Handle(); err == nil {
-			t.Fatal("expected error for unknown handshake msgType")
-		}
-		h.recvRecordFn = func(dst []byte) (byte, int, error) {
+		})
+		assertFailsClosed("oversized handshake length", func(dst []byte) (byte, int, error) {
 			var hdr [4]byte
-			hdr[0] = typeNewSessionTicket
 			binary.BigEndian.PutUint32(hdr[:], 0x04020000) // >64KiB
 			copy(dst, hdr[:])
 			return recordTypeHandshake, 4, nil
-		}
-		if err := h.Handle(); err == nil {
-			t.Fatal("expected error for oversized handshake length")
-		}
+		})
+		assertFailsClosed("unknown record type", func(dst []byte) (byte, int, error) {
+			dst[0] = 1
+			return 99, 1, nil
+		})
+		assertFailsClosed("malformed alert length", func(dst []byte) (byte, int, error) {
+			dst[0] = 2
+			return recordTypeAlert, 1, nil
+		})
 
+		h := newMockHandler()
 		h.pendingPlaintext = []byte("secret-tail")
 		h.handBuf = []byte("secret-hand")
 		rawPlain := h.pendingPlaintext
@@ -898,13 +941,15 @@ func TestWriteCoalesced(t *testing.T) {
 }
 
 type fakeRawConn struct {
-	readCalls  int
-	writeCalls int
-	readFalse  int
-	writeFalse int
+	controlCalls int
+	readCalls    int
+	writeCalls   int
+	readFalse    int
+	writeFalse   int
 }
 
 func (f *fakeRawConn) Control(fn func(fd uintptr)) error {
+	f.controlCalls++
 	fn(99)
 	return nil
 }
@@ -1103,16 +1148,24 @@ func TestControlRecord_AlertsFragmentBoundsAndZeroing(t *testing.T) {
 			t.Fatalf("expected warning user_canceled to be ignored, got %v", err)
 		}
 
-		// Fatal user_canceled must still return error.
+		// Fatal user_canceled must fail closed.
+		var closed int
+		h.closeConn = func() error { closed++; return nil }
 		h.recvRecordFn = func(dst []byte) (byte, int, error) {
 			copy(dst, []byte{2, alertUserCanceled})
 			return recordTypeAlert, 2, nil
 		}
-		if err := h.Handle(); err == nil {
-			t.Fatal("expected fatal user_canceled to return error")
+		if err := h.Handle(); err == nil || errors.Is(err, net.ErrClosed) {
+			t.Fatalf("expected fatal user_canceled error, got %v", err)
+		}
+		if !h.rxBroken.Load() || !h.txBroken.Load() || closed != 1 {
+			t.Fatalf("expected fail-closed on fatal user_canceled, got rx=%v tx=%v closed=%d", h.rxBroken.Load(), h.txBroken.Load(), closed)
 		}
 
-		// Warning user_canceled mid-handshake-fragment must fail and clear handBuf.
+		// Warning user_canceled mid-handshake-fragment must fail closed and clear handBuf.
+		h = newMockHandler()
+		closed = 0
+		h.closeConn = func() error { closed++; return nil }
 		frag := make([]byte, 10)
 		for i := range frag {
 			frag[i] = 0x5A
@@ -1122,14 +1175,17 @@ func TestControlRecord_AlertsFragmentBoundsAndZeroing(t *testing.T) {
 			copy(dst, []byte{alertLevelWarning, alertUserCanceled})
 			return recordTypeAlert, 2, nil
 		}
-		if err := h.Handle(); err == nil {
-			t.Fatal("expected interleaved user_canceled during handshake fragment to fail")
+		if err := h.Handle(); err == nil || errors.Is(err, net.ErrClosed) {
+			t.Fatalf("expected interleaved user_canceled error, got %v", err)
 		}
-		if h.handBuf != nil || frag[0] != 0 {
-			t.Fatal("expected handBuf cleared and zeroed on interleaved warning alert")
+		if h.handBuf != nil || frag[0] != 0 || !h.rxBroken.Load() || !h.txBroken.Load() || closed != 1 {
+			t.Fatal("expected handBuf zeroed and fail-closed on interleaved warning alert")
 		}
 
-		// close_notify mid-fragment still returns io.EOF cleanly and clears handBuf.
+		// close_notify mid-fragment returns io.EOF, latches rxEOF, and clears handBuf without failing TX.
+		h = newMockHandler()
+		closed = 0
+		h.closeConn = func() error { closed++; return nil }
 		frag2 := []byte{0x11, 0x22, 0x33}
 		h.handBuf = frag2
 		h.recvRecordFn = func(dst []byte) (byte, int, error) {
@@ -1139,22 +1195,25 @@ func TestControlRecord_AlertsFragmentBoundsAndZeroing(t *testing.T) {
 		if err := h.Handle(); !errors.Is(err, io.EOF) {
 			t.Fatalf("expected io.EOF for close_notify mid-fragment, got %v", err)
 		}
-		if h.handBuf != nil || frag2[0] != 0 {
-			t.Fatal("expected handBuf cleared and zeroed on close_notify")
+		if h.handBuf != nil || frag2[0] != 0 || !h.rxEOF.Load() || h.txBroken.Load() || closed != 0 {
+			t.Fatal("expected handBuf zeroed, rxEOF latched, and TX open on close_notify")
 		}
 
-		// Fatal alert mid-fragment returns alert error and clears handBuf.
+		// Fatal alert mid-fragment fails closed and clears handBuf.
+		h = newMockHandler()
+		closed = 0
+		h.closeConn = func() error { closed++; return nil }
 		frag3 := []byte{0xAA, 0xBB}
 		h.handBuf = frag3
 		h.recvRecordFn = func(dst []byte) (byte, int, error) {
 			copy(dst, []byte{2, 20})
 			return recordTypeAlert, 2, nil
 		}
-		if err := h.Handle(); err == nil || errors.Is(err, io.EOF) {
+		if err := h.Handle(); err == nil || errors.Is(err, io.EOF) || errors.Is(err, net.ErrClosed) {
 			t.Fatalf("expected fatal alert error mid-fragment, got %v", err)
 		}
-		if h.handBuf != nil || frag3[0] != 0 {
-			t.Fatal("expected handBuf cleared and zeroed on fatal alert")
+		if h.handBuf != nil || frag3[0] != 0 || !h.rxBroken.Load() || !h.txBroken.Load() || closed != 1 {
+			t.Fatal("expected handBuf zeroed and fail-closed on fatal alert")
 		}
 	})
 
@@ -1486,10 +1545,10 @@ func TestConnClose_ClearsCaptureAndRacesSafelyWithPromotion(t *testing.T) {
 			Certificates: []gotls.Certificate{cert},
 			MinVersion:   gotls.VersionTLS13,
 		}).(*Conn)
-		cli := Client(cliRaw, &gotls.Config{
+		cli := clientWithKeyCaptureForTest(cliRaw, &gotls.Config{
 			InsecureSkipVerify: true,
 			MinVersion:         gotls.VersionTLS13,
-		}).(*Conn)
+		})
 
 		errCh := make(chan error, 1)
 		go func() { errCh <- srv.Handshake() }()
@@ -1666,10 +1725,10 @@ func handshakedTLS13Pair(t *testing.T, cert gotls.Certificate) (cli, srv *Conn) 
 		Certificates: []gotls.Certificate{cert},
 		MinVersion:   gotls.VersionTLS13,
 	}).(*Conn)
-	cli = Client(cliRaw, &gotls.Config{
+	cli = clientWithKeyCaptureForTest(cliRaw, &gotls.Config{
 		InsecureSkipVerify: true,
 		MinVersion:         gotls.VersionTLS13,
-	}).(*Conn)
+	})
 	errCh := make(chan error, 1)
 	go func() { errCh <- srv.Handshake() }()
 	if err := cli.Handshake(); err != nil {
@@ -1893,4 +1952,944 @@ func TestConnCloseWrite_PromotionAtomicityOnHandshakedConn(t *testing.T) {
 			_ = srv.Close()
 		}
 	})
+}
+
+type fakeTCPProviderPtr struct {
+	net.Conn
+	tcp *net.TCPConn
+	ok  bool
+}
+
+func (f *fakeTCPProviderPtr) UnderlyingTCPConn() (*net.TCPConn, bool) {
+	return f.tcp, f.ok
+}
+
+type fakeUnwrapConn struct {
+	net.Conn
+	inner net.Conn
+}
+
+func (f *fakeUnwrapConn) UnwrapConn() net.Conn {
+	return f.inner
+}
+
+func TestUnwrapTCPConn_Hardening(t *testing.T) {
+	var nilPtrProvider *fakeTCPProviderPtr
+	if tc, ok := UnwrapTCPConn(nilPtrProvider); ok || tc != nil {
+		t.Fatal("expected typed-nil *fakeTCPProviderPtr to return (nil, false)")
+	}
+	var nilUnwrap *fakeUnwrapConn
+	if tc, ok := UnwrapTCPConn(nilUnwrap); ok || tc != nil {
+		t.Fatal("expected typed-nil *fakeUnwrapConn to return (nil, false)")
+	}
+	var nilProxy *proxyproto.Conn
+	if tc, ok := UnwrapTCPConn(nilProxy); ok || tc != nil {
+		t.Fatal("expected typed-nil *proxyproto.Conn to return (nil, false)")
+	}
+	if tc, ok := UnwrapTCPConn(fakeTCPProvider{tcp: nil, ok: true}); ok || tc != nil {
+		t.Fatal("expected (nil, true) provider to return (nil, false)")
+	}
+
+	// Self-cycle and 2-node cycle terminate safely within bound.
+	self := &fakeUnwrapConn{}
+	self.inner = self
+	if tc, ok := UnwrapTCPConn(self); ok || tc != nil {
+		t.Fatal("expected self-cycle to return (nil, false)")
+	}
+	a := &fakeUnwrapConn{}
+	b := &fakeUnwrapConn{inner: a}
+	a.inner = b
+	if tc, ok := UnwrapTCPConn(a); ok || tc != nil {
+		t.Fatal("expected 2-node cycle to return (nil, false)")
+	}
+
+	cli, srv := mustLoopbackTCPPair(t)
+
+	// Depth > 8 terminates fail-closed.
+	var deep net.Conn = cli
+	for range 9 {
+		deep = &fakeUnwrapConn{inner: deep}
+	}
+	if tc, ok := UnwrapTCPConn(deep); ok || tc != nil {
+		t.Fatal("expected wrapper chain depth > 8 to return (nil, false)")
+	}
+
+	// Valid UnwrapConn wrapping proxyproto.Conn fails closed before drain and succeeds after.
+	pc := proxyproto.NewConn(srv)
+	wrapped := &fakeUnwrapConn{inner: pc}
+	if tc, ok := UnwrapTCPConn(wrapped); ok || tc != nil {
+		t.Fatal("expected unread proxyproto inside UnwrapConn to fail closed")
+	}
+	if tc, ok := unwrapRawTCPConn(wrapped); !ok || tc != srv {
+		t.Fatalf("expected unwrapRawTCPConn to reach underlying *net.TCPConn, got (%p, %v)", tc, ok)
+	}
+	if _, err := cli.Write([]byte("PROXY TCP4 198.51.100.1 198.51.100.2 1234 443\r\nX")); err != nil {
+		t.Fatal(err)
+	}
+	one := make([]byte, 1)
+	if _, err := io.ReadFull(pc, one); err != nil {
+		t.Fatal(err)
+	}
+	if tc, ok := UnwrapTCPConn(wrapped); !ok || tc != srv {
+		t.Fatalf("expected drained proxyproto inside UnwrapConn to unwrap, got (%p, %v)", tc, ok)
+	}
+}
+
+func TestControlRecord_StickyEOF_MidFragmentFIN_AndFloodFailClosed(t *testing.T) {
+	t.Run("post close_notify Read and Handle return sticky io.EOF without calling socket Read", func(t *testing.T) {
+		st, peer, h, closes := newTestKTLSState(t)
+		go io.Copy(io.Discard, peer)
+
+		recvCalls := 0
+		h.recvRecordFn = func(dst []byte) (byte, int, error) {
+			recvCalls++
+			if recvCalls == 1 {
+				copy(dst, []byte{alertLevelWarning, alertCloseNotify})
+				return recordTypeAlert, 2, nil
+			}
+			t.Fatal("recvRecord must not be called after close_notify")
+			return 0, 0, nil
+		}
+		readCalls := 0
+		_, err := st.readWith(make([]byte, 16), func([]byte) (int, error) {
+			readCalls++
+			if readCalls == 1 {
+				return 0, unix.EIO
+			}
+			t.Fatal("readConn must not be called after close_notify")
+			return 0, nil
+		})
+		if !errors.Is(err, io.EOF) {
+			t.Fatalf("first readWith = %v, want io.EOF", err)
+		}
+		// Post-close_notify plaintext on wire must never be delivered.
+		n, err := st.readWith(make([]byte, 16), func(dst []byte) (int, error) {
+			t.Fatal("readConn called after close_notify")
+			copy(dst, "smuggled")
+			return 8, nil
+		})
+		if n != 0 || !errors.Is(err, io.EOF) {
+			t.Fatalf("second readWith = (%d, %v), want (0, io.EOF)", n, err)
+		}
+		if err := h.Handle(); !errors.Is(err, io.EOF) {
+			t.Fatalf("Handle after close_notify = %v, want io.EOF", err)
+		}
+		// TX remains open for half-close (RFC 8446 §6.1).
+		if closes.Load() != 0 || h.txBroken.Load() {
+			t.Fatalf("expected TX open after close_notify, got closes=%d txBroken=%v", closes.Load(), h.txBroken.Load())
+		}
+		if wn, werr := st.Write([]byte("still-writable")); werr != nil || wn != len("still-writable") {
+			t.Fatalf("Write after peer close_notify = (%d, %v)", wn, werr)
+		}
+	})
+
+	t.Run("fatal alert fails closed for subsequent Read, Write, and Handle", func(t *testing.T) {
+		st, _, h, closes := newTestKTLSState(t)
+		h.recvRecordFn = func(dst []byte) (byte, int, error) {
+			copy(dst, []byte{2, 20}) // bad_record_mac
+			return recordTypeAlert, 2, nil
+		}
+		_, err := st.readWith(make([]byte, 16), func([]byte) (int, error) { return 0, unix.EIO })
+		if err == nil || errors.Is(err, io.EOF) {
+			t.Fatalf("expected fatal alert error, got %v", err)
+		}
+		if !h.rxBroken.Load() || !h.txBroken.Load() || closes.Load() != 1 {
+			t.Fatalf("expected rxBroken/txBroken/closed=1, got %v/%v/%d", h.rxBroken.Load(), h.txBroken.Load(), closes.Load())
+		}
+		if _, err := st.Read(make([]byte, 8)); !errors.Is(err, net.ErrClosed) {
+			t.Fatalf("Read after fatal alert = %v, want net.ErrClosed", err)
+		}
+		if _, err := st.Write([]byte("x")); !errors.Is(err, net.ErrClosed) {
+			t.Fatalf("Write after fatal alert = %v, want net.ErrClosed", err)
+		}
+		if err := h.Handle(); !errors.Is(err, net.ErrClosed) {
+			t.Fatalf("Handle after fatal alert = %v, want net.ErrClosed", err)
+		}
+	})
+
+	t.Run("TCP FIN mid-fragment zeroes handBuf, fails closed, returns ErrUnexpectedEOF", func(t *testing.T) {
+		h := newMockHandler()
+		var closed int
+		h.closeConn = func() error { closed++; return nil }
+		frag := []byte{typeNewSessionTicket, 0, 0, 50, 0xAA, 0xBB, 0xCC}
+		h.handBuf = frag
+		h.recvRecordFn = func([]byte) (byte, int, error) {
+			return 0, 0, io.EOF
+		}
+		err := h.Handle()
+		if !errors.Is(err, io.ErrUnexpectedEOF) {
+			t.Fatalf("expected io.ErrUnexpectedEOF, got %v", err)
+		}
+		if h.handBuf != nil || !h.rxBroken.Load() || !h.txBroken.Load() || closed != 1 {
+			t.Fatalf("expected cleared handBuf and fail-closed, got handBuf=%v rx=%v tx=%v closed=%d",
+				h.handBuf, h.rxBroken.Load(), h.txBroken.Load(), closed)
+		}
+		for i, b := range frag {
+			if b != 0 {
+				t.Fatalf("frag[%d] not zeroed: 0x%02x", i, b)
+			}
+		}
+	})
+
+	t.Run("maxConsecutiveControlRecords zeroes handBuf and fails closed", func(t *testing.T) {
+		st, _, h, closes := newTestKTLSState(t)
+		h.isClient = true
+		rawFrag := make([]byte, 0, 128)
+		h.recvRecordFn = func(dst []byte) (byte, int, error) {
+			if len(h.handBuf) == 0 {
+				hdr := []byte{typeNewSessionTicket, 0, 0, 100, 0x5A}
+				copy(dst, hdr)
+				return recordTypeHandshake, len(hdr), nil
+			}
+			rawFrag = h.handBuf
+			dst[0] = 0x5A
+			return recordTypeHandshake, 1, nil
+		}
+		_, err := st.readWith(make([]byte, 16), func([]byte) (int, error) {
+			return 0, unix.EIO
+		})
+		if err == nil || !strings.Contains(err.Error(), "consecutive control records") {
+			t.Fatalf("expected consecutive control records error, got %v", err)
+		}
+		if h.handBuf != nil || !h.rxBroken.Load() || !h.txBroken.Load() || closes.Load() != 1 {
+			t.Fatalf("expected handBuf cleared and fail-closed, got handBuf=%v rx=%v tx=%v closes=%d",
+				h.handBuf, h.rxBroken.Load(), h.txBroken.Load(), closes.Load())
+		}
+		for i, b := range rawFrag {
+			if b != 0 {
+				t.Fatalf("rawFrag[%d] not zeroed: 0x%02x", i, b)
+			}
+		}
+	})
+
+	t.Run("Read(nil) pumps mid-fragment handshake immediately", func(t *testing.T) {
+		st, _, h, closes := newTestKTLSState(t)
+		h.isClient = true
+		h.handBuf = []byte{typeNewSessionTicket, 0, 0, 20, 1, 2}
+		h.recvRecordFn = func(dst []byte) (byte, int, error) {
+			copy(dst, "interleaved")
+			return recordTypeApplicationData, 11, nil
+		}
+		_, err := st.readWith(nil, func([]byte) (int, error) {
+			t.Fatal("readConn must not be called while handBuf is non-empty on Read(nil)")
+			return 0, nil
+		})
+		if err == nil || !strings.Contains(err.Error(), "interleaved") {
+			t.Fatalf("expected interleaved appdata error on Read(nil), got %v", err)
+		}
+		if !h.rxBroken.Load() || !h.txBroken.Load() || closes.Load() != 1 {
+			t.Fatalf("expected fail-closed, got rx=%v tx=%v closes=%d", h.rxBroken.Load(), h.txBroken.Load(), closes.Load())
+		}
+	})
+
+	t.Run("appendHandBuf zeroes old backing slice on growth", func(t *testing.T) {
+		h := newMockHandler()
+		first := []byte{typeNewSessionTicket, 0, 0, 100, 0xDE, 0xAD}
+		h.handBuf = make([]byte, len(first), len(first))
+		copy(h.handBuf, first)
+		oldBacking := h.handBuf
+		h.appendHandBuf([]byte{0xBE, 0xEF, 0x01, 0x02})
+		for i, b := range oldBacking {
+			if b != 0 {
+				t.Fatalf("oldBacking[%d] not zeroed on growth: 0x%02x", i, b)
+			}
+		}
+		if len(h.handBuf) != len(first)+4 || h.handBuf[len(first)] != 0xBE {
+			t.Fatalf("unexpected grown handBuf: %x", h.handBuf)
+		}
+	})
+}
+
+func TestControlRecord_NewSessionTicketRejectedOnServer(t *testing.T) {
+	t.Run("server rejects complete client NewSessionTicket and fails closed", func(t *testing.T) {
+		h := newMockHandlerWithRole(false)
+		var closed int
+		h.closeConn = func() error { closed++; return nil }
+		nst := makeHandshakeMsg(typeNewSessionTicket, []byte{1, 2, 3, 4})
+		h.recvRecordFn = func(dst []byte) (byte, int, error) {
+			copy(dst, nst)
+			return recordTypeHandshake, len(nst), nil
+		}
+		err := h.Handle()
+		if err == nil || !strings.Contains(err.Error(), "NewSessionTicket") {
+			t.Fatalf("expected NewSessionTicket error on server, got %v", err)
+		}
+		if h.handBuf != nil || !h.rxBroken.Load() || !h.txBroken.Load() || closed != 1 {
+			t.Fatalf("expected fail-closed on server NST, got handBuf=%v rx=%v tx=%v closed=%d",
+				h.handBuf, h.rxBroken.Load(), h.txBroken.Load(), closed)
+		}
+	})
+
+	t.Run("server rejects fragmented client NewSessionTicket immediately", func(t *testing.T) {
+		h := newMockHandlerWithRole(false)
+		var closed int
+		h.closeConn = func() error { closed++; return nil }
+		frag := []byte{typeNewSessionTicket, 0, 1, 0, 0xAA, 0xBB}
+		h.recvRecordFn = func(dst []byte) (byte, int, error) {
+			copy(dst, frag)
+			return recordTypeHandshake, len(frag), nil
+		}
+		if err := h.Handle(); err == nil || !strings.Contains(err.Error(), "NewSessionTicket") {
+			t.Fatalf("expected immediate NewSessionTicket rejection on fragmented header, got %v", err)
+		}
+		if h.handBuf != nil || !h.rxBroken.Load() || !h.txBroken.Load() || closed != 1 {
+			t.Fatalf("expected fail-closed, got handBuf=%v rx=%v tx=%v closed=%d",
+				h.handBuf, h.rxBroken.Load(), h.txBroken.Load(), closed)
+		}
+	})
+
+	t.Run("client allows server NewSessionTicket", func(t *testing.T) {
+		h := newMockHandlerWithRole(true)
+		nst := makeHandshakeMsg(typeNewSessionTicket, []byte{1, 2, 3, 4})
+		h.recvRecordFn = func(dst []byte) (byte, int, error) {
+			copy(dst, nst)
+			return recordTypeHandshake, len(nst), nil
+		}
+		if err := h.Handle(); err != nil {
+			t.Fatalf("client should allow NewSessionTicket, got %v", err)
+		}
+		if h.rxBroken.Load() || h.txBroken.Load() {
+			t.Fatal("client handler should stay open after NewSessionTicket")
+		}
+	})
+}
+
+func TestControlRecord_DeferredKeyUpdate1(t *testing.T) {
+	t.Run("defers when txMu held and flushes before next Write and WithTXLock", func(t *testing.T) {
+		for _, mode := range []string{"Write", "WithTXLock"} {
+			t.Run(mode, func(t *testing.T) {
+				st, peer, h, closes := newTestKTLSState(t)
+				go io.Copy(io.Discard, peer)
+
+				var events []string
+				var mu sync.Mutex
+				record := func(e string) {
+					mu.Lock()
+					events = append(events, e)
+					mu.Unlock()
+				}
+				h.recvRecordFn = func(dst []byte) (byte, int, error) {
+					ku := makeHandshakeMsg(typeKeyUpdate, []byte{1})
+					copy(dst, ku)
+					return recordTypeHandshake, len(ku), nil
+				}
+				h.sendRecordFn = func(typ byte, data []byte) (bool, error) {
+					if typ == recordTypeHandshake && bytes.Equal(data, []byte{typeKeyUpdate, 0, 0, 1, 0}) {
+						record("SEND_KU0")
+					}
+					return true, nil
+				}
+				h.setCryptoInfoFn = func(dir int, _ uint16, _ uint16, _, _, _ []byte) error {
+					if dir == TLS_RX {
+						record("ROTATE_RX")
+					} else {
+						record("ROTATE_TX")
+					}
+					return nil
+				}
+
+				// Hold txMu simulating a blocked TX write/splice.
+				h.txMu.Lock()
+				done := make(chan error, 1)
+				go func() { done <- h.Handle() }()
+				select {
+				case err := <-done:
+					if err != nil {
+						h.txMu.Unlock()
+						t.Fatalf("Handle while txMu held failed: %v", err)
+					}
+				case <-time.After(time.Second):
+					h.txMu.Unlock()
+					t.Fatal("Handle blocked on txMu during peer KeyUpdate(1)")
+				}
+				if !h.txKeyUpdatePending.Load() {
+					h.txMu.Unlock()
+					t.Fatal("expected txKeyUpdatePending=true when txMu busy")
+				}
+				h.txMu.Unlock()
+
+				if mode == "Write" {
+					if n, err := st.Write([]byte("after-ku")); err != nil || n != 8 {
+						t.Fatalf("Write = (%d, %v)", n, err)
+					}
+					record("APP_DONE")
+				} else {
+					if n, err := st.WithTXLock(func(tc *net.TCPConn) (int64, error) {
+						record("APP_FN")
+						wn, werr := tc.Write([]byte("after-ku"))
+						return int64(wn), werr
+					}); err != nil || n != 8 {
+						t.Fatalf("WithTXLock = (%d, %v)", n, err)
+					}
+				}
+				if h.txKeyUpdatePending.Load() {
+					t.Fatal("expected txKeyUpdatePending cleared after flush")
+				}
+				if closes.Load() != 0 {
+					t.Fatalf("unexpected closes=%d", closes.Load())
+				}
+				want := "ROTATE_RX,SEND_KU0,ROTATE_TX,APP_DONE"
+				if mode == "WithTXLock" {
+					want = "ROTATE_RX,SEND_KU0,ROTATE_TX,APP_FN"
+				}
+				if got := strings.Join(events, ","); got != want {
+					t.Fatalf("events = %s, want %s", got, want)
+				}
+			})
+		}
+	})
+
+	t.Run("0-byte EAGAIN leaves txKeyUpdatePending set without parking or failing RX", func(t *testing.T) {
+		rc := &fakeRawConn{}
+		var gotFlags int
+		sent, err := sendControlRecordNonBlockWith(rc, recordTypeHandshake, []byte{typeKeyUpdate, 0, 0, 1, 0}, func(_ int, _, _ []byte, _ unix.Sockaddr, flags int) (int, error) {
+			gotFlags = flags
+			return -1, syscall.EAGAIN
+		})
+		if sent || !errors.Is(err, errWouldBlock) {
+			t.Fatalf("got (%v, %v), want (false, errWouldBlock)", sent, err)
+		}
+		if rc.controlCalls != 1 || rc.writeCalls != 0 || rc.writeFalse != 0 {
+			t.Fatalf("non-blocking send must use RawConn.Control without RawConn.Write (control=%d write=%d writeFalse=%d)",
+				rc.controlCalls, rc.writeCalls, rc.writeFalse)
+		}
+		if gotFlags&unix.MSG_DONTWAIT == 0 {
+			t.Fatalf("expected MSG_DONTWAIT flag, got 0x%x", gotFlags)
+		}
+
+		// Verify real TCP socket parked inside RawConn.Write (holding poll.FD writeLock)
+		// does NOT block sendControlRecordNonBlock.
+		cli, _ := mustLoopbackTCPPair(t)
+		rawTCP, err := cli.SyscallConn()
+		if err != nil {
+			t.Fatal(err)
+		}
+		parked := make(chan struct{})
+		release := make(chan struct{})
+		parkDone := make(chan struct{})
+		go func() {
+			defer close(parkDone)
+			_ = rawTCP.Write(func(uintptr) bool {
+				close(parked)
+				<-release
+				return true
+			})
+		}()
+		<-parked
+		nbDone := make(chan struct{})
+		go func() {
+			defer close(nbDone)
+			_, _ = sendControlRecordNonBlock(rawTCP, recordTypeHandshake, []byte{typeKeyUpdate, 0, 0, 1, 0})
+		}()
+		select {
+		case <-nbDone:
+		case <-time.After(time.Second):
+			close(release)
+			<-parkDone
+			t.Fatal("sendControlRecordNonBlock blocked while RawConn.Write held poll.FD writeLock")
+		}
+		close(release)
+		<-parkDone
+
+		// Partial write (n > 0) with EAGAIN still reports wireSent=true and fails closed TX.
+		sentPartial, errPartial := sendControlRecordNonBlockWith(rc, recordTypeHandshake, []byte{typeKeyUpdate, 0, 0, 1, 0}, func(int, []byte, []byte, unix.Sockaddr, int) (int, error) {
+			return 2, syscall.EAGAIN
+		})
+		if !sentPartial || errPartial == nil {
+			t.Fatalf("partial non-block send = (%v, %v), want (true, non-nil)", sentPartial, errPartial)
+		}
+
+		st, peer, h, closes := newTestKTLSState(t)
+		go io.Copy(io.Discard, peer)
+		sendAttempt := 0
+		h.sendRecordFn = func(byte, []byte) (bool, error) {
+			sendAttempt++
+			if sendAttempt == 1 {
+				return false, errWouldBlock
+			}
+			return true, nil
+		}
+		txRotations := 0
+		h.setCryptoInfoFn = func(dir int, _ uint16, _ uint16, _, _, _ []byte) error {
+			if dir == TLS_TX {
+				txRotations++
+			}
+			return nil
+		}
+		h.recvRecordFn = func(dst []byte) (byte, int, error) {
+			ku := makeHandshakeMsg(typeKeyUpdate, []byte{1})
+			copy(dst, ku)
+			return recordTypeHandshake, len(ku), nil
+		}
+		if err := h.Handle(); err != nil {
+			t.Fatalf("Handle on EAGAIN must not fail RX, got %v", err)
+		}
+		if !h.txKeyUpdatePending.Load() || h.rxBroken.Load() || h.txBroken.Load() || closes.Load() != 0 {
+			t.Fatalf("unexpected state after EAGAIN: pending=%v rx=%v tx=%v closes=%d",
+				h.txKeyUpdatePending.Load(), h.rxBroken.Load(), h.txBroken.Load(), closes.Load())
+		}
+		if _, err := st.Write([]byte("flush")); err != nil {
+			t.Fatalf("Write flush failed: %v", err)
+		}
+		if sendAttempt != 2 || txRotations != 1 || h.txKeyUpdatePending.Load() {
+			t.Fatalf("expected flush on Write: sendAttempt=%d txRotations=%d pending=%v",
+				sendAttempt, txRotations, h.txKeyUpdatePending.Load())
+		}
+	})
+
+	t.Run("CloseWrite and Close clear txKeyUpdatePending without sending KeyUpdate(0)", func(t *testing.T) {
+		st, _, h, _ := newTestKTLSState(t)
+		h.txKeyUpdatePending.Store(true)
+		h.sendRecordFn = func(typ byte, data []byte) (bool, error) {
+			if typ == recordTypeHandshake {
+				t.Fatal("CloseWrite must not send KeyUpdate(0)")
+			}
+			return true, nil
+		}
+		if err := st.CloseWrite(false); err != nil {
+			t.Fatalf("CloseWrite: %v", err)
+		}
+		if h.txKeyUpdatePending.Load() {
+			t.Fatal("expected txKeyUpdatePending cleared on CloseWrite")
+		}
+
+		st2, _, h2, _ := newTestKTLSState(t)
+		h2.txKeyUpdatePending.Store(true)
+		h2.sendRecordFn = func(typ byte, _ []byte) (bool, error) {
+			if typ == recordTypeHandshake {
+				t.Fatal("Close must not send KeyUpdate(0)")
+			}
+			return true, nil
+		}
+		if err := st2.Close(true); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		if h2.txKeyUpdatePending.Load() {
+			t.Fatal("expected txKeyUpdatePending cleared on Close")
+		}
+	})
+
+	t.Run("partial KeyUpdate(1) send fails closed TX", func(t *testing.T) {
+		h := newMockHandler()
+		var closed int
+		h.closeConn = func() error { closed++; return nil }
+		h.recvRecordFn = func(dst []byte) (byte, int, error) {
+			ku := makeHandshakeMsg(typeKeyUpdate, []byte{1})
+			copy(dst, ku)
+			return recordTypeHandshake, len(ku), nil
+		}
+		h.setCryptoInfoFn = func(int, uint16, uint16, []byte, []byte, []byte) error { return nil }
+		h.sendRecordFn = func(byte, []byte) (bool, error) { return true, io.ErrShortWrite }
+		err := h.Handle()
+		if !isKeyRotationDesync(err) || !h.txBroken.Load() || closed != 1 || h.txKeyUpdatePending.Load() {
+			t.Fatalf("expected desync fail-closed on partial send, got err=%v txBroken=%v closed=%d pending=%v",
+				err, h.txBroken.Load(), closed, h.txKeyUpdatePending.Load())
+		}
+	})
+}
+
+func TestControlRecord_RecvNegativeCases(t *testing.T) {
+	rc := &fakeRawConn{}
+	buf := make([]byte, 16)
+
+	for _, tc := range []struct {
+		name string
+		fn   func(fd int, p, oob []byte, flags int) (int, int, int, syscall.Sockaddr, error)
+	}{
+		{
+			name: "MSG_TRUNC",
+			fn: func(int, []byte, []byte, int) (int, int, int, syscall.Sockaddr, error) {
+				return 4, 0, syscall.MSG_TRUNC, nil, nil
+			},
+		},
+		{
+			name: "MSG_CTRUNC",
+			fn: func(int, []byte, []byte, int) (int, int, int, syscall.Sockaddr, error) {
+				return 4, 0, syscall.MSG_CTRUNC, nil, nil
+			},
+		},
+		{
+			name: "malformed cmsg len too small",
+			fn: func(_ int, _, oob []byte, _ int) (int, int, int, syscall.Sockaddr, error) {
+				hdr := (*syscall.Cmsghdr)(unsafe.Pointer(&oob[0]))
+				hdr.Level = SOL_TLS
+				hdr.Type = TLS_GET_RECORD_TYPE
+				hdr.SetLen(1)
+				return 2, syscall.CmsgSpace(1), 0, nil, nil
+			},
+		},
+		{
+			name: "missing TLS_GET_RECORD_TYPE",
+			fn: func(_ int, _, oob []byte, _ int) (int, int, int, syscall.Sockaddr, error) {
+				hdr := (*syscall.Cmsghdr)(unsafe.Pointer(&oob[0]))
+				hdr.Level = syscall.SOL_SOCKET
+				hdr.Type = 99
+				hdr.SetLen(syscall.CmsgLen(1))
+				return 2, syscall.CmsgSpace(1), 0, nil, nil
+			},
+		},
+		{
+			name: "recordType zero",
+			fn: func(_ int, _, oob []byte, _ int) (int, int, int, syscall.Sockaddr, error) {
+				hdr := (*syscall.Cmsghdr)(unsafe.Pointer(&oob[0]))
+				hdr.Level = SOL_TLS
+				hdr.Type = TLS_GET_RECORD_TYPE
+				hdr.SetLen(syscall.CmsgLen(1))
+				oob[syscall.CmsgLen(0)] = 0
+				return 2, syscall.CmsgSpace(1), 0, nil, nil
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, _, err := recvControlRecordWith(rc, buf, tc.fn)
+			if err == nil || !isControlRecordProtocolError(err) {
+				t.Fatalf("expected controlRecordProtocolError, got %v", err)
+			}
+			h := newMockHandler()
+			var closed int
+			h.closeConn = func() error { closed++; return nil }
+			h.recvRecordFn = func([]byte) (byte, int, error) { return 0, 0, err }
+			if herr := h.Handle(); herr == nil {
+				t.Fatal("expected Handle error")
+			}
+			if !h.rxBroken.Load() || !h.txBroken.Load() || closed != 1 {
+				t.Fatalf("expected fail-closed on %s, got rx=%v tx=%v closed=%d", tc.name, h.rxBroken.Load(), h.txBroken.Load(), closed)
+			}
+		})
+	}
+
+	t.Run("0-byte ApplicationData with valid cmsg returns (0, nil)", func(t *testing.T) {
+		typ, n, err := recvControlRecordWith(rc, buf, func(_ int, _, oob []byte, _ int) (int, int, int, syscall.Sockaddr, error) {
+			hdr := (*syscall.Cmsghdr)(unsafe.Pointer(&oob[0]))
+			hdr.Level = SOL_TLS
+			hdr.Type = TLS_GET_RECORD_TYPE
+			hdr.SetLen(syscall.CmsgLen(1))
+			oob[syscall.CmsgLen(0)] = recordTypeApplicationData
+			return 0, syscall.CmsgSpace(1), 0, nil, nil
+		})
+		if err != nil || typ != recordTypeApplicationData || n != 0 {
+			t.Fatalf("got (%d, %d, %v), want (23, 0, nil)", typ, n, err)
+		}
+	})
+
+	t.Run("read deadline timeout does not fail closed", func(t *testing.T) {
+		h := newMockHandler()
+		var closed int
+		h.closeConn = func() error { closed++; return nil }
+		h.recvRecordFn = func([]byte) (byte, int, error) { return 0, 0, os.ErrDeadlineExceeded }
+		if err := h.Handle(); !errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatalf("expected ErrDeadlineExceeded, got %v", err)
+		}
+		if h.rxBroken.Load() || h.txBroken.Load() || closed != 0 {
+			t.Fatalf("timeout must not fail closed: rx=%v tx=%v closed=%d", h.rxBroken.Load(), h.txBroken.Load(), closed)
+		}
+	})
+}
+
+func TestConnCloseWrite_SuppressedProxyProtoConcurrentWithRead(t *testing.T) {
+	cert := generateTestCert(t)
+	cliRaw, srvRaw := mustLoopbackTCPPair(t)
+
+	// Wrap server TCPConn in *proxyproto.Conn and coalesce PROXY v1 header + TLS bytes.
+	pc := proxyproto.NewConn(srvRaw)
+	srv := Server(pc, &gotls.Config{
+		Certificates: []gotls.Certificate{cert},
+		MinVersion:   gotls.VersionTLS13,
+	}).(*Conn)
+	defer srv.Close()
+
+	if _, err := cliRaw.Write([]byte("PROXY TCP4 203.0.113.10 198.51.100.1 40000 443\r\n")); err != nil {
+		t.Fatal(err)
+	}
+	cli := Client(cliRaw, &gotls.Config{
+		InsecureSkipVerify: true,
+		MinVersion:         gotls.VersionTLS13,
+	}).(*Conn)
+	defer cli.Close()
+
+	errCh := make(chan error, 1)
+	go func() { errCh <- srv.Handshake() }()
+	if err := cli.Handshake(); err != nil {
+		t.Fatalf("cli.Handshake: %v", err)
+	}
+	if err := <-errCh; err != nil {
+		t.Fatalf("srv.Handshake: %v", err)
+	}
+
+	// Also verify CloseWrite sends FIN even when a fresh *proxyproto.Conn has unread bufReader.
+	cliRaw2, srvRaw2 := mustLoopbackTCPPair(t)
+	pc2 := proxyproto.NewConn(srvRaw2)
+	c2 := &Conn{Conn: gotls.Server(pc2, &gotls.Config{Certificates: []gotls.Certificate{cert}})}
+	c2.SuppressCloseNotify()
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		_, _ = cliRaw2.Write([]byte("PROXY TCP4 203.0.113.11 198.51.100.1 40001 443\r\nHELLO"))
+		_ = pc2.SetReadDeadline(time.Now().Add(time.Second))
+		buf := make([]byte, 5)
+		_, _ = io.ReadFull(pc2, buf)
+	}()
+	var cwErr error
+	go func() {
+		defer wg.Done()
+		cwErr = c2.CloseWrite()
+	}()
+	wg.Wait()
+	if cwErr != nil {
+		t.Fatalf("suppressed CloseWrite on *proxyproto.Conn failed: %v", cwErr)
+	}
+	_ = cliRaw2.SetReadDeadline(time.Now().Add(time.Second))
+	if _, err := cliRaw2.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
+		t.Fatalf("expected peer io.EOF (TCP FIN) from suppressed CloseWrite on unread *proxyproto.Conn, got %v", err)
+	}
+
+	// Race suppressed CloseWrite vs Read on the handshaked TLS *proxyproto.Conn.
+	srv.SuppressCloseNotify()
+	readDone := make(chan struct{})
+	go func() {
+		defer close(readDone)
+		_ = srv.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+		_, _ = srv.Read(make([]byte, 16))
+	}()
+	if err := srv.CloseWrite(); err != nil {
+		t.Fatalf("srv.CloseWrite: %v", err)
+	}
+	_ = cli.SetReadDeadline(time.Now().Add(time.Second))
+	if _, err := cli.Read(make([]byte, 16)); !errors.Is(err, io.EOF) {
+		t.Fatalf("expected cli io.EOF from srv TCP FIN, got %v", err)
+	}
+	<-readDone
+}
+
+type stalledWriteConn struct {
+	net.Conn
+	stallWrite atomic.Bool
+	closed     chan struct{}
+	closeOnce  sync.Once
+}
+
+func newStalledWriteConn(inner net.Conn) *stalledWriteConn {
+	return &stalledWriteConn{Conn: inner, closed: make(chan struct{})}
+}
+
+func (c *stalledWriteConn) Write(p []byte) (int, error) {
+	if c.stallWrite.Load() {
+		<-c.closed
+		return 0, net.ErrClosed
+	}
+	return c.Conn.Write(p)
+}
+
+func (c *stalledWriteConn) SetWriteDeadline(time.Time) error {
+	// Intentionally ignore write deadline to simulate crypto/tls overwriting it to 5s.
+	return nil
+}
+
+func (c *stalledWriteConn) Close() error {
+	c.closeOnce.Do(func() { close(c.closed) })
+	return c.Conn.Close()
+}
+
+func TestUserspaceClose_BoundedBy250msAfterFunc(t *testing.T) {
+	cert := generateTestCert(t)
+
+	t.Run("Conn.Close", func(t *testing.T) {
+		cliRaw, srvRaw := mustLoopbackTCPPair(t)
+		stalled := newStalledWriteConn(cliRaw)
+		srv := gotls.Server(srvRaw, &gotls.Config{Certificates: []gotls.Certificate{cert}})
+		cli := Client(stalled, &gotls.Config{InsecureSkipVerify: true}).(*Conn)
+		defer srv.Close()
+
+		errCh := make(chan error, 1)
+		go func() { errCh <- srv.Handshake() }()
+		if err := cli.Handshake(); err != nil {
+			t.Fatal(err)
+		}
+		if err := <-errCh; err != nil {
+			t.Fatal(err)
+		}
+
+		stalled.stallWrite.Store(true)
+		start := time.Now()
+		_ = cli.Close()
+		elapsed := time.Since(start)
+		if elapsed > 2*time.Second {
+			t.Fatalf("Conn.Close took %v (expected ~%v, not 5s)", elapsed, tlsCloseTimeout)
+		}
+		if elapsed < tlsCloseTimeout/2 {
+			t.Fatalf("Conn.Close returned unexpectedly fast (%v) while stalled", elapsed)
+		}
+	})
+
+	t.Run("UConn.Close", func(t *testing.T) {
+		cliRaw, srvRaw := mustLoopbackTCPPair(t)
+		stalled := newStalledWriteConn(cliRaw)
+		srv := gotls.Server(srvRaw, &gotls.Config{Certificates: []gotls.Certificate{cert}})
+		ucli := UClient(stalled, &gotls.Config{InsecureSkipVerify: true}, &utls.HelloGolang).(*UConn)
+		defer srv.Close()
+
+		errCh := make(chan error, 1)
+		go func() { errCh <- srv.Handshake() }()
+		if err := ucli.Handshake(); err != nil {
+			t.Fatal(err)
+		}
+		if err := <-errCh; err != nil {
+			t.Fatal(err)
+		}
+
+		stalled.stallWrite.Store(true)
+		start := time.Now()
+		_ = ucli.Close()
+		elapsed := time.Since(start)
+		if elapsed > 2*time.Second {
+			t.Fatalf("UConn.Close took %v (expected ~%v, not 5s)", elapsed, tlsCloseTimeout)
+		}
+		if elapsed < tlsCloseTimeout/2 {
+			t.Fatalf("UConn.Close returned unexpectedly fast (%v) while stalled", elapsed)
+		}
+	})
+}
+
+func TestKeyCaptureGating_ClientStockAndServerGated(t *testing.T) {
+	// Ensure ktlsSupportOnce has run before reading/mutating ktlsSupportOK.
+	origSupported := KTLSSupportedCached()
+	t.Cleanup(func() { ktlsSupportOK.Store(origSupported) })
+
+	cliRaw, srvRaw := mustLoopbackTCPPair(t)
+	cfg := &gotls.Config{InsecureSkipVerify: true, MinVersion: gotls.VersionTLS13}
+
+	// Even when kTLS is marked supported, Client() stays stock with no KeyCapture.
+	ktlsSupportOK.Store(true)
+	cc := Client(cliRaw, cfg).(*Conn)
+	if cc.capture != nil {
+		t.Fatal("Client() must not install KeyCapture")
+	}
+
+	// Server() installs KeyCapture when kTLS is supported and conn is TCP-backed
+	// (including unread *proxyproto.Conn wrapping *net.TCPConn).
+	sc := Server(srvRaw, cfg).(*Conn)
+	if sc.capture == nil {
+		t.Fatal("Server() on *net.TCPConn should install KeyCapture when kTLS supported")
+	}
+	sc.capture.clientSecret = []byte{1, 2, 3, 4}
+	rawSec := sc.capture.clientSecret
+	sc.ClearKeyCapture()
+	if rawSec[0] != 0 {
+		t.Fatal("ClearKeyCapture must zero captured secrets")
+	}
+	if cs, ss := sc.capture.secrets(); cs != nil || ss != nil {
+		t.Fatal("expected nil secrets after ClearKeyCapture")
+	}
+
+	pc := proxyproto.NewConn(srvRaw)
+	scPP := Server(pc, cfg).(*Conn)
+	if scPP.capture == nil {
+		t.Fatal("Server() on unread *proxyproto.Conn wrapping *net.TCPConn should install KeyCapture")
+	}
+	scPP.ClearKeyCapture()
+
+	// Server() skips KeyCapture on non-TCP connections.
+	p1, p2 := net.Pipe()
+	defer p1.Close()
+	defer p2.Close()
+	scPipe := Server(p1, cfg).(*Conn)
+	if scPipe.capture != nil {
+		t.Fatal("Server() on non-TCP pipe must not install KeyCapture")
+	}
+
+	// Server() skips KeyCapture when kTLS is unsupported.
+	ktlsSupportOK.Store(false)
+	scNoKTLS := Server(srvRaw, cfg).(*Conn)
+	if scNoKTLS.capture != nil {
+		t.Fatal("Server() must not install KeyCapture when KTLSSupportedCached() is false")
+	}
+}
+
+func TestNilReceivers_AndLayoutValidation(t *testing.T) {
+	var nilConn *Conn
+	if _, err := nilConn.Read(make([]byte, 1)); !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("nil Conn.Read = %v, want ErrClosed", err)
+	}
+	if _, err := nilConn.Write([]byte("x")); !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("nil Conn.Write = %v, want ErrClosed", err)
+	}
+	nilConn.SuppressCloseNotify()
+	nilConn.ClearKeyCapture()
+	if err := nilConn.Close(); err != nil {
+		t.Fatalf("nil Conn.Close = %v, want nil", err)
+	}
+	if nilConn.KTLSKeyUpdateHandler() != nil {
+		t.Fatal("nil Conn.KTLSKeyUpdateHandler must be nil")
+	}
+	if st := nilConn.KTLSEnabled(); st.Enabled {
+		t.Fatal("nil Conn.KTLSEnabled must be empty")
+	}
+	var nilUConn *UConn
+	nilUConn.SuppressCloseNotify()
+	if err := nilUConn.Close(); err != nil {
+		t.Fatalf("nil UConn.Close = %v, want nil", err)
+	}
+	var nilHandler *KTLSKeyUpdateHandler
+	if nilHandler.CipherSuiteID() != 0 {
+		t.Fatal("nil handler CipherSuiteID must be 0")
+	}
+	closedConn := &Conn{Conn: &gotls.Conn{}}
+	closedConn.closed.Store(true)
+	if st, err := TryEnableKTLS(closedConn); st.Enabled || !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("TryEnableKTLS on closed conn = (%+v, %v), want (empty, net.ErrClosed)", st, err)
+	}
+
+	// Missing trafficSecret must fail layout validation.
+	type badHalfConnNoSecret struct {
+		err error
+		seq [8]byte
+	}
+	type badTLSConnNoSecret struct {
+		isHandshakeComplete atomic.Bool
+		closeNotifySent     bool
+		in, out             badHalfConnNoSecret
+		input               bytes.Reader
+		rawInput            bytes.Buffer
+		hand                bytes.Buffer
+	}
+	if _, err := ExtractTLSRecordState(&badTLSConnNoSecret{}); err == nil {
+		t.Fatal("expected layout error when trafficSecret is missing")
+	}
+
+	// Promoted (embedded, len(Index) > 1) trafficSecret must fail layout validation.
+	type embeddedSecret struct {
+		trafficSecret []byte
+	}
+	type badHalfConnEmbedded struct {
+		err error
+		seq [8]byte
+		embeddedSecret
+	}
+	type badTLSConnEmbedded struct {
+		isHandshakeComplete atomic.Bool
+		closeNotifySent     bool
+		in, out             badHalfConnEmbedded
+		input               bytes.Reader
+		rawInput            bytes.Buffer
+		hand                bytes.Buffer
+	}
+	if _, err := ExtractTLSRecordState(&badTLSConnEmbedded{}); err == nil {
+		t.Fatal("expected layout error when trafficSecret is promoted via embedding")
+	}
+
+	// drainInput calls inputReader.Reset(nil) even when already empty.
+	r := bytes.NewReader([]byte("abc"))
+	_, _ = io.ReadAll(r)
+	if r.Size() != 3 {
+		t.Fatalf("expected Size()==3 before drainInput, got %d", r.Size())
+	}
+	st := TLSRecordState{inputReader: r}
+	if got := st.drainInput(); got != nil {
+		t.Fatalf("expected nil from empty drainInput, got %q", got)
+	}
+	if r.Size() != 0 {
+		t.Fatalf("expected inputReader.Reset(nil) (Size()==0), got %d", r.Size())
+	}
 }

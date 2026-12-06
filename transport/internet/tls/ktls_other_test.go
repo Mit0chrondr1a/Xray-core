@@ -17,10 +17,19 @@ func TestKTLSNotSupported(t *testing.T) {
 		t.Fatal("ErrKTLSPromotionFatal must be non-nil on non-Linux")
 	}
 
-	state := TryEnableKTLS(&Conn{})
+	state, err := TryEnableKTLS(&Conn{})
+	if err != nil {
+		t.Fatalf("TryEnableKTLS err = %v, want nil", err)
+	}
 	if state.Enabled || state.TxReady || state.RxReady {
 		t.Fatal("TryEnableKTLS should return empty state on non-Linux")
 	}
+	var nilHandler *KTLSKeyUpdateHandler
+	if !nilHandler.IsClosed() || !(&KTLSKeyUpdateHandler{}).IsClosed() {
+		t.Fatal("KTLSKeyUpdateHandler.IsClosed should return true on non-Linux")
+	}
+	var nilConn *Conn
+	nilConn.ClearKeyCapture()
 
 	if _, err := ExtractTLSRecordState(nil); err == nil {
 		t.Fatal("ExtractTLSRecordState should fail closed on non-Linux")

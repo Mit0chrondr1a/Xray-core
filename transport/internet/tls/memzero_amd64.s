@@ -14,9 +14,9 @@
 //
 // This MUST be in assembly so that the compiler cannot analyse the function
 // body and conclude the stores are dead.  The Go-side //go:noescape directive
-// forces the compiler to treat the slice pointer as potentially escaping,
-// preventing elimination of the call.  See memzero_asm.go for the full
-// rationale and migration plan.
+// tells escape analysis that the slice pointer does not escape, keeping stack
+// buffers off the heap while the opaque call prevents dead-store elimination.
+// See memzero_asm.go for the full rationale and migration plan.
 //
 // DELETE THIS FILE when crypto/subtle.Zero or runtime/secret graduates to
 // a stable API.  See memzero_asm.go for the migration checklist.

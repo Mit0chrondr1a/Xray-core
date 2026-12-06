@@ -110,8 +110,8 @@ func enableKTLS(conn *Conn) (*KTLSState, error) {
 }
 
 // TryEnableKTLS is a no-op on non-Linux platforms.
-func TryEnableKTLS(conn *Conn) KTLSState {
-	return KTLSState{}
+func TryEnableKTLS(conn *Conn) (KTLSState, error) {
+	return KTLSState{}, nil
 }
 
 // KTLSSupported returns false on non-Linux platforms.

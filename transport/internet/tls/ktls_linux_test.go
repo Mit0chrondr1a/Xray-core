@@ -52,28 +52,23 @@ func assertKTLSStateIfRequired(t *testing.T, label string, state KTLSState) {
 }
 
 type ktlsServerResult struct {
-	data []byte
-	err  error
+	state KTLSState
+	data  []byte
+	err   error
 }
 
-// isKnownKTLSDataPathIssue identifies kernel/runtime kTLS RX failures that are
-// environment-dependent and outside application logic correctness.
+func clientWithKeyCaptureForTest(c net.Conn, config *gotls.Config) *Conn {
+	tlsConfig, capture := setupKeyCapture(config)
+	return &Conn{Conn: gotls.Client(c, tlsConfig), isClient: true, capture: capture}
+}
+
+// isKnownKTLSDataPathIssue matches only kernel lack-of-support errors so real
+// data-path failures (EBADMSG, EINVAL, EMSGSIZE, EIO, timeouts) fail the test.
 func isKnownKTLSDataPathIssue(err error) bool {
 	if err == nil {
 		return false
 	}
-	if errors.Is(err, unix.EBADMSG) || errors.Is(err, unix.EINVAL) || errors.Is(err, unix.EMSGSIZE) || errors.Is(err, unix.EIO) {
-		return true
-	}
-	var ne net.Error
-	if errors.As(err, &ne) && ne.Timeout() {
-		return true
-	}
-	msg := strings.ToLower(err.Error())
-	return strings.Contains(msg, "bad message") ||
-		strings.Contains(msg, "invalid argument") ||
-		strings.Contains(msg, "message too long") ||
-		strings.Contains(msg, "input/output error")
+	return errors.Is(err, unix.ENOSYS) || errors.Is(err, unix.ENOPROTOOPT) || errors.Is(err, unix.EOPNOTSUPP)
 }
 
 func generateTestCert(t *testing.T) gotls.Certificate {
@@ -121,22 +116,21 @@ func TestTryEnableKTLS(t *testing.T) {
 	defer listener.Close()
 
 	// Server side
-	serverDone := make(chan KTLSState, 1)
+	serverDone := make(chan ktlsServerResult, 1)
 	go func() {
 		raw, err := listener.Accept()
 		if err != nil {
-			serverDone <- KTLSState{}
+			serverDone <- ktlsServerResult{err: err}
 			return
 		}
 		conn := Server(raw, serverConfig).(*Conn)
 		if err := conn.HandshakeContext(context.Background()); err != nil {
 			raw.Close()
-			serverDone <- KTLSState{}
+			serverDone <- ktlsServerResult{err: err}
 			return
 		}
-		state := TryEnableKTLS(conn)
-		serverDone <- state
-		// Keep connection alive for client test
+		state, err := TryEnableKTLS(conn)
+		serverDone <- ktlsServerResult{state: state, err: err}
 		io.Copy(io.Discard, conn)
 		conn.Close()
 	}()
@@ -146,15 +140,21 @@ func TestTryEnableKTLS(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	clientConn := Client(rawConn, clientConfig).(*Conn)
+	clientConn := clientWithKeyCaptureForTest(rawConn, clientConfig)
 	if err := clientConn.HandshakeContext(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 
-	clientState := TryEnableKTLS(clientConn)
-	serverState := <-serverDone
+	clientState, err := TryEnableKTLS(clientConn)
+	if err != nil {
+		t.Fatal("client TryEnableKTLS failed:", err)
+	}
+	srvRes := <-serverDone
+	if srvRes.err != nil {
+		t.Fatal("server TryEnableKTLS failed:", srvRes.err)
+	}
+	serverState := srvRes.state
 
-	// kTLS may or may not be supported depending on kernel — unless XRAY_REQUIRE_KTLS is set.
 	t.Logf("Client kTLS state: Enabled=%v TxReady=%v RxReady=%v", clientState.Enabled, clientState.TxReady, clientState.RxReady)
 	t.Logf("Server kTLS state: Enabled=%v TxReady=%v RxReady=%v", serverState.Enabled, serverState.TxReady, serverState.RxReady)
 	assertKTLSStateIfRequired(t, "client", clientState)
@@ -179,13 +179,20 @@ func TestHandshakeAndEnableKTLS(t *testing.T) {
 	}
 	defer listener.Close()
 
+	serverDone := make(chan ktlsServerResult, 1)
 	go func() {
 		raw, err := listener.Accept()
 		if err != nil {
+			serverDone <- ktlsServerResult{err: err}
 			return
 		}
 		conn := Server(raw, serverConfig).(*Conn)
-		conn.HandshakeAndEnableKTLS(context.Background())
+		if err := conn.HandshakeAndEnableKTLS(context.Background()); err != nil {
+			conn.Close()
+			serverDone <- ktlsServerResult{err: err}
+			return
+		}
+		serverDone <- ktlsServerResult{state: conn.KTLSEnabled()}
 		io.Copy(io.Discard, conn)
 		conn.Close()
 	}()
@@ -194,15 +201,19 @@ func TestHandshakeAndEnableKTLS(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	clientConn := Client(rawConn, clientConfig).(*Conn)
+	clientConn := clientWithKeyCaptureForTest(rawConn, clientConfig)
 	if err := clientConn.HandshakeAndEnableKTLS(context.Background()); err != nil {
 		t.Fatal("HandshakeAndEnableKTLS failed:", err)
 	}
+	srvRes := <-serverDone
+	if srvRes.err != nil {
+		t.Fatal("server HandshakeAndEnableKTLS failed:", srvRes.err)
+	}
 
-	t.Logf("kTLS state: %+v", clientConn.KTLSEnabled())
+	t.Logf("client kTLS state: %+v; server kTLS state: %+v", clientConn.KTLSEnabled(), srvRes.state)
 	assertKTLSStateIfRequired(t, "client", clientConn.KTLSEnabled())
+	assertKTLSStateIfRequired(t, "server", srvRes.state)
 
-	// Verify data transfer still works
 	testData := []byte("hello kTLS world")
 	if _, err := clientConn.Write(testData); err != nil {
 		t.Fatal("Write after kTLS enable failed:", err)
@@ -237,40 +248,41 @@ func TestKTLSDataIntegrity(t *testing.T) {
 			return
 		}
 		conn := Server(raw, serverConfig).(*Conn)
-		conn.HandshakeAndEnableKTLS(context.Background())
-		t.Logf("server kTLS state: %+v", conn.KTLSEnabled())
+		if err := conn.HandshakeAndEnableKTLS(context.Background()); err != nil {
+			conn.Close()
+			serverDone <- ktlsServerResult{err: fmt.Errorf("server HandshakeAndEnableKTLS: %w", err)}
+			return
+		}
+		srvState := conn.KTLSEnabled()
+		t.Logf("server kTLS state: %+v", srvState)
 		_ = conn.SetReadDeadline(time.Now().Add(ktlsE2EReadDeadline))
-		// Read length-prefix, then exactly that many bytes.
-		// This avoids depending on close_notify for EOF signaling,
-		// which kTLS TX skips by design.
 		var length uint32
 		if err := binary.Read(conn, binary.BigEndian, &length); err != nil {
 			conn.Close()
-			serverDone <- ktlsServerResult{err: fmt.Errorf("binary.Read length: %w", err)}
+			serverDone <- ktlsServerResult{state: srvState, err: fmt.Errorf("binary.Read length: %w", err)}
 			return
 		}
 		received := make([]byte, length)
 		if _, err := io.ReadFull(conn, received); err != nil {
 			conn.Close()
-			serverDone <- ktlsServerResult{err: fmt.Errorf("io.ReadFull(%d bytes): %w", length, err)}
+			serverDone <- ktlsServerResult{state: srvState, err: fmt.Errorf("io.ReadFull(%d bytes): %w", length, err)}
 			return
 		}
 		conn.Close()
-		serverDone <- ktlsServerResult{data: received}
+		serverDone <- ktlsServerResult{state: srvState, data: received}
 	}()
 
 	rawConn, err := net.Dial("tcp", listener.Addr().String())
 	if err != nil {
 		t.Fatal(err)
 	}
-	clientConn := Client(rawConn, clientConfig).(*Conn)
+	clientConn := clientWithKeyCaptureForTest(rawConn, clientConfig)
 	if err := clientConn.HandshakeAndEnableKTLS(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	t.Logf("client kTLS state: %+v", clientConn.KTLSEnabled())
 	assertKTLSStateIfRequired(t, "client", clientConn.KTLSEnabled())
 
-	// Write length header + data
 	_ = clientConn.SetWriteDeadline(time.Now().Add(ktlsE2EWriteDeadline))
 	if err := binary.Write(clientConn, binary.BigEndian, uint32(len(testData))); err != nil {
 		t.Fatal(err)
@@ -279,27 +291,22 @@ func TestKTLSDataIntegrity(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Wait for server to finish reading before closing — kTLS TX close
-	// sends TCP RST instead of close_notify, which would kill the
-	// server's in-flight binary.Read if data hasn't been consumed yet.
 	var result ktlsServerResult
 	select {
 	case result = <-serverDone:
 	case <-time.After(ktlsE2EWaitTimeout):
 		clientConn.Close()
-		if requireKTLSRequested() {
-			t.Fatalf("kTLS e2e data path timed out on this kernel after %v", ktlsE2EWaitTimeout)
-		}
-		t.Skipf("kTLS e2e data path timed out on this kernel after %v", ktlsE2EWaitTimeout)
+		t.Fatalf("kTLS e2e data path timed out after %v", ktlsE2EWaitTimeout)
 	}
 	clientConn.Close()
 
 	if result.err != nil {
 		if !requireKTLSRequested() && isKnownKTLSDataPathIssue(result.err) {
-			t.Skipf("kTLS e2e data path not working on this kernel: %v", result.err)
+			t.Skipf("kTLS e2e data path unsupported on this kernel: %v", result.err)
 		}
 		t.Fatalf("server error: %v", result.err)
 	}
+	assertKTLSStateIfRequired(t, "server", result.state)
 	if !bytes.Equal(result.data, testData) {
 		t.Fatalf("data mismatch: got %d bytes, want %d bytes", len(result.data), len(testData))
 	}
@@ -331,8 +338,10 @@ func TestKTLSGracefulFallback(t *testing.T) {
 		t.Fatalf("handshake over pipe failed: %v", err)
 	}
 
-	// TryEnableKTLS should fail gracefully (pipe is not TCP)
-	state := TryEnableKTLS(conn)
+	state, err := TryEnableKTLS(conn)
+	if err != nil {
+		t.Fatalf("TryEnableKTLS on pipe returned error: %v", err)
+	}
 	if state.Enabled {
 		t.Fatal("kTLS should not be enabled on pipe-backed connection")
 	}
@@ -368,8 +377,7 @@ func BenchmarkKTLSSplice(b *testing.B) {
 				close(done)
 				return
 			}
-			tlsRaw := gotls.Server(raw, serverConfig)
-			conn := &Conn{Conn: tlsRaw}
+			conn := Server(raw, serverConfig).(*Conn)
 			conn.HandshakeAndEnableKTLS(context.Background())
 			io.Copy(io.Discard, conn)
 			conn.Close()
@@ -380,7 +388,7 @@ func BenchmarkKTLSSplice(b *testing.B) {
 		if err != nil {
 			b.Fatal(err)
 		}
-		clientConn := Client(rawConn, clientConfig).(*Conn)
+		clientConn := clientWithKeyCaptureForTest(rawConn, clientConfig)
 		clientConn.HandshakeAndEnableKTLS(context.Background())
 		b.StartTimer()
 
@@ -458,28 +466,43 @@ func TestIsKeyExpired(t *testing.T) {
 }
 
 func TestNewKTLSKeyUpdateHandler(t *testing.T) {
-	secret := make([]byte, 32)
-	rand.Read(secret)
+	secret32 := make([]byte, 32)
+	secret48 := make([]byte, 48)
+	rand.Read(secret32)
+	rand.Read(secret48)
 
 	tests := []struct {
-		name    string
-		suite   uint16
-		wantNil bool
+		name     string
+		suite    uint16
+		isClient bool
+		rxSecret []byte
+		txSecret []byte
+		wantNil  bool
 	}{
-		{"AES-128-GCM-SHA256", gotls.TLS_AES_128_GCM_SHA256, false},
-		{"AES-256-GCM-SHA384", gotls.TLS_AES_256_GCM_SHA384, false},
-		{"CHACHA20-POLY1305", gotls.TLS_CHACHA20_POLY1305_SHA256, false},
-		{"unsupported", 0xFFFF, true},
+		{"AES-128-GCM-SHA256 client", gotls.TLS_AES_128_GCM_SHA256, true, secret32, secret32, false},
+		{"AES-128-GCM-SHA256 server", gotls.TLS_AES_128_GCM_SHA256, false, secret32, secret32, false},
+		{"AES-256-GCM-SHA384 valid 48B", gotls.TLS_AES_256_GCM_SHA384, false, secret48, secret48, false},
+		{"AES-256-GCM-SHA384 wrong 32B rx", gotls.TLS_AES_256_GCM_SHA384, false, secret32, secret48, true},
+		{"AES-256-GCM-SHA384 wrong 32B tx", gotls.TLS_AES_256_GCM_SHA384, false, secret48, secret32, true},
+		{"AES-128-GCM-SHA256 wrong 48B", gotls.TLS_AES_128_GCM_SHA256, false, secret48, secret48, true},
+		{"CHACHA20-POLY1305 valid 32B", gotls.TLS_CHACHA20_POLY1305_SHA256, true, secret32, secret32, false},
+		{"CHACHA20-POLY1305 empty", gotls.TLS_CHACHA20_POLY1305_SHA256, true, nil, secret32, true},
+		{"unsupported", 0xFFFF, false, secret32, secret32, true},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			h := newKTLSKeyUpdateHandler(nil, tc.suite, secret, secret)
+			h := newKTLSKeyUpdateHandler(nil, tc.suite, tc.isClient, tc.rxSecret, tc.txSecret)
 			if tc.wantNil && h != nil {
-				t.Fatal("expected nil handler for unsupported suite")
+				t.Fatal("expected nil handler")
 			}
-			if !tc.wantNil && h == nil {
-				t.Fatal("expected non-nil handler")
+			if !tc.wantNil {
+				if h == nil {
+					t.Fatal("expected non-nil handler")
+				}
+				if h.isClient != tc.isClient {
+					t.Fatalf("isClient = %v, want %v", h.isClient, tc.isClient)
+				}
 			}
 		})
 	}
@@ -512,38 +535,39 @@ func TestKTLSReadBypassesTLSConn(t *testing.T) {
 			return
 		}
 		conn := Server(raw, serverConfig).(*Conn)
-		conn.HandshakeAndEnableKTLS(context.Background())
-		t.Logf("server kTLS state: %+v", conn.KTLSEnabled())
+		if err := conn.HandshakeAndEnableKTLS(context.Background()); err != nil {
+			conn.Close()
+			serverDone <- ktlsServerResult{err: fmt.Errorf("server HandshakeAndEnableKTLS: %w", err)}
+			return
+		}
+		srvState := conn.KTLSEnabled()
+		t.Logf("server kTLS state: %+v", srvState)
 		_ = conn.SetReadDeadline(time.Now().Add(ktlsE2EReadDeadline))
-		// Read length-prefix, then exactly that many bytes.
-		// This avoids depending on close_notify for EOF signaling,
-		// which kTLS TX skips by design.
 		var length uint32
 		if err := binary.Read(conn, binary.BigEndian, &length); err != nil {
 			conn.Close()
-			serverDone <- ktlsServerResult{err: fmt.Errorf("binary.Read length: %w", err)}
+			serverDone <- ktlsServerResult{state: srvState, err: fmt.Errorf("binary.Read length: %w", err)}
 			return
 		}
 		received := make([]byte, length)
 		if _, err := io.ReadFull(conn, received); err != nil {
 			conn.Close()
-			serverDone <- ktlsServerResult{err: fmt.Errorf("io.ReadFull(%d bytes): %w", length, err)}
+			serverDone <- ktlsServerResult{state: srvState, err: fmt.Errorf("io.ReadFull(%d bytes): %w", length, err)}
 			return
 		}
 		conn.Close()
-		serverDone <- ktlsServerResult{data: received}
+		serverDone <- ktlsServerResult{state: srvState, data: received}
 	}()
 
 	rawConn, err := net.Dial("tcp", listener.Addr().String())
 	if err != nil {
 		t.Fatal(err)
 	}
-	clientConn := Client(rawConn, clientConfig).(*Conn)
+	clientConn := clientWithKeyCaptureForTest(rawConn, clientConfig)
 	if err := clientConn.HandshakeAndEnableKTLS(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 
-	// Whether kTLS is active or not, Read/Write through Conn should work
 	_ = clientConn.SetWriteDeadline(time.Now().Add(ktlsE2EWriteDeadline))
 	if err := binary.Write(clientConn, binary.BigEndian, uint32(len(testData))); err != nil {
 		t.Fatal("length write failed:", err)
@@ -552,18 +576,12 @@ func TestKTLSReadBypassesTLSConn(t *testing.T) {
 		t.Fatal("Write failed:", err)
 	}
 
-	// Wait for server to finish reading before closing — kTLS TX close
-	// sends TCP RST instead of close_notify, which would kill the
-	// server's in-flight binary.Read if data hasn't been consumed yet.
 	var result ktlsServerResult
 	select {
 	case result = <-serverDone:
 	case <-time.After(ktlsE2EWaitTimeout):
 		clientConn.Close()
-		if requireKTLSRequested() {
-			t.Fatalf("kTLS e2e read path timed out on this kernel after %v", ktlsE2EWaitTimeout)
-		}
-		t.Skipf("kTLS e2e read path timed out on this kernel after %v", ktlsE2EWaitTimeout)
+		t.Fatalf("kTLS e2e read path timed out after %v", ktlsE2EWaitTimeout)
 	}
 	t.Logf("kTLS client state: %+v", clientConn.KTLSEnabled())
 	assertKTLSStateIfRequired(t, "client", clientConn.KTLSEnabled())
@@ -571,12 +589,26 @@ func TestKTLSReadBypassesTLSConn(t *testing.T) {
 
 	if result.err != nil {
 		if !requireKTLSRequested() && isKnownKTLSDataPathIssue(result.err) {
-			t.Skipf("kTLS e2e data path not working on this kernel: %v", result.err)
+			t.Skipf("kTLS e2e data path unsupported on this kernel: %v", result.err)
 		}
 		t.Fatalf("server error: %v", result.err)
 	}
+	assertKTLSStateIfRequired(t, "server", result.state)
 	if !bytes.Equal(result.data, testData) {
 		t.Fatalf("data mismatch: got %q, want %q", result.data, testData)
+	}
+}
+
+func TestIsKnownKTLSDataPathIssue_DoesNotMaskRealErrors(t *testing.T) {
+	for _, err := range []error{unix.EBADMSG, unix.EINVAL, unix.EMSGSIZE, unix.EIO, os.ErrDeadlineExceeded} {
+		if isKnownKTLSDataPathIssue(err) {
+			t.Fatalf("isKnownKTLSDataPathIssue(%v) = true, want false", err)
+		}
+	}
+	for _, err := range []error{unix.ENOSYS, unix.ENOPROTOOPT, unix.EOPNOTSUPP} {
+		if !isKnownKTLSDataPathIssue(err) {
+			t.Fatalf("isKnownKTLSDataPathIssue(%v) = false, want true", err)
+		}
 	}
 }
 

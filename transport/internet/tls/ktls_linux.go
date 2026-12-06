@@ -149,6 +149,9 @@ func decodeHexSecret(src []byte) ([]byte, bool) {
 }
 
 func (kc *KeyCapture) Write(p []byte) (int, error) {
+	if kc == nil {
+		return len(p), nil
+	}
 	var cb func()
 	kc.mu.Lock()
 	orig := kc.originalWriter
@@ -254,6 +257,11 @@ func deriveKeysFromCapture(capture *KeyCapture, cipherSuite uint16, isClient boo
 	default:
 		return nil, fmt.Errorf("unsupported TLS 1.3 cipher suite: 0x%04x", cipherSuite)
 	}
+	wantLen := hashFunc.Size()
+	if len(clientSecret) != wantLen || len(serverSecret) != wantLen {
+		return nil, fmt.Errorf("invalid traffic secret length for suite 0x%04x: client=%d server=%d want=%d",
+			cipherSuite, len(clientSecret), len(serverSecret), wantLen)
+	}
 
 	var txSecret, rxSecret []byte
 	if isClient {
@@ -291,10 +299,8 @@ func deriveKeysFromCapture(capture *KeyCapture, cipherSuite uint16, isClient boo
 	return &tlsKeys{
 		txKey:    txKey,
 		txIV:     txIV,
-		txSeq:    make([]byte, 8),
 		rxKey:    rxKey,
 		rxIV:     rxIV,
-		rxSeq:    make([]byte, 8),
 		txSecret: txSecret,
 		rxSecret: rxSecret,
 	}, nil
@@ -311,7 +317,11 @@ type TLSRecordState struct {
 }
 
 func (s TLSRecordState) drainInput() []byte {
-	if s.inputReader == nil || s.inputReader.Len() == 0 {
+	if s.inputReader == nil {
+		return nil
+	}
+	defer s.inputReader.Reset(nil)
+	if s.inputReader.Len() == 0 {
 		return nil
 	}
 	b, _ := io.ReadAll(s.inputReader)
@@ -340,9 +350,7 @@ type tlsRecordLayout struct {
 	bufferingOff         uintptr
 	hasSendBuf           bool
 	sendBufOff           uintptr
-	hasInSecret          bool
 	inSecretOff          uintptr
-	hasOutSecret         bool
 	outSecretOff         uintptr
 }
 
@@ -368,38 +376,43 @@ func getTLSRecordLayout(structType reflect.Type) *tlsRecordLayout {
 	return actual.(*tlsRecordLayout)
 }
 
+func directField(t reflect.Type, name string) (reflect.StructField, bool) {
+	f, ok := t.FieldByName(name)
+	return f, ok && len(f.Index) == 1
+}
+
 func computeTLSRecordLayout(t reflect.Type) *tlsRecordLayout {
 	layout := &tlsRecordLayout{}
-	hsField, ok := t.FieldByName("isHandshakeComplete")
+	hsField, ok := directField(t, "isHandshakeComplete")
 	if !ok || hsField.Type != atomicBoolType {
 		layout.err = fmt.Errorf("ktls: %s missing/invalid isHandshakeComplete field", t)
 		return layout
 	}
 	layout.handshakeCompleteOff = hsField.Offset
 
-	cnField, ok := t.FieldByName("closeNotifySent")
+	cnField, ok := directField(t, "closeNotifySent")
 	if !ok || cnField.Type != boolType {
 		layout.err = fmt.Errorf("ktls: %s missing/invalid closeNotifySent field", t)
 		return layout
 	}
 	layout.closeNotifySentOff = cnField.Offset
 
-	inField, ok := t.FieldByName("in")
+	inField, ok := directField(t, "in")
 	if !ok || inField.Type.Kind() != reflect.Struct {
 		layout.err = fmt.Errorf("ktls: %s missing halfConn struct field in", t)
 		return layout
 	}
-	outField, ok := t.FieldByName("out")
+	outField, ok := directField(t, "out")
 	if !ok || outField.Type.Kind() != reflect.Struct {
 		layout.err = fmt.Errorf("ktls: %s missing halfConn struct field out", t)
 		return layout
 	}
-	inErrField, ok := inField.Type.FieldByName("err")
+	inErrField, ok := directField(inField.Type, "err")
 	if !ok || inErrField.Type != errorIfaceType {
 		layout.err = fmt.Errorf("ktls: %s invalid in.err field", t)
 		return layout
 	}
-	outErrField, ok := outField.Type.FieldByName("err")
+	outErrField, ok := directField(outField.Type, "err")
 	if !ok || outErrField.Type != errorIfaceType {
 		layout.err = fmt.Errorf("ktls: %s invalid out.err field", t)
 		return layout
@@ -407,12 +420,12 @@ func computeTLSRecordLayout(t reflect.Type) *tlsRecordLayout {
 	layout.inErrOff = inField.Offset + inErrField.Offset
 	layout.outErrOff = outField.Offset + outErrField.Offset
 
-	inSeqField, ok := inField.Type.FieldByName("seq")
+	inSeqField, ok := directField(inField.Type, "seq")
 	if !ok || inSeqField.Type != seqArrayType {
 		layout.err = fmt.Errorf("ktls: %s invalid in.seq field", t)
 		return layout
 	}
-	outSeqField, ok := outField.Type.FieldByName("seq")
+	outSeqField, ok := directField(outField.Type, "seq")
 	if !ok || outSeqField.Type != seqArrayType {
 		layout.err = fmt.Errorf("ktls: %s invalid out.seq field", t)
 		return layout
@@ -420,31 +433,28 @@ func computeTLSRecordLayout(t reflect.Type) *tlsRecordLayout {
 	layout.inSeqOff = inField.Offset + inSeqField.Offset
 	layout.outSeqOff = outField.Offset + outSeqField.Offset
 
-	if tsField, ok := inField.Type.FieldByName("trafficSecret"); ok {
-		if tsField.Type != byteSliceType {
-			layout.err = fmt.Errorf("ktls: %s unexpected in.trafficSecret type %s", t, tsField.Type)
-			return layout
-		}
-		layout.hasInSecret = true
-		layout.inSecretOff = inField.Offset + tsField.Offset
+	inTSField, ok := directField(inField.Type, "trafficSecret")
+	if !ok || inTSField.Type != byteSliceType {
+		layout.err = fmt.Errorf("ktls: %s missing/invalid in.trafficSecret field", t)
+		return layout
 	}
-	if tsField, ok := outField.Type.FieldByName("trafficSecret"); ok {
-		if tsField.Type != byteSliceType {
-			layout.err = fmt.Errorf("ktls: %s unexpected out.trafficSecret type %s", t, tsField.Type)
-			return layout
-		}
-		layout.hasOutSecret = true
-		layout.outSecretOff = outField.Offset + tsField.Offset
-	}
+	layout.inSecretOff = inField.Offset + inTSField.Offset
 
-	inputField, ok := t.FieldByName("input")
+	outTSField, ok := directField(outField.Type, "trafficSecret")
+	if !ok || outTSField.Type != byteSliceType {
+		layout.err = fmt.Errorf("ktls: %s missing/invalid out.trafficSecret field", t)
+		return layout
+	}
+	layout.outSecretOff = outField.Offset + outTSField.Offset
+
+	inputField, ok := directField(t, "input")
 	if !ok || inputField.Type != bytesReaderType {
 		layout.err = fmt.Errorf("ktls: %s missing/invalid input field", t)
 		return layout
 	}
 	layout.inputOff = inputField.Offset
 
-	rawInputField, ok := t.FieldByName("rawInput")
+	rawInputField, ok := directField(t, "rawInput")
 	if !ok {
 		layout.err = fmt.Errorf("ktls: %s missing rawInput field", t)
 		return layout
@@ -460,7 +470,7 @@ func computeTLSRecordLayout(t reflect.Type) *tlsRecordLayout {
 	}
 	layout.rawInputOff = rawInputField.Offset
 
-	handField, ok := t.FieldByName("hand")
+	handField, ok := directField(t, "hand")
 	if !ok {
 		layout.err = fmt.Errorf("ktls: %s missing hand field", t)
 		return layout
@@ -476,7 +486,7 @@ func computeTLSRecordLayout(t reflect.Type) *tlsRecordLayout {
 	}
 	layout.handOff = handField.Offset
 
-	if siField, ok := t.FieldByName("smallInput"); ok {
+	if siField, ok := directField(t, "smallInput"); ok {
 		if siField.Type != bytesBufferPtrTyp {
 			layout.err = fmt.Errorf("ktls: %s unexpected smallInput type %s", t, siField.Type)
 			return layout
@@ -484,7 +494,7 @@ func computeTLSRecordLayout(t reflect.Type) *tlsRecordLayout {
 		layout.hasSmallInput = true
 		layout.smallInputOff = siField.Offset
 	}
-	if bufField, ok := t.FieldByName("buffering"); ok {
+	if bufField, ok := directField(t, "buffering"); ok {
 		if bufField.Type != boolType {
 			layout.err = fmt.Errorf("ktls: %s unexpected buffering type %s", t, bufField.Type)
 			return layout
@@ -492,7 +502,7 @@ func computeTLSRecordLayout(t reflect.Type) *tlsRecordLayout {
 		layout.hasBuffering = true
 		layout.bufferingOff = bufField.Offset
 	}
-	if sbField, ok := t.FieldByName("sendBuf"); ok {
+	if sbField, ok := directField(t, "sendBuf"); ok {
 		if sbField.Type != byteSliceType {
 			layout.err = fmt.Errorf("ktls: %s unexpected sendBuf type %s", t, sbField.Type)
 			return layout
@@ -582,15 +592,11 @@ func ExtractTLSRecordState(conn any) (TLSRecordState, error) {
 	copy(txSeq, txSeqArr[:])
 
 	var inSecret, outSecret []byte
-	if layout.hasInSecret {
-		if s := *(*[]byte)(unsafe.Add(base, layout.inSecretOff)); len(s) > 0 {
-			inSecret = append([]byte(nil), s...)
-		}
+	if s := *(*[]byte)(unsafe.Add(base, layout.inSecretOff)); len(s) > 0 {
+		inSecret = append([]byte(nil), s...)
 	}
-	if layout.hasOutSecret {
-		if s := *(*[]byte)(unsafe.Add(base, layout.outSecretOff)); len(s) > 0 {
-			outSecret = append([]byte(nil), s...)
-		}
+	if s := *(*[]byte)(unsafe.Add(base, layout.outSecretOff)); len(s) > 0 {
+		outSecret = append([]byte(nil), s...)
 	}
 
 	return TLSRecordState{
@@ -637,6 +643,9 @@ func (s *KTLSState) readWith(b []byte, readConn func([]byte) (int, error)) (int,
 	if h.closed.Load() || h.rxBroken.Load() {
 		return 0, net.ErrClosed
 	}
+	if h.rxEOF.Load() {
+		return 0, io.EOF
+	}
 
 	if len(h.pendingPlaintext) > 0 {
 		if len(b) == 0 {
@@ -659,12 +668,15 @@ func (s *KTLSState) readWith(b []byte, readConn func([]byte) (int, error)) (int,
 		if h.closed.Load() || h.rxBroken.Load() {
 			return 0, net.ErrClosed
 		}
-		if len(b) > 0 && len(h.handBuf) > 0 {
+		if h.rxEOF.Load() {
+			return 0, io.EOF
+		}
+		if len(h.handBuf) > 0 {
 			cn, cerr := h.handleControlRecordLocked(b)
 			if cerr != nil {
 				return 0, cerr
 			}
-			if cn > 0 {
+			if cn > 0 || (len(b) == 0 && len(h.pendingPlaintext) > 0) {
 				return cn, nil
 			}
 			continue
@@ -690,6 +702,8 @@ func (s *KTLSState) readWith(b []byte, readConn func([]byte) (int, error)) (int,
 		return n, err
 	}
 
+	h.clearHandBuf()
+	h.failClosed()
 	return 0, fmt.Errorf("ktls: exceeded %d consecutive control records", maxConsecutiveControlRecords)
 }
 
@@ -708,27 +722,22 @@ func (h *KTLSKeyUpdateHandler) getTXRecSeq() (uint64, error) {
 		optErr error
 	)
 	if err := h.rawConn.Control(func(fd uintptr) {
-		seq, optErr = readKTLSTXRecSeq(h.cipherSuiteID, func(buf []byte) (int, error) {
-			return getKTLSSockopt(int(fd), TLS_TX, buf)
-		})
+		seq, optErr = readKTLSTXRecSeqFD(int(fd), h.cipherSuiteID)
 	}); err != nil {
 		return 0, err
 	}
 	return seq, optErr
 }
 
-// afterWriteLocked accounts written plaintext bytes toward keyUpdateThreshold,
-// periodically reconciles against the kernel's exact TLS_TX rec_seq, and runs
-// inline proactive TX KeyUpdate when reached. Caller MUST hold h.txMu.
-func (s *KTLSState) afterWriteLocked(n int64) error {
-	h := s.keyUpdateHandler
-	if n <= 0 || h == nil || h.IsClosed() {
-		return nil
-	}
+func (h *KTLSKeyUpdateHandler) recordPartialWriteLocked(n int64) uint64 {
 	records := uint64(n-1)/maxRecordPayload + 1
 	total := h.writeRecords.Add(records)
 	h.txReconcileOps++
 	h.txReconcileBytes += n
+	return total
+}
+
+func (h *KTLSKeyUpdateHandler) reconcileTXRecSeqLocked(total uint64) uint64 {
 	if total < keyUpdateThreshold &&
 		(h.txReconcileOps >= txRecSeqReconcileOps || h.txReconcileBytes >= txRecSeqReconcileBytes) {
 		h.txReconcileOps = 0
@@ -738,13 +747,14 @@ func (s *KTLSState) afterWriteLocked(n int64) error {
 			total = kernelSeq
 		}
 	}
-	if total < keyUpdateThreshold {
-		return nil
-	}
+	return total
+}
+
+func (s *KTLSState) rotateTXForThresholdLocked(total uint64) error {
+	h := s.keyUpdateHandler
 	h.writeRecords.Store(0)
 	wireSent, rerr := h.rotateTXLocked()
 	if rerr == nil {
-		h.rotationFailures.Store(0)
 		return nil
 	}
 	if wireSent {
@@ -757,6 +767,7 @@ func (s *KTLSState) afterWriteLocked(n int64) error {
 	h.writeRecords.Add(total)
 	if h.rotationFailures.Add(1) >= maxRotationFailures {
 		h.txBroken.Store(true)
+		h.txKeyUpdatePending.Store(false)
 		xerrors.LogError(context.Background(), "ktls: TX key rotation failed ", maxRotationFailures, " times, closing connection: ", rerr)
 		if h.closeConn != nil {
 			h.closeSocketOnce()
@@ -769,6 +780,43 @@ func (s *KTLSState) afterWriteLocked(n int64) error {
 	}
 	xerrors.LogWarning(context.Background(), "ktls: TX key rotation failed: ", rerr)
 	return nil
+}
+
+func (s *KTLSState) beforeWriteLocked(checkThreshold bool) (bool, error) {
+	h := s.keyUpdateHandler
+	if err := h.flushPendingTXKeyUpdateLocked(false); err != nil {
+		return false, err
+	}
+	if !checkThreshold {
+		return false, nil
+	}
+	total := h.reconcileTXRecSeqLocked(h.writeRecords.Load())
+	if total < keyUpdateThreshold {
+		return false, nil
+	}
+	if err := s.rotateTXForThresholdLocked(total); err != nil {
+		return true, err
+	}
+	return h.writeRecords.Load() >= keyUpdateThreshold, nil
+}
+
+// afterWriteLocked accounts written plaintext bytes toward keyUpdateThreshold,
+// periodically reconciles against the kernel's exact TLS_TX rec_seq, and runs
+// inline proactive TX KeyUpdate when reached. Caller MUST hold h.txMu.
+func (s *KTLSState) afterWriteLocked(n int64, skipRotate bool) error {
+	h := s.keyUpdateHandler
+	if n <= 0 || h == nil || h.IsClosed() {
+		return nil
+	}
+	total := h.recordPartialWriteLocked(n)
+	if skipRotate {
+		return nil
+	}
+	total = h.reconcileTXRecSeqLocked(total)
+	if total < keyUpdateThreshold {
+		return nil
+	}
+	return s.rotateTXForThresholdLocked(total)
 }
 
 // Write writes plaintext data to the kTLS socket serialized under txMu and
@@ -784,14 +832,18 @@ func (s *KTLSState) Write(b []byte) (int, error) {
 	if h.closed.Load() || h.txBroken.Load() || h.txHalfClosed.Load() {
 		return 0, net.ErrClosed
 	}
+	skipRotate, err := s.beforeWriteLocked(len(b) > 0)
+	if err != nil {
+		return 0, err
+	}
 
 	n, err := s.tcpConn.Write(b)
 	if err == nil && n > 0 {
-		if rerr := s.afterWriteLocked(int64(n)); rerr != nil {
+		if rerr := s.afterWriteLocked(int64(n), skipRotate); rerr != nil {
 			return n, rerr
 		}
 	} else if n > 0 && !h.IsClosed() {
-		h.writeRecords.Add(uint64(n-1)/maxRecordPayload + 1)
+		h.recordPartialWriteLocked(int64(n))
 	}
 	return n, err
 }
@@ -814,14 +866,18 @@ func (s *KTLSState) WithTXLock(fn func(tcpConn *net.TCPConn) (int64, error)) (in
 	if fn == nil {
 		return 0, nil
 	}
+	skipRotate, err := s.beforeWriteLocked(true)
+	if err != nil {
+		return 0, err
+	}
 
 	n, err := fn(s.tcpConn)
 	if err == nil && n > 0 {
-		if rerr := s.afterWriteLocked(n); rerr != nil {
+		if rerr := s.afterWriteLocked(n, skipRotate); rerr != nil {
 			return n, rerr
 		}
 	} else if n > 0 && !h.IsClosed() {
-		h.writeRecords.Add(uint64(n-1)/maxRecordPayload + 1)
+		h.recordPartialWriteLocked(n)
 	}
 	return n, err
 }
@@ -841,6 +897,7 @@ func (s *KTLSState) CloseWrite(suppressCloseNotify bool) error {
 		return net.ErrClosed
 	}
 	h.txHalfClosed.Store(true)
+	h.txKeyUpdatePending.Store(false)
 
 	var alertErr error
 	if !suppressCloseNotify {
@@ -868,9 +925,11 @@ func (s *KTLSState) Close(suppressCloseNotify bool) error {
 	h := s.keyUpdateHandler
 	if h != nil {
 		firstClose := !h.closed.Swap(true)
+		h.txKeyUpdatePending.Store(false)
 		if firstClose && !suppressCloseNotify && h.txMu.TryLock() {
 			wasBroken := h.txBroken.Swap(true)
 			wasHalfClosed := h.txHalfClosed.Swap(true)
+			h.txKeyUpdatePending.Store(false)
 			if !wasBroken && !wasHalfClosed {
 				if s.tcpConn != nil {
 					if err := s.tcpConn.SetWriteDeadline(time.Now().Add(tlsCloseTimeout)); err == nil || h.sendRecordFn != nil {
@@ -910,16 +969,21 @@ func installKTLSDirections(setULP, setRX, setTX func() error) (rxInstalled bool,
 
 // TryEnableKTLS attempts to enable bidirectional TLS 1.3 kernel TLS offload.
 // Pre-promotion failures (kernel unsupported, buffered rawInput, or TLS_RX
-// setup error) return an empty KTLSState so callers degrade to userspace TLS.
-func TryEnableKTLS(conn *Conn) KTLSState {
+// setup error) return (KTLSState{}, nil) so callers degrade to userspace TLS.
+// Post-TLS_RX failures close the socket fail-closed and return an error
+// wrapping ErrKTLSPromotionFatal.
+func TryEnableKTLS(conn *Conn) (KTLSState, error) {
 	if conn == nil || conn.Conn == nil {
-		return KTLSState{}
+		return KTLSState{}, nil
 	}
 	state, err := conn.promoteKTLS()
-	if err != nil || state == nil {
-		return KTLSState{}
+	if err != nil {
+		return KTLSState{}, err
 	}
-	return *state
+	if state == nil {
+		return KTLSState{}, nil
+	}
+	return *state, nil
 }
 
 func enableKTLS(conn *Conn) (*KTLSState, error) {
@@ -982,11 +1046,11 @@ func PromoteTLS13Conn(tlsConn any, rawConn net.Conn, cipherSuite uint16, isClien
 	}()
 
 	// Reject promotion if peer rotated keys before promotion (capture holds generation-0 secrets).
-	if len(recState.inTrafficSecret) > 0 && subtle.ConstantTimeCompare(recState.inTrafficSecret, keys.rxSecret) != 1 {
+	if subtle.ConstantTimeCompare(recState.inTrafficSecret, keys.rxSecret) != 1 {
 		xerrors.LogDebug(context.Background(), "ktls: rx traffic secret diverged from captured secret, staying in userspace")
 		return nil, nil
 	}
-	if len(recState.outTrafficSecret) > 0 && subtle.ConstantTimeCompare(recState.outTrafficSecret, keys.txSecret) != 1 {
+	if subtle.ConstantTimeCompare(recState.outTrafficSecret, keys.txSecret) != 1 {
 		xerrors.LogDebug(context.Background(), "ktls: tx traffic secret diverged from captured secret, staying in userspace")
 		return nil, nil
 	}
@@ -1032,7 +1096,7 @@ func PromoteTLS13Conn(tlsConn any, rawConn net.Conn, cipherSuite uint16, isClien
 	// Only drain post-handshake buffered plaintext after BOTH TLS_RX and TLS_TX succeed.
 	drained := recState.drainInput()
 
-	handler := newKTLSKeyUpdateHandler(sc, cipherSuite, keys.rxSecret, keys.txSecret)
+	handler := newKTLSKeyUpdateHandler(sc, cipherSuite, isClient, keys.rxSecret, keys.txSecret)
 	if handler == nil {
 		_ = tcpConn.Close()
 		zeroBytes(drained)
@@ -1195,8 +1259,8 @@ func ktlsKeyLen(cipherSuite uint16) (int, bool) {
 
 // tlsKeys contains the extracted TLS session keys.
 type tlsKeys struct {
-	txKey, txIV, txSeq []byte
-	rxKey, rxIV, rxSeq []byte
+	txKey, txIV        []byte
+	rxKey, rxIV        []byte
 	txSecret, rxSecret []byte // TLS 1.3 traffic secrets for KeyUpdate derivation
 }
 
@@ -1249,24 +1313,56 @@ func getKTLSSockopt(fd int, direction int, buf []byte) (int, error) {
 	return int(optlen), nil
 }
 
-// readKTLSTXRecSeq invokes getsockoptFn to read struct tls12_crypto_info_* for
-// cipherSuite, extracts its big-endian 8-byte rec_seq, and ALWAYS zeroes the
-// scratch buffer containing live TX key and IV material before returning.
-func readKTLSTXRecSeq(cipherSuite uint16, getsockoptFn func(buf []byte) (int, error)) (uint64, error) {
-	var expectedSize int
-	var expectedCipher uint16
+func ktlsTXCryptoInfoSpec(cipherSuite uint16) (expectedSize int, expectedCipher uint16, err error) {
 	switch cipherSuite {
 	case tls.TLS_AES_128_GCM_SHA256:
-		expectedSize = int(unsafe.Sizeof(cryptoInfoAESGCM128{}))
-		expectedCipher = TLS_CIPHER_AES_GCM_128
+		return int(unsafe.Sizeof(cryptoInfoAESGCM128{})), TLS_CIPHER_AES_GCM_128, nil
 	case tls.TLS_AES_256_GCM_SHA384:
-		expectedSize = int(unsafe.Sizeof(cryptoInfoAESGCM256{}))
-		expectedCipher = TLS_CIPHER_AES_GCM_256
+		return int(unsafe.Sizeof(cryptoInfoAESGCM256{})), TLS_CIPHER_AES_GCM_256, nil
 	case tls.TLS_CHACHA20_POLY1305_SHA256:
-		expectedSize = int(unsafe.Sizeof(cryptoInfoChaCha20Poly1305{}))
-		expectedCipher = TLS_CIPHER_CHACHA20_POLY1305
+		return int(unsafe.Sizeof(cryptoInfoChaCha20Poly1305{})), TLS_CIPHER_CHACHA20_POLY1305, nil
 	default:
-		return 0, fmt.Errorf("ktls: unsupported cipher suite for TX rec_seq query: 0x%04x", cipherSuite)
+		return 0, 0, fmt.Errorf("ktls: unsupported cipher suite for TX rec_seq query: 0x%04x", cipherSuite)
+	}
+}
+
+func parseKTLSTXRecSeq(buf []byte, n, expectedSize int, expectedCipher uint16) (uint64, error) {
+	if n != expectedSize {
+		return 0, fmt.Errorf("ktls: unexpected getsockopt(TLS_TX) length: got %d, want %d", n, expectedSize)
+	}
+	ver := binary.NativeEndian.Uint16(buf[0:2])
+	ct := binary.NativeEndian.Uint16(buf[2:4])
+	if ver != TLS_1_3_VERSION || ct != expectedCipher {
+		return 0, fmt.Errorf("ktls: unexpected getsockopt(TLS_TX) header: version=0x%04x cipher=%d", ver, ct)
+	}
+	return binary.BigEndian.Uint64(buf[expectedSize-8 : expectedSize]), nil
+}
+
+// readKTLSTXRecSeqFD queries getsockopt(SOL_TLS, TLS_TX) directly on fd into a
+// stack scratch buffer and zeroes all live TX key and IV bytes before returning.
+func readKTLSTXRecSeqFD(fd int, cipherSuite uint16) (uint64, error) {
+	expectedSize, expectedCipher, err := ktlsTXCryptoInfoSpec(cipherSuite)
+	if err != nil {
+		return 0, err
+	}
+	var scratch [64]byte
+	buf := scratch[:expectedSize]
+	n, err := getKTLSSockopt(fd, TLS_TX, buf)
+	var seq uint64
+	if err == nil {
+		seq, err = parseKTLSTXRecSeq(buf, n, expectedSize, expectedCipher)
+	}
+	zeroBytes(scratch[:])
+	return seq, err
+}
+
+// readKTLSTXRecSeq invokes getsockoptFn to read struct tls12_crypto_info_* for
+// cipherSuite, extracts its big-endian 8-byte rec_seq, and zeroes the scratch
+// buffer before returning.
+func readKTLSTXRecSeq(cipherSuite uint16, getsockoptFn func(buf []byte) (int, error)) (uint64, error) {
+	expectedSize, expectedCipher, err := ktlsTXCryptoInfoSpec(cipherSuite)
+	if err != nil {
+		return 0, err
 	}
 
 	var scratch [64]byte
@@ -1277,15 +1373,7 @@ func readKTLSTXRecSeq(cipherSuite uint16, getsockoptFn func(buf []byte) (int, er
 	if err != nil {
 		return 0, err
 	}
-	if n != expectedSize {
-		return 0, fmt.Errorf("ktls: unexpected getsockopt(TLS_TX) length: got %d, want %d", n, expectedSize)
-	}
-	ver := binary.NativeEndian.Uint16(buf[0:2])
-	ct := binary.NativeEndian.Uint16(buf[2:4])
-	if ver != TLS_1_3_VERSION || ct != expectedCipher {
-		return 0, fmt.Errorf("ktls: unexpected getsockopt(TLS_TX) header: version=0x%04x cipher=%d", ver, ct)
-	}
-	return binary.BigEndian.Uint64(buf[expectedSize-8 : expectedSize]), nil
+	return parseKTLSTXRecSeq(buf, n, expectedSize, expectedCipher)
 }
 
 // setKTLSCryptoInfo configures kTLS for one direction (TX or RX).

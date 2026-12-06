@@ -19,9 +19,10 @@ package tls
 // Assembly combined with //go:noescape provides a formal guarantee:
 //
 //  1. The compiler cannot inspect the function body (opaque assembly).
-//  2. //go:noescape declares the pointer may escape to unknown code.
-//  3. Therefore the compiler cannot prove the memory is dead at the call site.
-//  4. Therefore it must retain the call under any optimisation strategy.
+//  2. //go:noescape declares that b does not escape to the heap, keeping stack
+//     crypto info buffers off the heap while the opaque assembly call prevents
+//     dead-store elimination of the zeroing call.
+//  3. Therefore the compiler must retain the call without forcing heap allocation.
 //
 // # Migration path — when to remove this
 //

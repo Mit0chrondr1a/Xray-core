@@ -53,8 +53,14 @@ const (
 // Read overrides tls.Conn.Read. When kTLS is active, reads bypass the
 // Go TLS record layer and pump control records on EIO / EKEYEXPIRED.
 func (c *Conn) Read(b []byte) (int, error) {
+	if c == nil {
+		return 0, gonet.ErrClosed
+	}
 	if st := c.ktls.Load(); st != nil && st.Enabled {
 		return st.Read(b)
+	}
+	if c.Conn == nil {
+		return 0, gonet.ErrClosed
 	}
 	return c.Conn.Read(b)
 }
@@ -62,8 +68,14 @@ func (c *Conn) Read(b []byte) (int, error) {
 // Write overrides tls.Conn.Write. When kTLS is active, writes are serialized
 // with TX KeyUpdate state and encrypted by the kernel.
 func (c *Conn) Write(b []byte) (int, error) {
+	if c == nil {
+		return 0, gonet.ErrClosed
+	}
 	if st := c.ktls.Load(); st != nil && st.Enabled {
 		return st.Write(b)
+	}
+	if c.Conn == nil {
+		return 0, gonet.ErrClosed
 	}
 	return c.Conn.Write(b)
 }
@@ -100,26 +112,33 @@ func (c *Conn) CloseWrite() error {
 		return gonet.ErrClosed
 	}
 	if c.suppressCloseNotify.Load() {
-		raw := c.Conn.NetConn()
-		if tc, ok := UnwrapTCPConn(raw); ok {
-			return tc.CloseWrite()
-		}
-		if cw, ok := raw.(interface{ CloseWrite() error }); ok {
-			return cw.CloseWrite()
-		}
-		return nil
+		return closeWriteRawConn(c.Conn.NetConn())
 	}
 	return c.Conn.CloseWrite()
 }
 
 func (c *Conn) SuppressCloseNotify() {
+	if c == nil {
+		return
+	}
 	c.suppressCloseNotify.Store(true)
+}
+
+// ClearKeyCapture zeroes and releases any captured handshake traffic secrets.
+func (c *Conn) ClearKeyCapture() {
+	if c == nil {
+		return
+	}
+	c.capture.Clear()
 }
 
 // Close overrides tls.Conn.Close. When kTLS TX is active, closing via
 // tls.Conn.Close() would double-encrypt the close_notify alert. Instead
 // we close via KTLSState.Close and scrub session secrets.
 func (c *Conn) Close() error {
+	if c == nil {
+		return nil
+	}
 	c.closed.Store(true)
 	c.capture.Clear()
 	if st := c.ktls.Load(); st != nil && st.Enabled {
@@ -136,14 +155,18 @@ func (c *Conn) Close() error {
 	if st := c.ktls.Load(); st != nil && st.Enabled {
 		return st.Close(c.suppressCloseNotify.Load())
 	}
+	raw := c.Conn.NetConn()
 	if c.suppressCloseNotify.Load() {
-		return c.Conn.NetConn().Close()
+		if raw == nil {
+			return nil
+		}
+		return raw.Close()
 	}
-	// Set a write deadline to bound the close_notify write.
-	// If SetWriteDeadline fails (conn already closed by another goroutine),
-	// skip the TLS close_notify and close the raw socket directly.
-	if err := c.Conn.NetConn().SetWriteDeadline(time.Now().Add(tlsCloseTimeout)); err != nil {
-		return c.Conn.NetConn().Close()
+	if raw != nil {
+		timer := time.AfterFunc(tlsCloseTimeout, func() {
+			_ = raw.Close()
+		})
+		defer timer.Stop()
 	}
 	return c.Conn.Close()
 }
@@ -173,6 +196,9 @@ func (c *Conn) KTLSState() *KTLSState {
 // KTLSKeyUpdateHandler returns the KeyUpdate handler for this connection,
 // or nil if kTLS RX is not active or the connection uses TLS 1.2.
 func (c *Conn) KTLSKeyUpdateHandler() *KTLSKeyUpdateHandler {
+	if c == nil {
+		return nil
+	}
 	if st := c.ktls.Load(); st != nil {
 		return st.keyUpdateHandler
 	}
@@ -303,6 +329,9 @@ func isKTLSCipherSuiteSupported(cipherSuite uint16) bool {
 
 // KTLSEnabled returns the kTLS state for this connection.
 func (c *Conn) KTLSEnabled() KTLSState {
+	if c == nil {
+		return KTLSState{}
+	}
 	if st := c.ktls.Load(); st != nil {
 		return *st
 	}
@@ -311,14 +340,19 @@ func (c *Conn) KTLSEnabled() KTLSState {
 
 // Client initiates a TLS client handshake on the given connection.
 func Client(c net.Conn, config *tls.Config) net.Conn {
-	tlsConfig, capture := setupKeyCapture(config)
-	tlsConn := tls.Client(c, tlsConfig)
-	return &Conn{Conn: tlsConn, isClient: true, capture: capture}
+	tlsConn := tls.Client(c, config)
+	return &Conn{Conn: tlsConn, isClient: true}
 }
 
 // Server initiates a TLS server handshake on the given connection.
 func Server(c net.Conn, config *tls.Config) net.Conn {
-	tlsConfig, capture := setupKeyCapture(config)
+	tlsConfig := config
+	var capture *KeyCapture
+	if config != nil && !KTLSDisabled() && KTLSSupportedCached() {
+		if _, ok := unwrapRawTCPConn(c); ok {
+			tlsConfig, capture = setupKeyCapture(config)
+		}
+	}
 	tlsConn := tls.Server(c, tlsConfig)
 	return &Conn{Conn: tlsConn, isClient: false, capture: capture}
 }
@@ -331,14 +365,29 @@ type UConn struct {
 var _ Interface = (*UConn)(nil)
 
 func (c *UConn) SuppressCloseNotify() {
+	if c == nil {
+		return
+	}
 	c.suppressCloseNotify.Store(true)
 }
 
 func (c *UConn) Close() error {
-	if c.suppressCloseNotify.Load() {
-		return c.Conn.NetConn().Close()
+	if c == nil || c.UConn == nil || c.Conn == nil {
+		return nil
 	}
-	_ = c.Conn.NetConn().SetWriteDeadline(time.Now().Add(tlsCloseTimeout))
+	raw := c.Conn.NetConn()
+	if c.suppressCloseNotify.Load() {
+		if raw == nil {
+			return nil
+		}
+		return raw.Close()
+	}
+	if raw != nil {
+		timer := time.AfterFunc(tlsCloseTimeout, func() {
+			_ = raw.Close()
+		})
+		defer timer.Stop()
+	}
 	return c.Conn.Close()
 }
 

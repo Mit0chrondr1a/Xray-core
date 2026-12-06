@@ -19,8 +19,8 @@ package tls
 // and eliminate the call when the argument is provably dead.  This does NOT
 // happen with any current Go compiler version (verified through Go 1.26).
 //
-// For kTLS in practice, this fallback is academic: kTLS requires kernel support
-// that only exists on amd64 and arm64, where the assembly path applies.
+// This fallback covers Linux architectures without a dedicated memzero_*.s
+// implementation (amd64 and arm64 use assembly).
 //
 // # Migration path
 //

@@ -27,7 +27,6 @@ import (
 
 var globalSessionCache = tls.NewLRUClientSessionCache(getTLSCacheSize())
 
-
 // ocspTickerRegistry tracks active OCSP ticker goroutines for cancellation.
 var ocspTickerRegistry struct {
 	sync.Mutex
