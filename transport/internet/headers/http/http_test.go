@@ -368,3 +368,56 @@ func TestHeaderReaderStrictMatchEnabled(t *testing.T) {
 		t.Fatalf("expected %v, got %v", ErrHeaderMisMatch, err)
 	}
 }
+
+func TestHeaderReaderErrorPathsDoNotLeakOrPanic(t *testing.T) {
+	config := &RequestConfig{
+		Method: &Method{Value: "POST"},
+		Uri:    []string{"/strict"},
+		Header: []*Header{
+			{Name: "Host", Value: []string{"expected.example"}},
+			{Name: StrictMatchMarkerHeaderName, Value: []string{StrictMatchMarkerHeaderValue}},
+		},
+	}
+
+	cases := []struct {
+		name  string
+		input string
+		want  error
+	}{
+		{
+			name:  "uri_mismatch_with_trailing_payload",
+			input: "POST /other HTTP/1.1\r\nHost: expected.example\r\n\r\npayload",
+			want:  ErrHeaderMisMatch,
+		},
+		{
+			name:  "strict_method_mismatch_with_trailing_payload",
+			input: "GET /strict HTTP/1.1\r\nHost: expected.example\r\n\r\npayload",
+			want:  ErrHeaderMisMatch,
+		},
+		{
+			name:  "strict_header_mismatch_with_trailing_payload",
+			input: "POST /strict HTTP/1.1\r\nHost: wrong.example\r\n\r\npayload",
+			want:  ErrHeaderMisMatch,
+		},
+		{
+			name:  "malformed_request_with_trailing_payload",
+			input: "NOT-HTTP\r\n\r\npayload",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			reader := new(HeaderReader).ExpectThisRequest(config)
+			gotBuf, err := reader.Read(bytes.NewBufferString(tc.input))
+			if err == nil {
+				t.Fatal("Read() error = nil, want non-nil error")
+			}
+			if tc.want != nil && err != tc.want {
+				t.Fatalf("Read() error = %v, want %v", err, tc.want)
+			}
+			if gotBuf != nil {
+				t.Fatalf("Read() buffer = %v, want nil on error", gotBuf)
+			}
+		})
+	}
+}

@@ -109,6 +109,12 @@ func (h *HeaderReader) ExpectThisRequest(expectedHeader *RequestConfig) *HeaderR
 
 func (h *HeaderReader) Read(reader io.Reader) (*buf.Buffer, error) {
 	buffer := buf.New()
+	keepBuffer := false
+	defer func() {
+		if !keepBuffer {
+			buffer.Release()
+		}
+	}()
 	totalBytes := int32(0)
 	endingDetected := false
 
@@ -117,7 +123,6 @@ func (h *HeaderReader) Read(reader io.Reader) (*buf.Buffer, error) {
 	for totalBytes < maxHeaderLength {
 		_, err := buffer.ReadFrom(reader)
 		if err != nil {
-			buffer.Release()
 			return nil, err
 		}
 		if n := bytes.Index(buffer.Bytes(), []byte(ENDING)); n != -1 {
@@ -141,15 +146,14 @@ func (h *HeaderReader) Read(reader io.Reader) (*buf.Buffer, error) {
 	}
 
 	if !endingDetected {
-		buffer.Release()
 		return nil, ErrHeaderToLong
 	}
 
 	if h.expectedHeader == nil {
 		if buffer.IsEmpty() {
-			buffer.Release()
 			return nil, nil
 		}
+		keepBuffer = true
 		return buffer, nil
 	}
 
@@ -194,10 +198,10 @@ func (h *HeaderReader) Read(reader io.Reader) (*buf.Buffer, error) {
 	}
 
 	if buffer.IsEmpty() {
-		buffer.Release()
 		return nil, nil
 	}
 
+	keepBuffer = true
 	return buffer, nil
 }
 

@@ -428,7 +428,7 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
 			xmuxClient2.DoneRunning()
 		}
 	}
-	uploadCtx, cancelUpload := context.WithCancel(ctx)
+	uploadCtx, cancelUpload := context.WithCancel(context.WithoutCancel(ctx))
 	var closed atomic.Int32
 
 	reader, writer := io.Pipe()
@@ -499,6 +499,7 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
 	conn.writer = uploadPipeWriter
 
 	go func() {
+		defer uploadPipeReader.Interrupt()
 		var seq int64
 		var lastWrite time.Time
 		inFlight := make(chan struct{}, xhttpMaxInFlightPacketPosts)

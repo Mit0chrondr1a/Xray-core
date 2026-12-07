@@ -13,16 +13,17 @@ func isBlockedSockopt(level, opt int) bool {
 		solSocketBSD   = 0xFFFF
 		solTCP         = 6 // IPPROTO_TCP, same on all platforms
 
-		soAttachBPF          = 50 // SO_ATTACH_BPF: load arbitrary BPF programs (Linux)
-		soAttachFilter       = 26 // SO_ATTACH_FILTER: attach packet filters (Linux/BSD)
-		soAttachReuseportBPF = 52 // SO_ATTACH_REUSEPORT_EBPF (Linux)
-		tcpRepair            = 19 // TCP_REPAIR: hijack TCP connections (Linux)
+		soAttachBPF           = 50 // SO_ATTACH_BPF: load arbitrary BPF programs (Linux)
+		soAttachFilter        = 26 // SO_ATTACH_FILTER: attach packet filters (Linux/BSD)
+		soAttachReuseportCBPF = 51 // SO_ATTACH_REUSEPORT_CBPF (Linux)
+		soAttachReuseportBPF  = 52 // SO_ATTACH_REUSEPORT_EBPF (Linux)
+		tcpRepair             = 19 // TCP_REPAIR: hijack TCP connections (Linux)
 	)
 
 	// Block dangerous SOL_SOCKET options on both Linux (level=1) and BSD/Windows (level=0xFFFF)
 	if level == solSocketLinux || level == solSocketBSD {
 		switch opt {
-		case soAttachBPF, soAttachFilter, soAttachReuseportBPF:
+		case soAttachBPF, soAttachFilter, soAttachReuseportCBPF, soAttachReuseportBPF:
 			return true
 		}
 	}

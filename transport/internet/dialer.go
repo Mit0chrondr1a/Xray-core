@@ -192,7 +192,7 @@ func checkAddressPortStrategy(ctx context.Context, dest net.Destination, sockopt
 		if len(parts[0]) < 2 || parts[0][0] != '_' || len(parts[1]) < 2 || parts[1][0] != '_' {
 			return nil, errors.New("invalid SRV address format, expected _service._proto.name: ", dest.Address.String())
 		}
-		_, srvRecords, err := net.DefaultResolver.LookupSRV(context.Background(), parts[0][1:], parts[1][1:], parts[2])
+		_, srvRecords, err := net.DefaultResolver.LookupSRV(ctx, parts[0][1:], parts[1][1:], parts[2])
 		if err != nil {
 			return nil, errors.New("failed to lookup SRV record").Base(err)
 		}
@@ -257,7 +257,9 @@ func DialSystem(ctx context.Context, dest net.Destination, sockopt *SocketConfig
 		return effectiveSystemDialer.Dial(ctx, src, dest, sockopt)
 	}
 
-	if newDest, err := checkAddressPortStrategy(ctx, dest, sockopt); err == nil && newDest != nil {
+	if newDest, err := checkAddressPortStrategy(ctx, dest, sockopt); err != nil {
+		errors.LogWarningInner(ctx, err, "failed to apply address port strategy for ", dest)
+	} else if newDest != nil {
 		errors.LogInfo(ctx, "replace destination with "+newDest.String())
 		dest = *newDest
 	}

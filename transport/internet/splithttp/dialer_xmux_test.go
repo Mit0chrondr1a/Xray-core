@@ -2,9 +2,12 @@ package splithttp
 
 import (
 	"context"
+	stderrors "errors"
 	"io"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/xtls/xray-core/common/buf"
 	xnet "github.com/xtls/xray-core/common/net"
@@ -71,4 +74,157 @@ func TestDialPacketUpValidationErrorReleasesXmuxUsage(t *testing.T) {
 	if stubClient.openStreamCalls != 1 {
 		t.Fatalf("OpenStream calls = %d, want 1", stubClient.openStreamCalls)
 	}
+}
+
+type dialerPacketCaptureStub struct {
+	mu      sync.Mutex
+	chunks  []string
+	ctxs    []context.Context
+	postCh  chan struct{}
+	postErr error
+}
+
+func (s *dialerPacketCaptureStub) IsClosed() bool {
+	return false
+}
+
+func (s *dialerPacketCaptureStub) OpenStream(context.Context, string, string, io.Reader, bool) (io.ReadCloser, xnet.Addr, xnet.Addr, error) {
+	return io.NopCloser(strings.NewReader("")), nil, nil, nil
+}
+
+func (s *dialerPacketCaptureStub) PostPacket(ctx context.Context, _ string, _ string, _ string, payload buf.MultiBuffer) error {
+	defer buf.ReleaseMulti(payload)
+	var b strings.Builder
+	for _, mb := range payload {
+		b.Write(mb.Bytes())
+	}
+	s.mu.Lock()
+	s.chunks = append(s.chunks, b.String())
+	s.ctxs = append(s.ctxs, ctx)
+	s.mu.Unlock()
+	if s.postCh != nil {
+		select {
+		case s.postCh <- struct{}{}:
+		default:
+		}
+	}
+	return s.postErr
+}
+
+func TestDialPacketUpSurvivesDialContextCancel(t *testing.T) {
+	origGetHTTPClientFn := getHTTPClientFn
+	defer func() {
+		getHTTPClientFn = origGetHTTPClientFn
+	}()
+
+	stub := &dialerPacketCaptureStub{postCh: make(chan struct{}, 4)}
+	xmuxClient := &XmuxClient{XmuxConn: dialerXmuxConnStub{}}
+	getHTTPClientFn = func(context.Context, xnet.Destination, *internet.MemoryStreamConfig) (DialerClient, *XmuxClient) {
+		return stub, xmuxClient
+	}
+
+	dialCtx, dialCancel := context.WithCancel(context.Background())
+	streamSettings := &internet.MemoryStreamConfig{
+		ProtocolSettings: &Config{
+			Mode: "packet-up",
+			ScMaxEachPostBytes: &RangeConfig{
+				From: buf.Size,
+				To:   buf.Size,
+			},
+		},
+	}
+	dest := xnet.TCPDestination(xnet.DomainAddress("example.com"), xnet.Port(443))
+
+	conn, err := Dial(dialCtx, dest, streamSettings)
+	if err != nil {
+		t.Fatalf("Dial() error = %v", err)
+	}
+	// Cancelling the dial timeout/context after Dial returns must not kill packet-up uploads.
+	dialCancel()
+
+	if _, err := conn.Write([]byte("hello-packet-up")); err != nil {
+		t.Fatalf("conn.Write() after dialCancel failed: %v", err)
+	}
+
+	select {
+	case <-stub.postCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for PostPacket after dial context cancellation")
+	}
+
+	stub.mu.Lock()
+	gotChunks := append([]string(nil), stub.chunks...)
+	var postCtx context.Context
+	if len(stub.ctxs) > 0 {
+		postCtx = stub.ctxs[0]
+	}
+	stub.mu.Unlock()
+
+	if len(gotChunks) != 1 || gotChunks[0] != "hello-packet-up" {
+		t.Fatalf("captured chunks = %v, want [hello-packet-up]", gotChunks)
+	}
+	if postCtx == nil || postCtx.Err() != nil {
+		t.Fatalf("PostPacket context err = %v, want nil", postCtx.Err())
+	}
+
+	if err := conn.Close(); err != nil {
+		t.Fatalf("conn.Close() error = %v", err)
+	}
+	select {
+	case <-postCtx.Done():
+	case <-time.After(2 * time.Second):
+		t.Fatal("conn.Close() did not cancel upload context")
+	}
+}
+
+func TestDialPacketUpPumpFailureInterruptsBlockedWriter(t *testing.T) {
+	origGetHTTPClientFn := getHTTPClientFn
+	defer func() {
+		getHTTPClientFn = origGetHTTPClientFn
+	}()
+
+	stub := &dialerPacketCaptureStub{
+		postCh:  make(chan struct{}, 4),
+		postErr: stderrors.New("upload failed"),
+	}
+	xmuxClient := &XmuxClient{XmuxConn: dialerXmuxConnStub{}}
+	getHTTPClientFn = func(context.Context, xnet.Destination, *internet.MemoryStreamConfig) (DialerClient, *XmuxClient) {
+		return stub, xmuxClient
+	}
+
+	streamSettings := &internet.MemoryStreamConfig{
+		ProtocolSettings: &Config{
+			Mode: "packet-up",
+			ScMaxEachPostBytes: &RangeConfig{
+				From: buf.Size,
+				To:   buf.Size,
+			},
+		},
+	}
+	dest := xnet.TCPDestination(xnet.DomainAddress("example.com"), xnet.Port(443))
+
+	conn, err := Dial(context.Background(), dest, streamSettings)
+	if err != nil {
+		t.Fatalf("Dial() error = %v", err)
+	}
+	defer conn.Close()
+
+	if _, err := conn.Write([]byte("trigger-failure")); err != nil {
+		t.Fatalf("initial Write() error = %v", err)
+	}
+	select {
+	case <-stub.postCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for failing PostPacket")
+	}
+
+	// Subsequent writes must fail promptly rather than blocking once the upload pump exits.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := conn.Write([]byte("after-failure")); err != nil {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("Write() did not fail after upload pump exited")
 }

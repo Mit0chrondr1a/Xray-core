@@ -4,13 +4,14 @@ import "testing"
 
 // Test constants matching sockopt_blocklist.go
 const (
-	testSolSocketLinux = 1
-	testSolSocketBSD   = 0xFFFF
-	testSolTCP         = 6
-	testSoAttachBPF    = 50
-	testSoAttachFilter = 26
-	testSoAttachReuse  = 52
-	testTCPRepair      = 19
+	testSolSocketLinux    = 1
+	testSolSocketBSD      = 0xFFFF
+	testSolTCP            = 6
+	testSoAttachBPF       = 50
+	testSoAttachFilter    = 26
+	testSoAttachReuseCBPF = 51
+	testSoAttachReuse     = 52
+	testTCPRepair         = 19
 )
 
 func TestIsBlockedSockopt_LinuxBPF(t *testing.T) {
@@ -35,8 +36,17 @@ func TestIsBlockedSockopt_AttachFilter(t *testing.T) {
 }
 
 func TestIsBlockedSockopt_ReuseportBPF(t *testing.T) {
+	if !isBlockedSockopt(testSolSocketLinux, testSoAttachReuseCBPF) {
+		t.Fatal("SO_ATTACH_REUSEPORT_CBPF (Linux, 51) must be blocked")
+	}
+	if !isBlockedSockopt(testSolSocketBSD, testSoAttachReuseCBPF) {
+		t.Fatal("SO_ATTACH_REUSEPORT_CBPF (BSD, 51) must be blocked")
+	}
 	if !isBlockedSockopt(testSolSocketLinux, testSoAttachReuse) {
 		t.Fatal("SO_ATTACH_REUSEPORT_EBPF (Linux, 52) must be blocked")
+	}
+	if err := validateCustomSockopt(testSolSocketLinux, testSoAttachReuseCBPF); err == nil {
+		t.Fatal("validateCustomSockopt should return error for SO_ATTACH_REUSEPORT_CBPF")
 	}
 }
 
