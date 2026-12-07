@@ -220,7 +220,18 @@ func (h *KTLSKeyUpdateHandler) closeSocketOnce() {
 	}
 }
 
+func (h *KTLSKeyUpdateHandler) markTXKeyUpdatePending() {
+	if h.closed.Load() || h.txBroken.Load() || h.txHalfClosed.Load() {
+		return
+	}
+	h.txKeyUpdatePending.Store(true)
+	if h.closed.Load() || h.txBroken.Load() || h.txHalfClosed.Load() {
+		h.txKeyUpdatePending.Store(false)
+	}
+}
+
 func (h *KTLSKeyUpdateHandler) failClosedTX() {
+	h.rxBroken.Store(true)
 	h.txBroken.Store(true)
 	h.txKeyUpdatePending.Store(false)
 	h.closeSocketOnce()
@@ -402,12 +413,22 @@ func (h *KTLSKeyUpdateHandler) handleControlRecordLocked(dst []byte) (int, error
 
 				if updateRequested == 1 {
 					// RFC 8446 §4.6.3 allows deferring KeyUpdate(0) until prior to the next TX Application Data.
-					h.txKeyUpdatePending.Store(true)
-					if h.txMu.TryLock() {
-						err := h.flushPendingTXKeyUpdateLocked(true)
-						h.txMu.Unlock()
-						if err != nil {
-							return 0, err
+					if h.closed.Load() || h.txBroken.Load() {
+						return 0, net.ErrClosed
+					}
+					if !h.txHalfClosed.Load() {
+						h.markTXKeyUpdatePending()
+						if h.txKeyUpdatePending.Load() && h.txMu.TryLock() {
+							err := h.flushPendingTXKeyUpdateLocked(true)
+							h.txMu.Unlock()
+							if err != nil {
+								return 0, err
+							}
+						} else if h.closed.Load() || h.txBroken.Load() || h.txHalfClosed.Load() {
+							h.txKeyUpdatePending.Store(false)
+							if h.closed.Load() || h.txBroken.Load() {
+								return 0, net.ErrClosed
+							}
 						}
 					}
 				}
@@ -546,7 +567,7 @@ func (h *KTLSKeyUpdateHandler) rotateTXLockedMode(nonBlock bool) (wireSent bool,
 			}
 		}
 		if wasPending {
-			h.txKeyUpdatePending.Store(true)
+			h.markTXKeyUpdatePending()
 		}
 		return false, fmt.Errorf("ktls: sendmsg KeyUpdate: %w", err)
 	}

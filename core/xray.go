@@ -286,7 +286,6 @@ func (s *Instance) Close() error {
 			errs = append(errs, err)
 		}
 	}
-	internettls.StopOcspTickersForOwner(s)
 	if wasRunning && runningInstanceCount.Add(-1) == 0 {
 		internettls.StopAllOcspTickers()
 		// Keylog writer cache is process-global. Only clear it when the last
@@ -423,7 +422,6 @@ func (s *Instance) Start() error {
 				started[i].Close()
 			}
 			s.running.Store(false)
-			internettls.StopOcspTickersForOwner(s)
 			if runningInstanceCount.Add(-1) == 0 {
 				internettls.StopAllOcspTickers()
 				internettls.CloseMasterKeyLogWriters()

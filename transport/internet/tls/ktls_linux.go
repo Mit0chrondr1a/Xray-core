@@ -805,7 +805,7 @@ func (s *KTLSState) beforeWriteLocked(checkThreshold bool) (bool, error) {
 // inline proactive TX KeyUpdate when reached. Caller MUST hold h.txMu.
 func (s *KTLSState) afterWriteLocked(n int64, skipRotate bool) error {
 	h := s.keyUpdateHandler
-	if n <= 0 || h == nil || h.IsClosed() {
+	if n <= 0 || h == nil || h.IsClosed() || h.txBroken.Load() {
 		return nil
 	}
 	total := h.recordPartialWriteLocked(n)

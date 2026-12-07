@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	utls "github.com/refraction-networking/utls"
 	"github.com/xtls/reality"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
@@ -299,5 +300,46 @@ func TestRealityConnWriteMultiBufferCoalescingAndClose(t *testing.T) {
 	}
 	if !rec.closed.Load() {
 		t.Fatal("expected underlying net.Conn to be closed on common.Interrupt(w)")
+	}
+}
+
+func TestExtractUTLSPeerCertificatesValidation(t *testing.T) {
+	if certs, ok := extractUTLSPeerCertificates(nil); ok || certs != nil {
+		t.Fatalf("nil input: got (%v, %v), want (nil, false)", certs, ok)
+	}
+	var nilUTLS *utls.Conn
+	if certs, ok := extractUTLSPeerCertificates(nilUTLS); ok || certs != nil {
+		t.Fatalf("typed nil *utls.Conn: got (%v, %v), want (nil, false)", certs, ok)
+	}
+
+	type wrongFieldType struct {
+		peerCertificates [][]byte
+	}
+	if certs, ok := extractUTLSPeerCertificates(&wrongFieldType{peerCertificates: [][]byte{{1}}}); ok || certs != nil {
+		t.Fatalf("wrong field type: got (%v, %v), want (nil, false)", certs, ok)
+	}
+
+	type embeddedCerts struct {
+		peerCertificates []*x509.Certificate
+	}
+	type promotedField struct {
+		embeddedCerts
+	}
+	if certs, ok := extractUTLSPeerCertificates(&promotedField{}); ok || certs != nil {
+		t.Fatalf("promoted embedded field: got (%v, %v), want (nil, false)", certs, ok)
+	}
+
+	leaf := &x509.Certificate{Raw: []byte{1, 2, 3}}
+	type validLayout struct {
+		_                uint64
+		peerCertificates []*x509.Certificate
+	}
+	certs, ok := extractUTLSPeerCertificates(&validLayout{peerCertificates: []*x509.Certificate{leaf}})
+	if !ok || len(certs) != 1 || certs[0] != leaf {
+		t.Fatalf("valid layout: got (%v, %v), want ([leaf], true)", certs, ok)
+	}
+
+	if certs, ok := extractUTLSPeerCertificates(&utls.Conn{}); !ok || certs != nil {
+		t.Fatalf("real *utls.Conn layout check: got (%v, %v), want (nil, true)", certs, ok)
 	}
 }

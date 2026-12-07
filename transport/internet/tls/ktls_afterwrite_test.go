@@ -1352,3 +1352,82 @@ func TestCryptoInfoStructSizes(t *testing.T) {
 		t.Fatalf("cryptoInfoChaCha20Poly1305 size: got %d, want 56", got)
 	}
 }
+
+func TestAfterWriteLockedSkipsWhenTXBroken(t *testing.T) {
+	st, _, h, _ := newTestKTLSState(t)
+	h.writeRecords.Store(keyUpdateThreshold)
+	h.txBroken.Store(true)
+
+	var sendCalls atomic.Int32
+	h.sendRecordFn = func(byte, []byte) (bool, error) {
+		sendCalls.Add(1)
+		return false, errors.New("unexpected sendmsg after txBroken")
+	}
+
+	h.txMu.Lock()
+	err := st.afterWriteLocked(10, false)
+	h.txMu.Unlock()
+	if err != nil {
+		t.Fatalf("afterWriteLocked when txBroken returned err=%v, want nil", err)
+	}
+	if got := sendCalls.Load(); got != 0 {
+		t.Fatalf("sendRecordFn calls = %d, want 0", got)
+	}
+	if got := h.writeRecords.Load(); got != keyUpdateThreshold {
+		t.Fatalf("writeRecords mutated on txBroken: got %d, want %d", got, keyUpdateThreshold)
+	}
+}
+
+func TestFailClosedTXSetsRXBrokenAndRejectsRead(t *testing.T) {
+	st, _, h, closes := newTestKTLSState(t)
+	h.pendingPlaintext = []byte("buffered-plaintext")
+
+	h.failClosedTX()
+	if !h.rxBroken.Load() || !h.txBroken.Load() {
+		t.Fatalf("expected both rxBroken and txBroken true, got rx=%v tx=%v", h.rxBroken.Load(), h.txBroken.Load())
+	}
+	if h.txKeyUpdatePending.Load() {
+		t.Fatal("expected txKeyUpdatePending=false after failClosedTX")
+	}
+	if got := closes.Load(); got != 1 {
+		t.Fatalf("close count = %d, want 1", got)
+	}
+	if _, err := st.Read(make([]byte, 8)); !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("Read after failClosedTX = %v, want net.ErrClosed", err)
+	}
+}
+
+func TestMarkTXKeyUpdatePendingDoesNotResurrectInTerminalStates(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		breakFn func(h *KTLSKeyUpdateHandler)
+	}{
+		{name: "closed", breakFn: func(h *KTLSKeyUpdateHandler) { h.closed.Store(true) }},
+		{name: "txBroken", breakFn: func(h *KTLSKeyUpdateHandler) { h.txBroken.Store(true) }},
+		{name: "txHalfClosed", breakFn: func(h *KTLSKeyUpdateHandler) { h.txHalfClosed.Store(true) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, _, h, _ := newTestKTLSState(t)
+			h.txKeyUpdatePending.Store(true)
+			h.sendRecordFn = func(byte, []byte) (bool, error) {
+				return false, errors.New("send failed")
+			}
+			tc.breakFn(h)
+
+			h.txMu.Lock()
+			wireSent, err := h.rotateTXLockedMode(false)
+			h.txMu.Unlock()
+			if err == nil || wireSent {
+				t.Fatalf("rotateTXLockedMode = (%v, %v), want (false, err)", wireSent, err)
+			}
+			if h.txKeyUpdatePending.Load() {
+				t.Fatalf("%s: txKeyUpdatePending resurrected on !wireSent rollback", tc.name)
+			}
+
+			h.markTXKeyUpdatePending()
+			if h.txKeyUpdatePending.Load() {
+				t.Fatalf("%s: markTXKeyUpdatePending set pending in terminal state", tc.name)
+			}
+		})
+	}
+}
