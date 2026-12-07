@@ -1,9 +1,16 @@
 package multiplex
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
+	"io"
 	"testing"
 	"time"
+
+	"github.com/xtls/xray-core/common/buf"
+	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/transport"
 )
 
 func makeTestXUDPFlow(gid [8]byte, phase byte, bound bool, createdAt time.Time, expire time.Time) *inboundFlow {
@@ -102,5 +109,71 @@ func TestXudpEvictLockedSkipsStartingOnly(t *testing.T) {
 	}
 	if len(XUDPManager.Map) != 1 {
 		t.Fatal("outputStarting entry should remain in map")
+	}
+}
+
+func TestBindXUDPRejectedDoesNotEvict(t *testing.T) {
+	XUDPManager.Lock()
+	clearXUDPMap()
+	now := time.Now()
+	oldestID := [8]byte{1, 2, 3, 4}
+	for i := range maxXUDPSessions {
+		var gid [8]byte
+		binary.BigEndian.PutUint64(gid[:], uint64(i+1))
+		if i == 0 {
+			gid = oldestID
+		}
+		expire := now.Add(time.Duration(i+1) * time.Second)
+		XUDPManager.Map[gid] = makeTestXUDPFlow(gid, outputDone, false, now, expire)
+	}
+	XUDPManager.Unlock()
+	defer func() {
+		XUDPManager.Lock()
+		clearXUDPMap()
+		XUDPManager.Unlock()
+	}()
+
+	// Construct a closed carrier so bindXUDP's w.Closed() check rejects admission.
+	pr, pw := io.Pipe()
+	_ = pw.Close()
+	w := NewServerWorker(context.Background(), func(context.Context, net.Destination, *transport.Link) error {
+		return nil
+	}, &transport.Link{Reader: buf.NewReader(pr), Writer: buf.Discard})
+	w.cancel(nil)
+	_ = pr.Close()
+
+	// Encode a valid 1-byte UDP packet for readPacket.
+	var pkt bytes.Buffer
+	pkt.Write([]byte{0x00, 0x01, 'a'})
+	br := &buf.BufferedReader{Reader: buf.NewReader(&pkt)}
+
+	meta := &FrameMetadata{
+		SessionID:     7,
+		SessionStatus: SessionStatusNew,
+		GlobalID:      [8]byte{0xff, 0xfe, 0xfd, 0xfc},
+		Target:        net.UDPDestination(net.LocalHostIP, 53),
+	}
+
+	err := w.bindXUDP(context.Background(), meta, br)
+	if err == nil {
+		t.Fatal("bindXUDP() error = nil, want rejection on closed worker")
+	}
+
+	XUDPManager.Lock()
+	victim := XUDPManager.Map[oldestID]
+	mapLen := len(XUDPManager.Map)
+	XUDPManager.Unlock()
+
+	if mapLen != maxXUDPSessions {
+		t.Fatalf("XUDPManager.Map len = %d, want %d (no eviction on rejected bind)", mapLen, maxXUDPSessions)
+	}
+	if victim == nil {
+		t.Fatal("innocent flow was evicted despite rejected bindXUDP")
+	}
+	victim.access.Lock()
+	reqErr, respErr := victim.requestErr, victim.responseErr
+	victim.access.Unlock()
+	if reqErr != nil || respErr != nil {
+		t.Fatalf("innocent flow was expired: requestErr=%v responseErr=%v", reqErr, respErr)
 	}
 }

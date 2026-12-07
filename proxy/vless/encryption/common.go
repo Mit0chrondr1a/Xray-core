@@ -155,8 +155,6 @@ type AEAD struct {
 	Nonce [12]byte
 }
 
-const MaxPaddingLength = 20000
-
 func NewAEAD(ctx, key []byte, useAES bool) *AEAD {
 	k := make([]byte, 32)
 	blake3.DeriveKey(k, string(ctx), key)

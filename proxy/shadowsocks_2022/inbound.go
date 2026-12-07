@@ -97,7 +97,7 @@ func (i *Inbound) processTCP(ctx context.Context, conn net.Conn, dispatcher rout
 	defer conn.Close()
 
 	sessionPolicy := i.policyManager.ForLevel(0)
-	if err := conn.SetReadDeadline(time.Now().Add(sessionPolicy.Timeouts.Handshake)); err != nil {
+	if err := proxy.SetHandshakeReadDeadline(conn, time.Now().Add(sessionPolicy.Timeouts.Handshake)); err != nil {
 		return errors.New("unable to set read deadline").Base(err)
 	}
 

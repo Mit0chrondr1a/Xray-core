@@ -196,10 +196,10 @@ var XUDPManager = struct {
 	Map map[[8]byte]*inboundFlow
 }{Map: make(map[[8]byte]*inboundFlow)}
 
-// xudpEvictLocked removes the oldest expiring XUDP flow from XUDPManager.Map,
-// falling back to the oldest active (non-starting) flow. Must be called with
-// XUDPManager.Mutex held; caller must expire the returned flow after unlocking.
-func xudpEvictLocked() (*inboundFlow, bool) {
+// xudpSelectEvictLocked selects the oldest expiring XUDP flow from
+// XUDPManager.Map, falling back to the oldest active (non-starting) flow,
+// without removing it from the map. Must be called with XUDPManager.Mutex held.
+func xudpSelectEvictLocked() ([8]byte, *inboundFlow, bool) {
 	var oldestID [8]byte
 	var oldestFlow *inboundFlow
 	var oldestTime time.Time
@@ -216,9 +216,7 @@ func xudpEvictLocked() (*inboundFlow, bool) {
 		}
 	}
 	if oldestFlow != nil {
-		delete(XUDPManager.Map, oldestID)
-		errors.LogDebug(context.Background(), "XUDP evict expiring ", oldestID)
-		return oldestFlow, true
+		return oldestID, oldestFlow, true
 	}
 
 	for id, x := range XUDPManager.Map {
@@ -233,11 +231,26 @@ func xudpEvictLocked() (*inboundFlow, bool) {
 		}
 	}
 	if oldestFlow != nil {
-		delete(XUDPManager.Map, oldestID)
-		errors.LogDebug(context.Background(), "XUDP evict active ", oldestID)
-		return oldestFlow, true
+		return oldestID, oldestFlow, true
 	}
-	return nil, false
+	return [8]byte{}, nil, false
+}
+
+// xudpEvictLocked removes the oldest expiring XUDP flow from XUDPManager.Map,
+// falling back to the oldest active (non-starting) flow. Must be called with
+// XUDPManager.Mutex held; caller must expire the returned flow after unlocking.
+func xudpEvictLocked() (*inboundFlow, bool) {
+	id, flow, ok := xudpSelectEvictLocked()
+	if !ok {
+		return nil, false
+	}
+	delete(XUDPManager.Map, id)
+	if flow.binding == nil {
+		errors.LogDebug(context.Background(), "XUDP evict expiring ", id)
+	} else {
+		errors.LogDebug(context.Background(), "XUDP evict active ", id)
+	}
+	return flow, true
 }
 
 func init() { time.AfterFunc(time.Minute, scheduleXUDPSweep) }

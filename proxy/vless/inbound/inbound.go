@@ -327,16 +327,16 @@ func (h *Handler) Process(ctx context.Context, network net.Network, connection s
 	}
 	defer clearKeyCapture(iConn)
 
+	sessionPolicy := h.policyManager.ForLevel(0)
+	if err := proxy.SetHandshakeReadDeadline(connection, time.Now().Add(sessionPolicy.Timeouts.Handshake)); err != nil {
+		return errors.New("unable to set read deadline").Base(err)
+	}
+
 	if h.decryption != nil {
 		var err error
 		if connection, err = h.decryption.Handshake(connection, nil); err != nil {
 			return errors.New("ML-KEM-768 handshake failed").Base(err)
 		}
-	}
-
-	sessionPolicy := h.policyManager.ForLevel(0)
-	if err := proxy.SetHandshakeReadDeadline(connection, time.Now().Add(sessionPolicy.Timeouts.Handshake)); err != nil {
-		return errors.New("unable to set read deadline").Base(err)
 	}
 
 	first := buf.FromBytes(make([]byte, buf.Size))

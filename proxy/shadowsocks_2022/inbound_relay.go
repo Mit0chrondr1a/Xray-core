@@ -131,7 +131,7 @@ func (i *RelayInbound) processTCP(ctx context.Context, conn net.Conn, dispatcher
 	defer conn.Close()
 
 	sessionPolicy := i.policyManager.ForLevel(0)
-	if err := conn.SetReadDeadline(time.Now().Add(sessionPolicy.Timeouts.Handshake)); err != nil {
+	if err := proxy.SetHandshakeReadDeadline(conn, time.Now().Add(sessionPolicy.Timeouts.Handshake)); err != nil {
 		return errors.New("unable to set read deadline").Base(err)
 	}
 
@@ -167,7 +167,7 @@ func (i *RelayInbound) processTCP(ctx context.Context, conn net.Conn, dispatcher
 		ResetTCPConn(conn)
 		return ErrInvalidRequest
 	}
-	conn.SetReadDeadline(time.Time{})
+	_ = proxy.ClearHandshakeReadDeadline(conn)
 
 	inbound := session.InboundFromContext(ctx)
 	inbound.User = &protocol.MemoryUser{

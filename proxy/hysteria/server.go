@@ -131,7 +131,9 @@ func (s *Server) Process(ctx context.Context, network net.Network, conn stat.Con
 	} else {
 		sessionPolicy := s.policyManager.ForLevel(inbound.User.Level)
 
-		common.Must(conn.SetReadDeadline(time.Now().Add(sessionPolicy.Timeouts.Handshake)))
+		if err := proxy.SetHandshakeReadDeadline(conn, time.Now().Add(sessionPolicy.Timeouts.Handshake)); err != nil {
+			return errors.New("unable to set read deadline").Base(err)
+		}
 		addr, err := ReadTCPRequest(conn)
 		if err != nil {
 			log.Record(&log.AccessMessage{
@@ -142,7 +144,9 @@ func (s *Server) Process(ctx context.Context, network net.Network, conn stat.Con
 			})
 			return errors.New("failed to create request from: ", conn.RemoteAddr()).Base(err)
 		}
-		common.Must(conn.SetReadDeadline(time.Time{}))
+		if err := proxy.ClearHandshakeReadDeadline(conn); err != nil {
+			return errors.New("unable to clear read deadline").Base(err)
+		}
 
 		dest, err := net.ParseDestination("tcp:" + addr)
 		if err != nil {

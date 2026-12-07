@@ -23,6 +23,7 @@ func TestValidator(t *testing.T) {
 	require.Equal(t, user, v.get("u@example.com", "p"))
 	require.Equal(t, user, v.get("U@EXAMPLE.COM", "p"))
 	require.Nil(t, v.get("u@example.com", "x"))
+	require.Nil(t, v.get("u@example.com", "different-length"))
 	require.Nil(t, v.get("x@example.com", "p"))
 	require.Nil(t, v.get("", ""))
 	require.Equal(t, user, v.getByEmail("u@example.com"))
@@ -45,5 +46,7 @@ func TestAccount(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, account.Equals(&MemoryAccount{Password: "p"}))
 	require.False(t, account.Equals(&MemoryAccount{Password: "x"}))
+	require.False(t, account.Equals(&MemoryAccount{Password: "different-length"}))
+	require.False(t, account.Equals(&MemoryAccount{Password: ""}))
 	require.Equal(t, &Account{Password: "p"}, account.ToProto())
 }

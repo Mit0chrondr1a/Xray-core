@@ -1173,3 +1173,51 @@ func TestClearKeyCaptureOnNonPromotedPaths(t *testing.T) {
 		t.Fatal("expected Handler.Process early exit to call ClearKeyCapture()")
 	}
 }
+
+type decryptionDeadlineConn struct {
+	gonet.Conn
+	deadlineArmedBeforeRead bool
+	deadlineSet             bool
+}
+
+func (c *decryptionDeadlineConn) SetReadDeadline(t time.Time) error {
+	if !t.IsZero() {
+		c.deadlineSet = true
+	}
+	return nil
+}
+
+func (c *decryptionDeadlineConn) Read([]byte) (int, error) {
+	c.deadlineArmedBeforeRead = c.deadlineSet
+	return 0, io.EOF
+}
+
+func TestHandlerProcessSetsDeadlineBeforeDecryptionHandshake(t *testing.T) {
+	sKey, err := ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+	srvEnc := &encryption.ServerInstance{}
+	if err := srvEnc.Init([][]byte{sKey.Bytes()}, 0, 0, 0, ""); err != nil {
+		t.Fatalf("srvEnc.Init: %v", err)
+	}
+
+	p1, p2 := gonet.Pipe()
+	defer p1.Close()
+	defer p2.Close()
+
+	dc := &decryptionDeadlineConn{Conn: p2}
+	h := &Handler{
+		policyManager: policy.DefaultManager{},
+		validator:     new(vless.MemoryValidator),
+		decryption:    srvEnc,
+		ctx:           context.Background(),
+	}
+	err = h.Process(context.Background(), net.Network_TCP, dc, &testPolicyDispatcher{})
+	if err == nil {
+		t.Fatal("expected error from truncated decryption handshake")
+	}
+	if !dc.deadlineArmedBeforeRead {
+		t.Fatal("expected handshake read deadline to be armed before decryption.Handshake reads")
+	}
+}

@@ -27,7 +27,7 @@ func (c *ServerConfig) HasAccount(username, password string) bool {
 	}
 	storedPassed, found := c.Accounts[username]
 	if !found {
-		return false
+		storedPassed = password
 	}
-	return storedPassed == password
+	return protocol.ConstantTimePasswordEqual(storedPassed, password) && found
 }

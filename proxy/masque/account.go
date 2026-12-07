@@ -1,7 +1,6 @@
 package masque
 
 import (
-	"crypto/subtle"
 	"strings"
 	"sync"
 
@@ -20,7 +19,7 @@ type MemoryAccount struct {
 
 func (a *MemoryAccount) Equals(other protocol.Account) bool {
 	b, ok := other.(*MemoryAccount)
-	return ok && a.Password == b.Password
+	return ok && protocol.ConstantTimePasswordEqual(a.Password, b.Password)
 }
 
 func (a *MemoryAccount) ToProto() proto.Message {
@@ -79,7 +78,11 @@ func (v *validator) get(email, password string) *protocol.MemoryUser {
 	v.mu.RLock()
 	user := v.users[strings.ToLower(email)]
 	v.mu.RUnlock()
-	if user == nil || subtle.ConstantTimeCompare([]byte(user.Account.(*MemoryAccount).Password), []byte(password)) != 1 {
+	stored := password
+	if user != nil {
+		stored = user.Account.(*MemoryAccount).Password
+	}
+	if !protocol.ConstantTimePasswordEqual(stored, password) || user == nil {
 		return nil
 	}
 	return user

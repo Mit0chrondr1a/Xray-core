@@ -2,6 +2,10 @@ package encryption
 
 import (
 	"bytes"
+	"crypto/ecdh"
+	"crypto/rand"
+	"io"
+	"net"
 	"testing"
 )
 
@@ -246,4 +250,75 @@ func TestCreatPaddingDefault(t *testing.T) {
 		t.Fatal("expected non-empty padding lens from default")
 	}
 	_ = gaps
+}
+
+func TestHandshakeAllowsLargePaddingAbove20000(t *testing.T) {
+	sKey, err := ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+	privBytes := [][]byte{sKey.Bytes()}
+	pubBytes := [][]byte{sKey.PublicKey().Bytes()}
+
+	// >20000 bytes (previously rejected by MaxPaddingLength=20000), within ParsePadding's 65553 limit.
+	largePadding := "100-25000-25000"
+
+	srv := &ServerInstance{}
+	if err := srv.Init(privBytes, 0, 0, 0, largePadding); err != nil {
+		t.Fatalf("ServerInstance.Init: %v", err)
+	}
+	cli := &ClientInstance{}
+	if err := cli.Init(pubBytes, 0, 0, largePadding); err != nil {
+		t.Fatalf("ClientInstance.Init: %v", err)
+	}
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen: %v", err)
+	}
+	defer ln.Close()
+
+	srvErrCh := make(chan error, 1)
+	var srvConn *CommonConn
+	go func() {
+		sSide, err := ln.Accept()
+		if err != nil {
+			srvErrCh <- err
+			return
+		}
+		defer func() {
+			if srvConn == nil {
+				_ = sSide.Close()
+			}
+		}()
+		srvConn, err = srv.Handshake(sSide, nil)
+		srvErrCh <- err
+	}()
+
+	cSide, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatalf("net.Dial: %v", err)
+	}
+	defer cSide.Close()
+
+	cliConn, err := cli.Handshake(cSide)
+	if err != nil {
+		t.Fatalf("ClientInstance.Handshake failed with >20000 padding: %v", err)
+	}
+	if err := <-srvErrCh; err != nil {
+		t.Fatalf("ServerInstance.Handshake failed with >20000 padding: %v", err)
+	}
+	defer srvConn.Close()
+
+	msg := []byte("hello-large-padding")
+	go func() {
+		_, _ = cliConn.Write(msg)
+	}()
+	got := make([]byte, len(msg))
+	if _, err := io.ReadFull(srvConn, got); err != nil {
+		t.Fatalf("srvConn.Read: %v", err)
+	}
+	if !bytes.Equal(got, msg) {
+		t.Fatalf("payload = %q, want %q", got, msg)
+	}
 }

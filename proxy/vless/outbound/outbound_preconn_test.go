@@ -149,3 +149,40 @@ func TestPreConnPoolConcurrentInitAndClose(t *testing.T) {
 		}
 	}
 }
+
+func TestPreConnPoolDoesNotBusyDialWhenFull(t *testing.T) {
+	h := newTestPreHandler(2)
+	d := &fakePreDialer{}
+	dest := net.TCPDestination(net.LocalHostIP, 443)
+
+	pool, preCtx, ok := h.ensurePreConnPool(d, dest)
+	if !ok || pool == nil || preCtx == nil {
+		t.Fatalf("ensurePreConnPool() = (%v, %v, %v), want active pool", pool, preCtx, ok)
+	}
+
+	deadline := time.Now().Add(time.Second)
+	for len(pool) < 2 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if len(pool) != 2 {
+		t.Fatalf("pool len = %d, want 2", len(pool))
+	}
+
+	// Each of the 2 workers sends 1 conn into the cap-2 pool, sleeps 200ms,
+	// dials 1 more, and then blocks on send until a consumer pops or Close().
+	// Wait past the initial 200ms cycle, then verify dialing stops completely.
+	time.Sleep(250 * time.Millisecond)
+	dialsAtSteady := d.dials.Load()
+	time.Sleep(600 * time.Millisecond)
+	dialsAfterWait := d.dials.Load()
+
+	if dialsAfterWait != dialsAtSteady {
+		t.Fatalf("idle full pool kept dialing: before=%d after=%d", dialsAtSteady, dialsAfterWait)
+	}
+	if err := h.Close(); err != nil {
+		t.Fatalf("Close() error = %v", err)
+	}
+	if got := d.open.Load(); got != 0 {
+		t.Fatalf("leaked %d pooled connections after Close()", got)
+	}
+}

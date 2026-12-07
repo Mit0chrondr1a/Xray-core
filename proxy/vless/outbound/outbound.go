@@ -131,12 +131,7 @@ func (h *Handler) runPreConnectWorker(preCtx context.Context, pool chan *ConnExp
 		case <-preCtx.Done():
 			conn.Close()
 			return
-		default:
-		}
-		select {
 		case pool <- &ConnExpire{Conn: conn, Expire: time.Now().Add(2 * time.Minute)}:
-		default:
-			conn.Close()
 		}
 		select {
 		case <-preCtx.Done():
@@ -367,32 +362,41 @@ func (h *Handler) process(ctx context.Context, link *transport.Link, dialer inte
 		if !ok {
 			return nil, nil, errors.New("closed handler")
 		}
+		preTimer := time.NewTimer(150 * time.Millisecond)
+		var popErr error
 	preconnectLoop:
 		for {
 			var connTime *ConnExpire
 			select {
 			case <-ctx.Done():
-				return nil, nil, ctx.Err()
+				popErr = ctx.Err()
+				break preconnectLoop
 			case <-h.ctx.Done():
-				return nil, nil, h.ctx.Err()
+				popErr = h.ctx.Err()
+				break preconnectLoop
 			case <-preCtx.Done():
-				return nil, nil, errors.New("closed handler")
+				popErr = errors.New("closed handler")
+				break preconnectLoop
 			case connTime = <-preConns:
-			case <-time.After(150 * time.Millisecond):
+			case <-preTimer.C:
 				break preconnectLoop
 			}
-			if connTime == nil {
-				return nil, nil, errors.New("closed handler")
-			}
-			if preCtx.Err() != nil {
-				connTime.Conn.Close()
-				return nil, nil, errors.New("closed handler")
+			if connTime == nil || preCtx.Err() != nil {
+				if connTime != nil && connTime.Conn != nil {
+					connTime.Conn.Close()
+				}
+				popErr = errors.New("closed handler")
+				break preconnectLoop
 			}
 			if time.Now().Before(connTime.Expire) {
 				conn = connTime.Conn
 				break
 			}
 			connTime.Conn.Close()
+		}
+		preTimer.Stop()
+		if popErr != nil {
+			return nil, nil, popErr
 		}
 	}
 
@@ -439,13 +443,20 @@ func (h *Handler) process(ctx context.Context, link *transport.Link, dialer inte
 	requestAddons := &encoding.Addons{
 		Flow: requestFlow,
 	}
+	if requestAddons.Flow == vless.XRV+"-udp443" {
+		requestAddons.Flow = vless.XRV
+	}
+
+	singleXUDP := shouldRewriteUDPToMux(request.Command, requestAddons.Flow, true, request.Port)
+	muxGlobalID := [8]byte{}
+	if singleXUDP {
+		muxGlobalID = xudp.GetGlobalID(ctx)
+		request.Command = protocol.RequestCommandMux
+	}
 
 	var input *bytes.Reader
 	var rawInput **bytes.Buffer
 	switch requestAddons.Flow {
-	case vless.XRV + "-udp443":
-		requestAddons.Flow = requestAddons.Flow[:16]
-		fallthrough
 	case vless.XRV:
 		ob.CanSpliceCopy = 2
 		switch request.Command {
@@ -509,13 +520,6 @@ func (h *Handler) process(ctx context.Context, link *transport.Link, dialer inte
 				return nil, nil, errors.New("failed to use "+requestAddons.Flow+", found outer tls version ", version)
 			}
 		}
-	}
-
-	singleXUDP := shouldRewriteUDPToMux(request.Command, requestAddons.Flow, true, request.Port)
-	muxGlobalID := [8]byte{}
-	if singleXUDP {
-		muxGlobalID = xudp.GetGlobalID(ctx)
-		request.Command = protocol.RequestCommandMux
 	}
 
 	trafficState := proxy.NewTrafficState(account.ID.Bytes())

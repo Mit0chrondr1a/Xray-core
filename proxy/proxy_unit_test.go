@@ -1002,3 +1002,119 @@ func TestIsVisionGoTLSResponseSplice(t *testing.T) {
 		t.Fatal("expected non-VisionWriter not to match")
 	}
 }
+
+type multiChunkReader struct {
+	chunks []buf.MultiBuffer
+	idx    int
+}
+
+func (r *multiChunkReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
+	if r.idx >= len(r.chunks) {
+		return nil, io.EOF
+	}
+	mb := r.chunks[r.idx]
+	r.idx++
+	return mb, nil
+}
+
+func TestVisionReaderPaddingOnlySplitHeaderAndNilInputs(t *testing.T) {
+	seed := []uint32{900, 500, 900, 256}
+	userID := []byte("0123456789ABCDEF")
+
+	t.Run("padding_only_block_returns_empty_and_keeps_padding", func(t *testing.T) {
+		uuidCopy := append([]byte(nil), userID...)
+		padded := XtlsPadding(nil, CommandPaddingContinue, &uuidCopy, false, context.Background(), seed)
+		ts := NewTrafficState(append([]byte(nil), userID...))
+		vr := NewVisionReader(&singleReadReader{mb: buf.MultiBuffer{padded}}, ts, false, context.Background(), testEOFConn{}, nil, nil, nil)
+
+		mb, err := vr.ReadMultiBuffer()
+		if err != nil {
+			t.Fatalf("ReadMultiBuffer() error = %v", err)
+		}
+		if len(mb) != 0 {
+			buf.ReleaseMulti(mb)
+			t.Fatalf("expected empty MultiBuffer for padding-only block, got %d buffers", len(mb))
+		}
+		if !ts.Outbound.WithinPaddingBuffers {
+			t.Fatal("WithinPaddingBuffers should remain true after CommandPaddingContinue")
+		}
+	})
+
+	t.Run("split_header_after_command_byte_does_not_switch_early", func(t *testing.T) {
+		// Chunk 1: UUID + empty cmd=0 block + CommandPaddingDirect byte ONLY (4 header bytes missing).
+		chunk1 := buf.New()
+		chunk1.Write(userID)
+		chunk1.Write([]byte{CommandPaddingContinue, 0x00, 0x00, 0x00, 0x00})
+		chunk1.WriteByte(CommandPaddingDirect)
+
+		// Chunk 2: remaining 4 header bytes (contentLen=4, paddingLen=0) + "body".
+		chunk2 := buf.New()
+		chunk2.Write([]byte{0x00, 0x04, 0x00, 0x00})
+		chunk2.WriteString("body")
+
+		left, right := mustTCPPair(t)
+		defer left.Close()
+		defer right.Close()
+
+		ts := NewTrafficState(append([]byte(nil), userID...))
+		reader := &multiChunkReader{chunks: []buf.MultiBuffer{{chunk1}, {chunk2}}}
+		vr := NewVisionReader(reader, ts, false, context.Background(), left, nil, nil, nil)
+
+		mb1, err := vr.ReadMultiBuffer()
+		if err != nil {
+			t.Fatalf("first ReadMultiBuffer() error = %v", err)
+		}
+		if len(mb1) != 0 {
+			buf.ReleaseMulti(mb1)
+			t.Fatalf("first ReadMultiBuffer() len = %d, want 0", len(mb1))
+		}
+		if ts.Outbound.DownlinkReaderDirectCopy {
+			t.Fatal("DownlinkReaderDirectCopy switched mid-header before length bytes arrived")
+		}
+		if !ts.Outbound.WithinPaddingBuffers {
+			t.Fatal("WithinPaddingBuffers cleared mid-header")
+		}
+
+		mb2, err := vr.ReadMultiBuffer()
+		if err != nil {
+			t.Fatalf("second ReadMultiBuffer() error = %v", err)
+		}
+		defer buf.ReleaseMulti(mb2)
+		if !ts.Outbound.DownlinkReaderDirectCopy {
+			t.Fatal("DownlinkReaderDirectCopy should be true after complete CommandPaddingDirect block")
+		}
+		got := make([]byte, mb2.Len())
+		mb2.Copy(got)
+		if string(got) != "body" {
+			t.Fatalf("payload = %q, want %q", string(got), "body")
+		}
+	})
+
+	t.Run("direct_switch_with_nil_tls_inputs_does_not_panic", func(t *testing.T) {
+		left, right := mustTCPPair(t)
+		defer left.Close()
+		defer right.Close()
+
+		uuidCopy := append([]byte(nil), userID...)
+		payload := buf.New()
+		payload.WriteString("ok")
+		padded := XtlsPadding(payload, CommandPaddingDirect, &uuidCopy, false, context.Background(), seed)
+
+		ts := NewTrafficState(append([]byte(nil), userID...))
+		vr := NewVisionReader(&singleReadReader{mb: buf.MultiBuffer{padded}}, ts, false, context.Background(), left, nil, nil, nil)
+
+		mb, err := vr.ReadMultiBuffer()
+		if err != nil {
+			t.Fatalf("ReadMultiBuffer() error = %v", err)
+		}
+		defer buf.ReleaseMulti(mb)
+		if !ts.Outbound.DownlinkReaderDirectCopy {
+			t.Fatal("DownlinkReaderDirectCopy should be true")
+		}
+		got := make([]byte, mb.Len())
+		mb.Copy(got)
+		if string(got) != "ok" {
+			t.Fatalf("payload = %q, want %q", string(got), "ok")
+		}
+	})
+}

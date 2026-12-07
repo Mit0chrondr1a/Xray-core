@@ -264,11 +264,12 @@ func (w *ServerWorker) bindXUDP(ctx context.Context, meta *FrameMetadata, reader
 	for {
 		x := XUDPManager.Map[meta.GlobalID]
 		fresh := x == nil
+		var evictID [8]byte
 		var evicted *inboundFlow
 		if fresh {
 			if len(XUDPManager.Map) >= maxXUDPSessions {
 				var ok bool
-				evicted, ok = xudpEvictLocked()
+				evictID, evicted, ok = xudpSelectEvictLocked()
 				if !ok {
 					XUDPManager.Unlock()
 					buf.ReleaseMulti(data)
@@ -297,11 +298,12 @@ func (w *ServerWorker) bindXUDP(ctx context.Context, meta *FrameMetadata, reader
 			w.Unlock()
 			x.access.Unlock()
 			XUDPManager.Unlock()
-			if evicted != nil {
-				evicted.expire()
-			}
 			buf.ReleaseMulti(data)
 			return errors.New("failed to add new session")
+		}
+		if evicted != nil {
+			delete(XUDPManager.Map, evictID)
+			errors.LogDebug(ctx, "XUDP evict ", evictID)
 		}
 		s := &Session{
 			parent: w.carrier, ID: meta.SessionID, phase: outputStarting,

@@ -210,18 +210,21 @@ func (w *VisionReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
 	}
 
 	var withinPaddingBuffers *bool
+	var remainingCommand *int32
 	var remainingContent *int32
 	var remainingPadding *int32
 	var currentCommand *int
 	var switchToDirectCopy *bool
 	if w.isUplink {
 		withinPaddingBuffers = &w.trafficState.Inbound.WithinPaddingBuffers
+		remainingCommand = &w.trafficState.Inbound.RemainingCommand
 		remainingContent = &w.trafficState.Inbound.RemainingContent
 		remainingPadding = &w.trafficState.Inbound.RemainingPadding
 		currentCommand = &w.trafficState.Inbound.CurrentCommand
 		switchToDirectCopy = &w.trafficState.Inbound.UplinkReaderDirectCopy
 	} else {
 		withinPaddingBuffers = &w.trafficState.Outbound.WithinPaddingBuffers
+		remainingCommand = &w.trafficState.Outbound.RemainingCommand
 		remainingContent = &w.trafficState.Outbound.RemainingContent
 		remainingPadding = &w.trafficState.Outbound.RemainingPadding
 		currentCommand = &w.trafficState.Outbound.CurrentCommand
@@ -241,10 +244,12 @@ func (w *VisionReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
 			newbuffer := XtlsUnpadding(b, w.trafficState, w.isUplink, w.ctx)
 			if newbuffer.Len() > 0 {
 				mb2 = append(mb2, newbuffer)
+			} else {
+				newbuffer.Release()
 			}
 		}
 		buffer = mb2
-		if *remainingContent > 0 || *remainingPadding > 0 || *currentCommand == 0 {
+		if *remainingCommand > 0 || *remainingContent > 0 || *remainingPadding > 0 || *currentCommand == 0 {
 			*withinPaddingBuffers = true
 		} else if *currentCommand == 1 {
 			*withinPaddingBuffers = false
@@ -261,19 +266,23 @@ func (w *VisionReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
 
 	if *switchToDirectCopy {
 		// XTLS Vision processes TLS-like conn's input and rawInput
-		if inputBuffer, err := buf.ReadFrom(w.input); err == nil && !inputBuffer.IsEmpty() {
-			buffer, _ = buf.MergeMulti(buffer, inputBuffer)
-		}
-		*w.input = bytes.Reader{} // release memory
-		w.input = nil
-
-		if raw := *w.rawInput; raw != nil {
-			if rawInputBuffer, err := buf.ReadFrom(raw); err == nil && !rawInputBuffer.IsEmpty() {
-				buffer, _ = buf.MergeMulti(buffer, rawInputBuffer)
+		if w.input != nil {
+			if inputBuffer, err := buf.ReadFrom(w.input); err == nil && !inputBuffer.IsEmpty() {
+				buffer, _ = buf.MergeMulti(buffer, inputBuffer)
 			}
-			// *raw = bytes.Buffer{} // may not be suitable for Go 1.27.3+
+			*w.input = bytes.Reader{} // release memory
+			w.input = nil
 		}
-		w.rawInput = nil
+
+		if w.rawInput != nil {
+			if raw := *w.rawInput; raw != nil {
+				if rawInputBuffer, err := buf.ReadFrom(raw); err == nil && !rawInputBuffer.IsEmpty() {
+					buffer, _ = buf.MergeMulti(buffer, rawInputBuffer)
+				}
+				// *raw = bytes.Buffer{} // may not be suitable for Go 1.27.3+
+			}
+			w.rawInput = nil
+		}
 
 		if inbound := session.InboundFromContext(w.ctx); inbound != nil && inbound.Conn != nil {
 			// if w.isUplink && inbound.CanSpliceCopy == 2 { // TODO: enable uplink splice

@@ -75,6 +75,9 @@ func (s *Server) Process(ctx context.Context, network net.Network, conn stat.Con
 
 	switch network {
 	case net.Network_TCP:
+		if err := proxy.SetHandshakeReadDeadline(conn, time.Now().Add(s.policy().Timeouts.Handshake)); err != nil {
+			errors.LogInfoInner(ctx, err, "failed to set deadline")
+		}
 		firstbyte := make([]byte, 1)
 		if n, err := conn.Read(firstbyte); n == 0 {
 			if goerrors.Is(err, io.EOF) {
