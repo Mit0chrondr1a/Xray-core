@@ -145,7 +145,9 @@ func (w *tcpWorker) launchHandler(conn stat.Connection) {
 }
 
 func (w *tcpWorker) Start() error {
-	w.connSemaphore = make(chan struct{}, getMaxConnections())
+	if w.connSemaphore == nil {
+		w.connSemaphore = make(chan struct{}, getMaxConnections())
+	}
 	ctx := context.Background()
 
 	if v, ok := w.proxy.(*hysteria_proxy.Server); ok {
@@ -220,11 +222,8 @@ type udpConn struct {
 	uplink           stats.Counter
 	downlink         stats.Counter
 	inactive         atomic.Bool
+	ctx              context.Context
 	cancel           context.CancelFunc
-}
-
-func (c *udpConn) setInactive() {
-	c.inactive.Store(true)
 }
 
 func (c *udpConn) updateActivity() {
@@ -340,6 +339,11 @@ func (w *udpWorker) createConnection(id connID) (*udpConn, bool) {
 	}
 
 	pReader, pWriter := pipe.New(pipe.DiscardOverflow(), pipe.WithSizeLimit(16*1024))
+	parentCtx := w.ctx
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	connCtx, cancel := context.WithCancel(parentCtx)
 	conn := &udpConn{
 		reader: pReader,
 		writer: pWriter,
@@ -357,6 +361,8 @@ func (w *udpWorker) createConnection(id connID) (*udpConn, bool) {
 		done:     done.New(),
 		uplink:   w.uplinkCounter,
 		downlink: w.downlinkCounter,
+		ctx:      connCtx,
+		cancel:   cancel,
 	}
 	w.activeConn[id] = conn
 
@@ -365,31 +371,25 @@ func (w *udpWorker) createConnection(id connID) (*udpConn, bool) {
 }
 
 func (w *udpWorker) acquireSessionSlot(source net.Destination) bool {
-	// Fast path: try non-blocking acquire first (zero allocation).
+	if w.sessionSemaphore == nil {
+		return true
+	}
+	// Non-blocking try-acquire: handlePackets() is single-goroutine, so blocking
+	// here would stall packet delivery for all active UDP sessions.
 	select {
 	case w.sessionSemaphore <- struct{}{}:
 		return true
 	default:
+		errors.LogWarning(w.ctx, "UDP session limit reached (active: ",
+			len(w.sessionSemaphore), "/", cap(w.sessionSemaphore),
+			"), dropping new session from ", source)
+		return false
 	}
+}
 
-	// Slow path: semaphore full, wait with timeout.
-	timer := time.NewTimer(getQueueTimeout())
-	defer timer.Stop()
-
-	select {
-	case w.sessionSemaphore <- struct{}{}:
-		return true
-	case <-timer.C:
-		// Final non-blocking attempt before rejecting.
-		select {
-		case w.sessionSemaphore <- struct{}{}:
-			return true
-		default:
-			errors.LogWarning(w.ctx, "UDP session queue timeout (active: ",
-				len(w.sessionSemaphore), "/", cap(w.sessionSemaphore),
-				"), dropping new session from ", source)
-			return false
-		}
+func (w *udpWorker) releaseSessionSlot() {
+	if w.sessionSemaphore != nil {
+		<-w.sessionSemaphore
 	}
 }
 
@@ -413,7 +413,7 @@ func (w *udpWorker) callback(b *buf.Buffer, source net.Destination, originalDest
 
 	conn, existing := w.createConnection(id)
 	if existing {
-		<-w.sessionSemaphore
+		w.releaseSessionSlot()
 		_ = conn.writer.WriteMultiBuffer(buf.MultiBuffer{b})
 		return
 	}
@@ -422,17 +422,21 @@ func (w *udpWorker) callback(b *buf.Buffer, source net.Destination, originalDest
 
 	// First packet must be enqueued only after admission is granted.
 	if err := conn.writer.WriteMultiBuffer(buf.MultiBuffer{b}); err != nil {
-		<-w.sessionSemaphore
+		w.releaseSessionSlot()
 		conn.Close()
-		w.removeConn(id)
+		w.removeConn(id, conn)
 		return
 	}
 
 	go func() {
-		defer func() { <-w.sessionSemaphore }()
+		defer w.releaseSessionSlot()
 
-		ctx, cancel := context.WithCancel(w.ctx)
-		conn.cancel = cancel
+		ctx := conn.ctx
+		if ctx == nil {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithCancel(w.ctx)
+			defer cancel()
+		}
 		sid := session.NewID()
 		ctx = c.ContextWithID(ctx, sid)
 
@@ -463,17 +467,18 @@ func (w *udpWorker) callback(b *buf.Buffer, source net.Destination, originalDest
 			errors.LogInfoInner(ctx, err, "connection ends")
 		}
 		conn.Close()
-		// conn not removed by checker TODO may be lock worker here is better
-		if !conn.inactive.Load() {
-			conn.setInactive()
-			w.removeConn(id)
-		}
+		w.removeConn(id, conn)
 	}()
 }
 
-func (w *udpWorker) removeConn(id connID) {
+func (w *udpWorker) removeConn(id connID, conn *udpConn) {
+	if conn == nil || !conn.inactive.CompareAndSwap(false, true) {
+		return
+	}
 	w.Lock()
-	delete(w.activeConn, id)
+	if cur, ok := w.activeConn[id]; ok && cur == conn {
+		delete(w.activeConn, id)
+	}
 	w.Unlock()
 }
 
@@ -495,8 +500,7 @@ func (w *udpWorker) clean() error {
 
 	for addr, conn := range w.activeConn {
 		if nowSec-atomic.LoadInt64(&conn.lastActivityTime) > 2*60 {
-			if !conn.inactive.Load() {
-				conn.setInactive()
+			if conn.inactive.CompareAndSwap(false, true) {
 				delete(w.activeConn, addr)
 			}
 			conn.Close()
@@ -621,7 +625,9 @@ func (w *dsWorker) Port() net.Port {
 }
 
 func (w *dsWorker) Start() error {
-	w.connSemaphore = make(chan struct{}, getMaxConnections())
+	if w.connSemaphore == nil {
+		w.connSemaphore = make(chan struct{}, getMaxConnections())
+	}
 	ctx := context.Background()
 	hub, err := internet.ListenUnix(ctx, w.address, w.stream, func(conn stat.Connection) {
 		select {

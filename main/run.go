@@ -111,7 +111,7 @@ func executeRun(cmd *base.Command, args []string) {
 	runtime.GC()
 	debug.FreeOSMemory()
 
-	osSignals := make(chan os.Signal, 1)
+	osSignals := make(chan os.Signal, 4)
 	signal.Notify(osSignals, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
 
 	for {
@@ -141,7 +141,11 @@ func executeRun(cmd *base.Command, args []string) {
 			if err != nil {
 				errors.LogWarning(context.Background(), "failed to start new server: ", err, "; rolling back to previous config")
 				if newServer != nil {
-					newServer.Close()
+					if closeErr, timedOut := closeServerWithTimeout(newServer, serverCloseTimeout); timedOut {
+						errors.LogWarning(context.Background(), "closing failed new server timed out after ", serverCloseTimeout)
+					} else if closeErr != nil {
+						errors.LogWarning(context.Background(), "failed to close failed new server: ", closeErr)
+					}
 				}
 
 				rollbackServer, rollbackErr := newXrayServer(cloneXrayConfig(activeConfig))
@@ -151,7 +155,11 @@ func executeRun(cmd *base.Command, args []string) {
 				}
 				if rollbackErr = rollbackServer.Start(); rollbackErr != nil {
 					errors.LogError(context.Background(), "rollback failed to start previous server: ", rollbackErr, "; exiting")
-					rollbackServer.Close()
+					if closeErr, timedOut := closeServerWithTimeout(rollbackServer, serverCloseTimeout); timedOut {
+						errors.LogWarning(context.Background(), "closing failed rollback server timed out after ", serverCloseTimeout)
+					} else if closeErr != nil {
+						errors.LogWarning(context.Background(), "failed to close failed rollback server: ", closeErr)
+					}
 					os.Exit(1)
 				}
 				server = rollbackServer
@@ -176,15 +184,7 @@ func executeRun(cmd *base.Command, args []string) {
 			close(done)
 		}()
 
-		// Wait for clean shutdown or second signal/timeout
-		select {
-		case <-done:
-			errors.LogInfo(context.Background(), "shutdown complete")
-		case <-time.After(serverCloseTimeout):
-			errors.LogWarning(context.Background(), "shutdown timed out after ", serverCloseTimeout, ", forcing exit")
-		case sig = <-osSignals:
-			errors.LogWarning(context.Background(), "received second signal ", sig, ", forcing exit")
-		}
+		waitForShutdown(done, osSignals, serverCloseTimeout)
 		break
 	}
 }
@@ -353,6 +353,28 @@ func closeServerWithTimeout(s core.Server, timeout time.Duration) (error, bool) 
 		return err, false
 	case <-timer.C:
 		return nil, true
+	}
+}
+
+func waitForShutdown(done <-chan struct{}, osSignals <-chan os.Signal, timeout time.Duration) {
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	for {
+		select {
+		case <-done:
+			errors.LogInfo(context.Background(), "shutdown complete")
+			return
+		case <-timer.C:
+			errors.LogWarning(context.Background(), "shutdown timed out after ", timeout, ", forcing exit")
+			return
+		case sig := <-osSignals:
+			if sig == syscall.SIGHUP {
+				errors.LogInfo(context.Background(), "ignoring SIGHUP during shutdown")
+				continue
+			}
+			errors.LogWarning(context.Background(), "received second signal ", sig, ", forcing exit")
+			return
+		}
 	}
 }
 

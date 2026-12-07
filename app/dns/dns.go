@@ -209,10 +209,20 @@ func (s *DNS) Start() error {
 
 // Close implements common.Closable.
 func (s *DNS) Close() error {
+	var errs []error
+	for _, client := range s.clients {
+		if client != nil {
+			if c, ok := client.server.(common.Closable); ok {
+				if err := c.Close(); err != nil {
+					errs = append(errs, err)
+				}
+			}
+		}
+	}
 	if s.script != nil {
 		s.script.close()
 	}
-	return nil
+	return errors.Combine(errs...)
 }
 
 // IsOwnLink implements proxy.dns.ownLinkVerifier

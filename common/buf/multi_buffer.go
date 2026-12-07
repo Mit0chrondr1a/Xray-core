@@ -1,6 +1,7 @@
 package buf
 
 import (
+	stderrors "errors"
 	"io"
 
 	"github.com/xtls/xray-core/common"
@@ -8,37 +9,47 @@ import (
 	"github.com/xtls/xray-core/common/serial"
 )
 
-// ReadAllToBytes reads all content from the reader into a byte array, until EOF.
-func ReadAllToBytes(reader io.Reader) ([]byte, error) {
-	mb, err := ReadFrom(reader)
-	if err != nil {
-		return nil, err
-	}
+// ErrInputTooLarge is returned when a bounded read exceeds its configured limit.
+var ErrInputTooLarge = stderrors.New("input too large")
+
+func multiBufferToBytes(mb MultiBuffer) []byte {
 	if mb.Len() == 0 {
-		return nil, nil
+		ReleaseMulti(mb)
+		return nil
 	}
 	b := make([]byte, mb.Len())
 	mb, _ = SplitBytes(mb, b)
 	ReleaseMulti(mb)
-	return b, nil
+	return b
+}
+
+// ReadAllToBytes reads all content from the reader into a byte array, until EOF.
+func ReadAllToBytes(reader io.Reader) ([]byte, error) {
+	mb, err := ReadFrom(reader)
+	if err != nil {
+		ReleaseMulti(mb)
+		return nil, err
+	}
+	return multiBufferToBytes(mb), nil
 }
 
 // ReadAllLimitedToBytes reads content from reader with an upper size bound.
-// maxBytes must be in (0, 64 MiB] (capped by ReadFrom's maxReadFromBytes limit).
-// It returns an error if maxBytes is out of range or the payload exceeds maxBytes.
+// maxBytes must be in (0, 64 MiB] (capped by maxReadFromBytes).
+// It returns an error wrapping ErrInputTooLarge if the payload exceeds maxBytes.
 func ReadAllLimitedToBytes(reader io.Reader, maxBytes int64) ([]byte, error) {
 	if maxBytes <= 0 || maxBytes > maxReadFromBytes {
 		return nil, errors.New("invalid max bytes: ", maxBytes)
 	}
 
-	data, err := ReadAllToBytes(io.LimitReader(reader, maxBytes+1))
+	mb, err := readFromLimited(io.LimitReader(reader, maxBytes+1), maxBytes)
 	if err != nil {
+		ReleaseMulti(mb)
+		if stderrors.Is(err, ErrInputTooLarge) {
+			return nil, errors.New("input too large, max bytes: ", maxBytes).Base(ErrInputTooLarge)
+		}
 		return nil, err
 	}
-	if int64(len(data)) > maxBytes {
-		return nil, errors.New("input too large, max bytes: ", maxBytes)
-	}
-	return data, nil
+	return multiBufferToBytes(mb), nil
 }
 
 // MultiBuffer is a list of Buffers. The order of Buffer matters.
@@ -103,19 +114,27 @@ const maxReadFromBytes = 64 * 1024 * 1024 // 64 MiB
 // ReadFrom reads all content from reader until EOF.
 // It returns an error if the total data exceeds maxReadFromBytes (64 MiB).
 func ReadFrom(reader io.Reader) (MultiBuffer, error) {
+	mb, err := readFromLimited(reader, maxReadFromBytes)
+	if stderrors.Is(err, ErrInputTooLarge) {
+		return nil, errors.New("ReadFrom: data exceeds limit of ", maxReadFromBytes, " bytes").Base(ErrInputTooLarge)
+	}
+	return mb, err
+}
+
+func readFromLimited(reader io.Reader, maxBytes int64) (MultiBuffer, error) {
 	mb := make(MultiBuffer, 0, 16)
-	totalBytes := int32(0)
+	totalBytes := int64(0)
 	for {
 		b := New()
 		_, err := b.ReadFullFrom(reader, Size)
 		if b.IsEmpty() {
 			b.Release()
 		} else {
-			totalBytes += b.Len()
-			if int64(totalBytes) > maxReadFromBytes {
+			totalBytes += int64(b.Len())
+			if totalBytes > maxBytes {
 				b.Release()
 				ReleaseMulti(mb)
-				return nil, errors.New("ReadFrom: data exceeds limit of ", maxReadFromBytes, " bytes")
+				return nil, ErrInputTooLarge
 			}
 			mb = append(mb, b)
 		}

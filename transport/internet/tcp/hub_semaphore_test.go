@@ -1,10 +1,13 @@
 package tcp
 
 import (
+	"net"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/xtls/xray-core/transport/internet/stat"
 )
 
 // --- H2: Double-release panic ---
@@ -165,5 +168,69 @@ func TestSemaphoreCapacity_ExactLimit(t *testing.T) {
 	case semaphore <- struct{}{}:
 	default:
 		t.Fatal("could not re-acquire after release")
+	}
+}
+
+func TestListenerConnSemaphoreHeldAcrossAddConn(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	enteredAddConn := make(chan struct{}, 4)
+	releaseAddConn := make(chan struct{})
+
+	v := &Listener{
+		listener:      ln,
+		connSemaphore: make(chan struct{}, 2),
+		addConn: func(c stat.Connection) {
+			enteredAddConn <- struct{}{}
+			<-releaseAddConn
+			_ = c.Close()
+		},
+	}
+	go v.keepAccepting()
+
+	c1, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c1.Close()
+
+	c2, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c2.Close()
+
+	for i := 0; i < 2; i++ {
+		select {
+		case <-enteredAddConn:
+		case <-time.After(time.Second):
+			t.Fatalf("timed out waiting for addConn %d", i+1)
+		}
+	}
+
+	// Both slots are held while addConn is parked; a 3rd connection must be rejected immediately.
+	c3, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c3.Close()
+	_ = c3.SetReadDeadline(time.Now().Add(time.Second))
+	var buf1 [1]byte
+	if _, err := c3.Read(buf1[:]); err == nil {
+		t.Fatal("expected 3rd connection to be rejected while connSemaphore is held across addConn")
+	}
+
+	// Release parked addConn handlers and verify semaphore drains back to 0.
+	close(releaseAddConn)
+	deadline := time.Now().Add(time.Second)
+	for len(v.connSemaphore) != 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := len(v.connSemaphore); got != 0 {
+		t.Fatalf("connSemaphore not released after addConn returned: len=%d", got)
 	}
 }

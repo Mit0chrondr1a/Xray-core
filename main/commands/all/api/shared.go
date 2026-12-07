@@ -3,6 +3,7 @@ package api
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -76,8 +77,8 @@ func loadArg(arg string) (out io.Reader, err error) {
 func readAllWithLimit(r io.Reader, limit int64, source string) ([]byte, error) {
 	content, err := buf.ReadAllLimitedToBytes(r, limit)
 	if err != nil {
-		if strings.Contains(err.Error(), "input too large") {
-			return nil, fmt.Errorf("%s too large: maximum %d bytes", source, limit)
+		if errors.Is(err, buf.ErrInputTooLarge) {
+			return nil, fmt.Errorf("%s too large: maximum %d bytes: %w", source, limit, err)
 		}
 		return nil, err
 	}

@@ -277,6 +277,7 @@ func (s *QUICNameServer) openConnection() (*quic.Conn, error) {
 	return conn, nil
 }
 
+// openStream opens a new stream on the active QUIC connection.
 func (s *QUICNameServer) openStream(ctx context.Context) (*quic.Stream, error) {
 	conn, err := s.getConnection()
 	if err != nil {
@@ -285,4 +286,24 @@ func (s *QUICNameServer) openStream(ctx context.Context) (*quic.Stream, error) {
 
 	// open a new stream
 	return conn.OpenStreamSync(ctx)
+}
+
+// Close implements common.Closable.
+func (s *QUICNameServer) Close() error {
+	var errs []error
+	s.Lock()
+	conn := s.connection
+	s.connection = nil
+	s.Unlock()
+	if conn != nil {
+		if err := conn.CloseWithError(0, ""); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if s.cacheController != nil {
+		if err := s.cacheController.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Combine(errs...)
 }

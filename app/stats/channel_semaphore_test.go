@@ -2,6 +2,7 @@ package stats_test
 
 import (
 	"context"
+	"sync"
 	"testing"
 	"time"
 
@@ -189,4 +190,84 @@ func TestChannelPublishWithCancelledContext(t *testing.T) {
 	case <-time.After(1 * time.Second):
 		t.Fatal("Publish with cancelled context should not block")
 	}
+}
+
+func TestChannelCloseUnblocksAndRestartsCleanly(t *testing.T) {
+	c := NewChannel(&ChannelConfig{BufferSize: 0, Blocking: false})
+	common.Must(c.Start())
+
+	sub, err := c.Subscribe()
+	common.Must(err)
+
+	// Flood without reading so publishNonBlocking / broadcastNonBlocking park on semaphore.
+	for i := 0; i < 150; i++ {
+		c.Publish(context.Background(), i)
+	}
+	time.Sleep(10 * time.Millisecond)
+
+	if err := c.Close(); err != nil {
+		t.Fatalf("Close() error = %v", err)
+	}
+
+	// Subscriber channel must be closed once in-flight broadcasts unwind, without send-on-closed panic.
+	drainDeadline := time.After(2 * time.Second)
+	for {
+		select {
+		case _, ok := <-sub:
+			if !ok {
+				goto closedOK
+			}
+		case <-drainDeadline:
+			t.Fatal("timed out waiting for subscriber channel to close after Channel.Close()")
+		}
+	}
+closedOK:
+
+	// Restarting after Close() must work without races and without semaphore exhaustion.
+	common.Must(c.Start())
+	sub2, err := c.Subscribe()
+	common.Must(err)
+
+	// Retry briefly in case a previously-parked goroutine is still executing its defer <-semaphore.
+	delivered := false
+	for i := 0; i < 20 && !delivered; i++ {
+		c.Publish(context.Background(), "after-restart")
+		select {
+		case v, ok := <-sub2:
+			if !ok {
+				t.Fatal("new subscriber closed unexpectedly")
+			}
+			if v == "after-restart" {
+				delivered = true
+			}
+		case <-time.After(25 * time.Millisecond):
+		}
+	}
+	if !delivered {
+		t.Fatal("did not deliver message after Start -> Close -> Start restart")
+	}
+	_ = c.Close()
+}
+
+func TestChannelConcurrentPublishStartCloseRace(t *testing.T) {
+	c := NewChannel(&ChannelConfig{BufferSize: 1, Blocking: false})
+	var wg sync.WaitGroup
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < 50; i++ {
+				_ = c.Running()
+				c.Publish(context.Background(), id*100+i)
+				if i%10 == 0 {
+					_ = c.Start()
+				}
+				if i%15 == 0 {
+					_ = c.Close()
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+	_ = c.Close()
 }

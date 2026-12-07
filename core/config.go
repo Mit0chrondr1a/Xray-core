@@ -1,6 +1,7 @@
 package core
 
 import (
+	stderrors "errors"
 	"io"
 	"slices"
 	"strings"
@@ -171,7 +172,7 @@ func loadProtobufConfig(data []byte) (*Config, error) {
 func readProtobufConfigBytes(r io.Reader) ([]byte, error) {
 	data, err := buf.ReadAllLimitedToBytes(r, maxProtobufConfigBytes)
 	if err != nil {
-		if strings.Contains(err.Error(), "input too large") {
+		if stderrors.Is(err, buf.ErrInputTooLarge) {
 			return nil, errors.New("protobuf config is too large, max bytes: ", maxProtobufConfigBytes).Base(err)
 		}
 		return nil, errors.New("failed to read protobuf config").Base(err)

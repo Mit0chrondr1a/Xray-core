@@ -16,6 +16,7 @@ type Channel struct {
 	// Synchronization components
 	access           sync.RWMutex
 	closed           chan struct{}
+	done             chan struct{}
 	publishSemaphore chan struct{} // Limits goroutines spawned by non-blocking publish/broadcast
 
 	// Channel options
@@ -75,58 +76,88 @@ func (c *Channel) Unsubscribe(subscriber chan interface{}) error {
 
 // Publish implements stats.Channel.
 func (c *Channel) Publish(ctx context.Context, msg interface{}) {
-	select { // Early exit if channel closed
-	case <-c.closed:
-		return
-	default:
-		pub := channelMessage{context: ctx, message: msg}
-		if c.blocking {
-			pub.publish(c.channel)
-		} else {
-			pub.publishNonBlocking(c.channel, c.publishSemaphore)
+	c.access.RLock()
+	closed := c.closed
+	c.access.RUnlock()
+	if closed != nil {
+		select { // Early exit if channel closed
+		case <-closed:
+			return
+		default:
 		}
+	}
+	pub := channelMessage{context: ctx, message: msg}
+	if c.blocking {
+		pub.publish(c.channel, closed)
+	} else {
+		pub.publishNonBlocking(c.channel, c.publishSemaphore, closed)
+	}
+}
+
+func (c *Channel) runningLocked() bool {
+	if c.closed == nil {
+		return false
+	}
+	select {
+	case <-c.closed: // Channel closed
+		return false
+	default:
+		return true
 	}
 }
 
 // Running returns whether the channel is running.
 func (c *Channel) Running() bool {
-	select {
-	case <-c.closed: // Channel closed
-	default: // Channel running or not initialized
-		if c.closed != nil { // Channel initialized
-			return true
-		}
-	}
-	return false
+	c.access.RLock()
+	defer c.access.RUnlock()
+	return c.runningLocked()
 }
 
 // Start implements common.Runnable.
 func (c *Channel) Start() error {
 	c.access.Lock()
-	defer c.access.Unlock()
-	if !c.Running() {
-		c.closed = make(chan struct{}) // Reset close signal
-		go func() {
-			for {
-				select {
-				case pub := <-c.channel: // Published message received
-					for _, sub := range c.Subscribers() { // Concurrency-safe subscribers retrievement
-						if c.blocking {
-							pub.broadcast(sub)
-						} else {
-							pub.broadcastNonBlocking(sub, c.publishSemaphore)
-						}
-					}
-				case <-c.closed: // Channel closed
-					for _, sub := range c.Subscribers() { // Remove all subscribers
-						common.Must(c.Unsubscribe(sub))
-						close(sub)
-					}
-					return
-				}
-			}
-		}()
+	for !c.runningLocked() && c.done != nil {
+		prevDone := c.done
+		c.access.Unlock()
+		<-prevDone
+		c.access.Lock()
+		if c.done == prevDone {
+			c.done = nil
+		}
 	}
+	if c.runningLocked() {
+		c.access.Unlock()
+		return nil
+	}
+	closed := make(chan struct{}) // Reset close signal
+	done := make(chan struct{})
+	c.closed = closed
+	c.done = done
+	c.access.Unlock()
+
+	go func() {
+		defer close(done)
+		var broadcastWG sync.WaitGroup
+		for {
+			select {
+			case pub := <-c.channel: // Published message received
+				for _, sub := range c.Subscribers() { // Concurrency-safe subscribers retrievement
+					if c.blocking {
+						pub.broadcast(sub, closed)
+					} else {
+						pub.broadcastNonBlocking(sub, c.publishSemaphore, closed, &broadcastWG)
+					}
+				}
+			case <-closed: // Channel closed
+				broadcastWG.Wait()
+				for _, sub := range c.Subscribers() { // Remove all subscribers
+					common.Must(c.Unsubscribe(sub))
+					close(sub)
+				}
+				return
+			}
+		}
+	}()
 	return nil
 }
 
@@ -134,59 +165,68 @@ func (c *Channel) Start() error {
 func (c *Channel) Close() error {
 	c.access.Lock()
 	defer c.access.Unlock()
-	if c.Running() {
+	if c.runningLocked() {
 		close(c.closed) // Send closed signal
 	}
 	return nil
 }
 
-// channelMessage is the published message with guaranteed delivery.
-// message is discarded only when the context is early cancelled.
+// channelMessage is a published message; delivery is best-effort when non-blocking
+// (messages may be dropped when publishSemaphore is saturated, context is cancelled,
+// or the channel is closed).
 type channelMessage struct {
 	context context.Context
 	message interface{}
 }
 
-func (c channelMessage) publish(publisher chan channelMessage) {
+func (c channelMessage) publish(publisher chan channelMessage, closed <-chan struct{}) {
 	select {
 	case publisher <- c:
 	case <-c.context.Done():
+	case <-closed:
 	}
 }
 
-func (c channelMessage) publishNonBlocking(publisher chan channelMessage, semaphore chan struct{}) {
+func (c channelMessage) publishNonBlocking(publisher chan channelMessage, semaphore chan struct{}, closed <-chan struct{}) {
 	select {
 	case publisher <- c:
+	case <-closed:
 	default: // Create another goroutine to keep sending message, bounded by semaphore
 		select {
 		case semaphore <- struct{}{}:
 			go func() {
 				defer func() { <-semaphore }()
-				c.publish(publisher)
+				c.publish(publisher, closed)
 			}()
+		case <-closed:
 		default:
 			errors.LogWarning(c.context, "dropping stats message, publish goroutine limit reached")
 		}
 	}
 }
 
-func (c channelMessage) broadcast(subscriber chan interface{}) {
+func (c channelMessage) broadcast(subscriber chan interface{}, closed <-chan struct{}) {
 	select {
 	case subscriber <- c.message:
 	case <-c.context.Done():
+	case <-closed:
 	}
 }
 
-func (c channelMessage) broadcastNonBlocking(subscriber chan interface{}, semaphore chan struct{}) {
+func (c channelMessage) broadcastNonBlocking(subscriber chan interface{}, semaphore chan struct{}, closed <-chan struct{}, wg *sync.WaitGroup) {
 	select {
 	case subscriber <- c.message:
+	case <-closed:
 	default: // Create another goroutine to keep sending message, bounded by semaphore
 		select {
 		case semaphore <- struct{}{}:
+			wg.Add(1)
 			go func() {
+				defer wg.Done()
 				defer func() { <-semaphore }()
-				c.broadcast(subscriber)
+				c.broadcast(subscriber, closed)
 			}()
+		case <-closed:
 		default:
 			errors.LogWarning(c.context, "dropping stats message, broadcast goroutine limit reached")
 		}

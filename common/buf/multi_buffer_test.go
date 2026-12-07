@@ -3,6 +3,7 @@ package buf_test
 import (
 	"bytes"
 	"crypto/rand"
+	"errors"
 	"io"
 	"math"
 	"os"
@@ -13,6 +14,13 @@ import (
 	"github.com/xtls/xray-core/common"
 	. "github.com/xtls/xray-core/common/buf"
 )
+
+type zeroReader struct{}
+
+func (zeroReader) Read(p []byte) (int, error) {
+	clear(p)
+	return len(p), nil
+}
 
 func TestMultiBufferRead(t *testing.T) {
 	b1 := New()
@@ -136,8 +144,8 @@ func TestMultiBufferReadAllLimitedToBytes(t *testing.T) {
 		t.Fatalf("unexpected data: %q", got)
 	}
 
-	if _, err := ReadAllLimitedToBytes(strings.NewReader("abcde"), 4); err == nil {
-		t.Fatal("expected limit error")
+	if _, err := ReadAllLimitedToBytes(strings.NewReader("abcde"), 4); !errors.Is(err, ErrInputTooLarge) {
+		t.Fatalf("expected ErrInputTooLarge, got: %v", err)
 	}
 
 	if _, err := ReadAllLimitedToBytes(strings.NewReader(""), 0); err == nil {
@@ -154,6 +162,10 @@ func TestMultiBufferReadAllLimitedToBytes(t *testing.T) {
 	common.Must(err)
 	if string(okData) != "ok" {
 		t.Fatalf("unexpected data at 64 MiB limit: %q", string(okData))
+	}
+
+	if _, err := ReadAllLimitedToBytes(io.LimitReader(zeroReader{}, 64*1024*1024+1), 64*1024*1024); !errors.Is(err, ErrInputTooLarge) {
+		t.Fatalf("expected ErrInputTooLarge at 64 MiB boundary, got: %v", err)
 	}
 }
 

@@ -57,6 +57,14 @@ func NewCacheController(name string, disableCache bool, serveStale bool, serveEx
 	return c
 }
 
+// Close implements common.Closable.
+func (c *CacheController) Close() error {
+	if c.cacheCleanup != nil {
+		return c.cacheCleanup.Close()
+	}
+	return nil
+}
+
 // CacheCleanup clears expired items from cache
 func (c *CacheController) CacheCleanup() error {
 	expiredKeys, err := c.collectExpiredKeys()

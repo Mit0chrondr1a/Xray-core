@@ -85,7 +85,7 @@ func DecodeJSONConfig(reader io.Reader) (*conf.Config, error) {
 // byte-by-byte comment stripper and TeeReader, which are significant overhead on
 // large configs.
 func DecodeJSONConfigStrict(reader io.Reader) (*conf.Config, error) {
-	data, err := io.ReadAll(reader)
+	data, err := buf.ReadAllLimitedToBytes(reader, maxSerializedConfigBytes)
 	if err != nil {
 		return nil, errors.New("failed to read config file").Base(err)
 	}

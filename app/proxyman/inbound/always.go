@@ -10,6 +10,7 @@ import (
 	"github.com/xtls/xray-core/common/serial"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/core"
+	"github.com/xtls/xray-core/features/inbound"
 	"github.com/xtls/xray-core/features/policy"
 	"github.com/xtls/xray-core/features/routing"
 	"github.com/xtls/xray-core/features/stats"
@@ -94,6 +95,13 @@ func NewAlwaysOnInboundHandler(ctx context.Context, tag string, receiverConfig *
 
 	uplinkCounter, downlinkCounter := getStatCounter(core.MustFromContext(ctx), tag)
 
+	var sharedConnSem chan struct{}
+	if inst := core.FromContext(ctx); inst != nil {
+		if m, ok := inst.GetFeature(inbound.ManagerType()).(*Manager); ok {
+			sharedConnSem = m.sharedConnSemaphore()
+		}
+	}
+
 	nl := p.Network()
 	pl := receiverConfig.PortList
 	address := receiverConfig.Listen.AsAddress()
@@ -123,6 +131,7 @@ func NewAlwaysOnInboundHandler(ctx context.Context, tag string, receiverConfig *
 				sniffingRequest: sniffingRequest,
 				uplinkCounter:   uplinkCounter,
 				downlinkCounter: downlinkCounter,
+				connSemaphore:   sharedConnSem,
 				ctx:             ctx,
 			}
 			h.workers = append(h.workers, worker)
@@ -145,6 +154,7 @@ func NewAlwaysOnInboundHandler(ctx context.Context, tag string, receiverConfig *
 						sniffingRequest: sniffingRequest,
 						uplinkCounter:   uplinkCounter,
 						downlinkCounter: downlinkCounter,
+						connSemaphore:   sharedConnSem,
 						ctx:             ctx,
 					}
 					h.workers = append(h.workers, worker)
@@ -170,6 +180,20 @@ func NewAlwaysOnInboundHandler(ctx context.Context, tag string, receiverConfig *
 	}
 
 	return h, nil
+}
+
+func (h *AlwaysOnInboundHandler) setConnSemaphore(sem chan struct{}) {
+	if sem == nil {
+		return
+	}
+	for _, w := range h.workers {
+		switch w := w.(type) {
+		case *tcpWorker:
+			w.connSemaphore = sem
+		case *dsWorker:
+			w.connSemaphore = sem
+		}
+	}
 }
 
 // Start implements common.Runnable.

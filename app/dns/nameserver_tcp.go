@@ -245,3 +245,11 @@ func (s *TCPNameServer) sendQuery(ctx context.Context, noResponseErrCh chan<- er
 func (s *TCPNameServer) QueryIP(ctx context.Context, domain string, option dns_feature.IPOption) ([]net.IP, uint32, error) {
 	return queryIP(ctx, s, domain, option)
 }
+
+// Close implements common.Closable.
+func (s *TCPNameServer) Close() error {
+	if s.cacheController != nil {
+		return s.cacheController.Close()
+	}
+	return nil
+}

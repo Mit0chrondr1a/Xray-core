@@ -1,8 +1,11 @@
 package serial
 
 import (
+	"errors"
 	"strings"
 	"testing"
+
+	"github.com/xtls/xray-core/common/buf"
 )
 
 func TestDecodeConfigSizeLimit(t *testing.T) {
@@ -23,6 +26,9 @@ func TestDecodeConfigSizeLimit(t *testing.T) {
 	if _, err := DecodeJSONConfig(strings.NewReader(jsonInput)); err != nil {
 		t.Fatalf("expected small JSON input to pass: %v", err)
 	}
+	if _, err := DecodeJSONConfigStrict(strings.NewReader(jsonInput)); err != nil {
+		t.Fatalf("expected small strict JSON input to pass: %v", err)
+	}
 
 	oversized := strings.Repeat("a", 256)
 	if _, err := DecodeTOMLConfig(strings.NewReader(oversized)); err == nil {
@@ -33,5 +39,8 @@ func TestDecodeConfigSizeLimit(t *testing.T) {
 	}
 	if _, err := DecodeJSONConfig(strings.NewReader(oversized)); err == nil {
 		t.Fatal("expected oversized JSON input to fail")
+	}
+	if _, err := DecodeJSONConfigStrict(strings.NewReader(oversized)); !errors.Is(err, buf.ErrInputTooLarge) {
+		t.Fatalf("expected oversized strict JSON input to fail with ErrInputTooLarge, got: %v", err)
 	}
 }

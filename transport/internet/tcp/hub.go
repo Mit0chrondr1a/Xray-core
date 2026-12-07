@@ -18,10 +18,11 @@ import (
 	"github.com/xtls/xray-core/transport/internet/tls"
 )
 
-// maxConcurrentHandshakes is the maximum number of concurrent TLS/REALITY
-// handshakes per TCP listener. Authenticated connections release the slot once
-// the handshake completes; unauthenticated REALITY MirrorConn probes hold a
-// slot for their session lifetime.
+// maxConcurrentHandshakes caps in-flight synchronous listener handshakes
+// (REALITY, including mirrored probes) and queued worker admission per TCP
+// listener; the slot is held across addConn until a worker admits or rejects
+// the connection. Note: tls.Server uses lazy handshaking, so its handshake runs
+// inside the worker goroutine rather than under this semaphore.
 const maxConcurrentHandshakes = 32768
 
 // Listener is an internet.Listener that listens for TCP connections.
@@ -153,7 +154,6 @@ func (v *Listener) keepAccepting() {
 					return
 				}
 			}
-			releaseHandshake()
 			if v.authConfig != nil {
 				if wrapped := v.authConfig.Server(conn); wrapped != conn {
 					disarmWrappedConn(conn)

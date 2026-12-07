@@ -19,14 +19,23 @@ type Manager struct {
 	untaggedHandlers []inbound.Handler
 	taggedHandlers   map[string]inbound.Handler
 	running          bool
+	connSemaphore    chan struct{}
 }
 
 // New returns a new Manager for inbound handlers.
 func New(ctx context.Context, config *proxyman.InboundConfig) (*Manager, error) {
 	m := &Manager{
 		taggedHandlers: make(map[string]inbound.Handler),
+		connSemaphore:  make(chan struct{}, getMaxConnections()),
 	}
 	return m, nil
+}
+
+func (m *Manager) sharedConnSemaphore() chan struct{} {
+	if m == nil {
+		return nil
+	}
+	return m.connSemaphore
 }
 
 // Type implements common.HasType.
@@ -47,6 +56,12 @@ func (m *Manager) AddHandler(ctx context.Context, handler inbound.Handler) error
 		m.taggedHandlers[tag] = handler
 	} else {
 		m.untaggedHandlers = append(m.untaggedHandlers, handler)
+	}
+
+	if m.connSemaphore != nil {
+		if h, ok := handler.(*AlwaysOnInboundHandler); ok {
+			h.setConnSemaphore(m.connSemaphore)
+		}
 	}
 
 	if m.running {
