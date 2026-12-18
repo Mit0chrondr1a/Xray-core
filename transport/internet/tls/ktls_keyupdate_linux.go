@@ -89,31 +89,33 @@ func isKeyRotationDesync(err error) bool {
 // Lock ordering invariant: whenever both mutexes are held, rxMu MUST be acquired
 // before txMu. Never acquire rxMu while holding txMu.
 type KTLSKeyUpdateHandler struct {
-	rxMu               sync.Mutex
-	txMu               sync.Mutex
-	rawConn            syscall.RawConn
-	closeConn          func() error
-	cipherSuiteID      uint16
-	isClient           bool
-	hashFunc           crypto.Hash
-	keyLen             int
-	rxSecret           []byte
-	txSecret           []byte
-	pendingPlaintext   []byte
-	handBuf            []byte
-	lastKeyUpdate      time.Time
-	closed             atomic.Bool
-	zeroOnce           sync.Once
-	txBroken           atomic.Bool
-	txHalfClosed       atomic.Bool
-	txKeyUpdatePending atomic.Bool
-	rxBroken           atomic.Bool
-	rxEOF              atomic.Bool
-	socketClosed       atomic.Bool
-	writeRecords       atomic.Uint64
-	rotationFailures   atomic.Uint32
-	txReconcileOps     uint64 // guarded by txMu
-	txReconcileBytes   int64  // guarded by txMu
+	rxMu                sync.Mutex
+	txMu                sync.Mutex
+	rawConn             syscall.RawConn
+	closeConn           func() error
+	cipherSuiteID       uint16
+	isClient            bool
+	hashFunc            crypto.Hash
+	keyLen              int
+	rxSecret            []byte
+	txSecret            []byte
+	pendingPlaintext    []byte
+	handBuf             []byte
+	lastKeyUpdate       time.Time
+	closed              atomic.Bool
+	zeroOnce            sync.Once
+	txBroken            atomic.Bool
+	txHalfClosed        atomic.Bool
+	txKeyUpdatePending  atomic.Bool
+	rxBroken            atomic.Bool
+	rxEOF               atomic.Bool
+	socketClosed        atomic.Bool
+	writeRecords        atomic.Uint64
+	rotationFailures    atomic.Uint32
+	rxAlloc             uint32           // guarded by rxMu
+	rxIovecs            [8]syscall.Iovec // guarded by rxMu
+	txBufs              [][]byte         // guarded by txMu
+	txUnreconciledBytes uint64           // guarded by txMu
 
 	// Injectable hooks for deterministic unit testing.
 	recvRecordFn    func(buf []byte) (recordType byte, n int, err error)
@@ -152,6 +154,7 @@ func newKTLSKeyUpdateHandler(rawConn syscall.RawConn, cipherSuiteID uint16, isCl
 		keyLen:        keyLen,
 		rxSecret:      append([]byte(nil), rxSecret...),
 		txSecret:      append([]byte(nil), txSecret...),
+		rxAlloc:       1,
 	}
 }
 
@@ -291,7 +294,7 @@ func (h *KTLSKeyUpdateHandler) handleControlRecordLocked(dst []byte) (int, error
 			h.rxEOF.Store(true)
 			return 0, io.EOF
 		}
-		if isControlRecordProtocolError(err) || errors.Is(err, unix.EBADMSG) {
+		if isControlRecordProtocolError(err) || errors.Is(err, unix.EBADMSG) || errors.Is(err, unix.EMSGSIZE) {
 			h.clearHandBuf()
 			h.failClosed()
 		}
@@ -594,8 +597,7 @@ func (h *KTLSKeyUpdateHandler) rotateTXLockedMode(nonBlock bool) (wireSent bool,
 	zeroBytes(old)
 	h.writeRecords.Store(0)
 	h.rotationFailures.Store(0)
-	h.txReconcileOps = 0
-	h.txReconcileBytes = 0
+	h.txUnreconciledBytes = 0
 	return true, nil
 }
 

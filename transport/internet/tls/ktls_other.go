@@ -7,6 +7,8 @@ import (
 	"errors"
 	"io"
 	gonet "net"
+
+	"github.com/xtls/xray-core/common/buf"
 )
 
 // ErrKTLSPromotionFatal indicates that kTLS promotion failed after TLS_RX was
@@ -43,6 +45,17 @@ func (s *KTLSState) Read([]byte) (int, error) {
 // Write returns net.ErrClosed on non-Linux platforms where kTLS is never enabled.
 func (s *KTLSState) Write([]byte) (int, error) {
 	return 0, gonet.ErrClosed
+}
+
+// WriteMultiBuffer returns net.ErrClosed on non-Linux platforms where kTLS is never enabled.
+func (s *KTLSState) WriteMultiBuffer(mb buf.MultiBuffer) error {
+	buf.ReleaseMulti(mb)
+	return gonet.ErrClosed
+}
+
+// ReadMultiBuffer returns net.ErrClosed on non-Linux platforms where kTLS is never enabled.
+func (s *KTLSState) ReadMultiBuffer() (buf.MultiBuffer, error) {
+	return nil, gonet.ErrClosed
 }
 
 // CloseWrite returns net.ErrClosed on non-Linux platforms where kTLS is never enabled.

@@ -2,18 +2,21 @@ package tls
 
 import (
 	"bytes"
+	"container/list"
 	"context"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
 	"os"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+	"weak"
 
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
@@ -25,6 +28,58 @@ import (
 )
 
 var globalSessionCache = tls.NewLRUClientSessionCache(getTLSCacheSize())
+
+var hookedTLSConfigs sync.Map
+
+func isKTLSKeyCaptureHooked(cfg *tls.Config) bool {
+	if cfg == nil {
+		return false
+	}
+	_, ok := hookedTLSConfigs.Load(weak.Make(cfg))
+	return ok
+}
+
+func installKTLSKeyCaptureHook(cfg *tls.Config) {
+	if cfg == nil || runtime.GOOS != "linux" || KTLSDisabled() || !KTLSSupportedCached() {
+		return
+	}
+	wp := weak.Make(cfg)
+	if _, loaded := hookedTLSConfigs.LoadOrStore(wp, struct{}{}); loaded {
+		return
+	}
+	runtime.AddCleanup(cfg, func(key weak.Pointer[tls.Config]) {
+		hookedTLSConfigs.Delete(key)
+	}, wp)
+
+	orig := cfg.GetConfigForClient
+	cfg.GetConfigForClient = func(chi *tls.ClientHelloInfo) (*tls.Config, error) {
+		var override *tls.Config
+		if orig != nil {
+			var err error
+			override, err = orig(chi)
+			if err != nil {
+				return nil, err
+			}
+		}
+		if chi == nil {
+			return override, nil
+		}
+		rc, ok := chi.Conn.(*RecordCapConn)
+		if !ok || rc == nil || rc.capture == nil {
+			return override, nil
+		}
+		base := override
+		if base == nil {
+			base = wp.Value()
+			if base == nil {
+				return nil, nil
+			}
+		}
+		cloned := base.Clone()
+		cloned.KeyLogWriter = rc.capture.WrapKeyLogWriter(cloned.KeyLogWriter)
+		return cloned, nil
+	}
+}
 
 // ocspTickerRegistry tracks active OCSP ticker goroutines for cancellation.
 var ocspTickerRegistry struct {
@@ -90,48 +145,47 @@ func (c *Config) loadSelfCertPool() (*x509.CertPool, error) {
 // Returns atomic pointers so hot-reload can swap certs without races.
 func (c *Config) BuildCertificates() []*atomic.Pointer[tls.Certificate] {
 	certs := make([]*atomic.Pointer[tls.Certificate], 0, len(c.Certificate))
+	parseKeyPair := func(certPEM, keyPEMSrc []byte) *tls.Certificate {
+		// Parse from a cloned key buffer so BuildCertificates never mutates
+		// shared config state when the same *Config is reused.
+		keyPEM := bytes.Clone(keyPEMSrc)
+		defer clear(keyPEM)
+
+		keyPair, err := tls.X509KeyPair(certPEM, keyPEM)
+		if err != nil {
+			errors.LogWarningInner(context.Background(), err, "ignoring invalid X509 key pair")
+			return nil
+		}
+		keyPair.Leaf, err = x509.ParseCertificate(keyPair.Certificate[0])
+		if err != nil {
+			errors.LogWarningInner(context.Background(), err, "ignoring invalid certificate")
+			return nil
+		}
+		return &keyPair
+	}
 	for _, entry := range c.Certificate {
 		if entry.Usage != Certificate_ENCIPHERMENT {
 			continue
 		}
-		getX509KeyPair := func() *tls.Certificate {
-			// Parse from a cloned key buffer so BuildCertificates never mutates
-			// shared config state when the same *Config is reused.
-			keyPEM := bytes.Clone(entry.Key)
-			defer clear(keyPEM)
-
-			keyPair, err := tls.X509KeyPair(entry.Certificate, keyPEM)
-			if err != nil {
-				errors.LogWarningInner(context.Background(), err, "ignoring invalid X509 key pair")
-				return nil
-			}
-			keyPair.Leaf, err = x509.ParseCertificate(keyPair.Certificate[0])
-			if err != nil {
-				errors.LogWarningInner(context.Background(), err, "ignoring invalid certificate")
-				return nil
-			}
-			return &keyPair
-		}
-		if keyPair := getX509KeyPair(); keyPair != nil {
-			ap := &atomic.Pointer[tls.Certificate]{}
-			ap.Store(keyPair)
-			certs = append(certs, ap)
-		} else {
+		keyPair := parseKeyPair(entry.Certificate, entry.Key)
+		if keyPair == nil {
 			continue
 		}
-		certPtr := certs[len(certs)-1]
+		ap := &atomic.Pointer[tls.Certificate]{}
+		ap.Store(keyPair)
+		certs = append(certs, ap)
 		if !entry.OneTimeLoading {
-			registerOcspTicker(setupOcspTicker(entry, func(isReloaded, isOcspstapling bool) {
-				cert := certPtr.Load()
+			registerOcspTicker(setupOcspTicker(entry, func(ctx context.Context, certPEM, keyPEM []byte, isReloaded, isOcspstapling bool) {
+				cert := ap.Load()
 				if isReloaded {
-					if newKeyPair := getX509KeyPair(); newKeyPair != nil {
+					if newKeyPair := parseKeyPair(certPEM, keyPEM); newKeyPair != nil {
 						cert = newKeyPair
 					} else {
 						return
 					}
 				}
 				if isOcspstapling {
-					if newOCSPData, err := ocsp.GetOCSPForCert(cert.Certificate); err != nil {
+					if newOCSPData, err := ocsp.GetOCSPForCertContext(ctx, cert.Certificate); err != nil {
 						errors.LogWarningInner(context.Background(), err, "ignoring invalid OCSP")
 					} else if string(newOCSPData) != string(cert.OCSPStaple) {
 						// Clone cert to avoid mutating the one visible to TLS handshakes
@@ -140,7 +194,7 @@ func (c *Config) BuildCertificates() []*atomic.Pointer[tls.Certificate] {
 						cert = &updated
 					}
 				}
-				certPtr.Store(cert)
+				ap.Store(cert)
 			}))
 		}
 	}
@@ -150,12 +204,14 @@ func (c *Config) BuildCertificates() []*atomic.Pointer[tls.Certificate] {
 // setupOcspTicker starts a goroutine that periodically reloads certificates and
 // refreshes OCSP staples. It returns a stop function that cancels the goroutine.
 // Callers must eventually call the returned function to prevent goroutine leaks.
-func setupOcspTicker(entry *Certificate, callback func(isReloaded, isOcspstapling bool)) func() {
+func setupOcspTicker(entry *Certificate, callback func(ctx context.Context, certPEM, keyPEM []byte, isReloaded, isOcspstapling bool)) func() {
+	if entry.OneTimeLoading || (entry.CertificatePath == "" && entry.KeyPath == "" && entry.OcspStapling == 0) {
+		return func() {}
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	go func() {
-		if entry.OneTimeLoading {
-			return
-		}
+		curCert := entry.Certificate
+		curKey := entry.Key
 		var isOcspstapling bool
 		hotReloadCertInterval := uint64(3600)
 		if entry.OcspStapling != 0 {
@@ -170,20 +226,18 @@ func setupOcspTicker(entry *Certificate, callback func(isReloaded, isOcspstaplin
 				newCert, err := filesystem.ReadCert(entry.CertificatePath)
 				if err != nil {
 					errors.LogErrorInner(ctx, err, "failed to parse certificate")
-					return
-				}
-				newKey, err := filesystem.ReadCert(entry.KeyPath)
-				if err != nil {
-					errors.LogErrorInner(ctx, err, "failed to parse key")
-					return
-				}
-				if string(newCert) != string(entry.Certificate) || string(newKey) != string(entry.Key) {
-					entry.Certificate = newCert
-					entry.Key = newKey
-					isReloaded = true
+				} else {
+					newKey, err := filesystem.ReadCert(entry.KeyPath)
+					if err != nil {
+						errors.LogErrorInner(ctx, err, "failed to parse key")
+					} else if !bytes.Equal(newCert, curCert) || !bytes.Equal(newKey, curKey) {
+						curCert = newCert
+						curKey = newKey
+						isReloaded = true
+					}
 				}
 			}
-			callback(isReloaded, isOcspstapling)
+			callback(ctx, curCert, curKey, isReloaded, isOcspstapling)
 			select {
 			case <-ctx.Done():
 				return
@@ -205,8 +259,46 @@ func isCertificateExpired(c *tls.Certificate) bool {
 	return c.Leaf != nil && c.Leaf.NotAfter.Before(time.Now().Add(time.Minute*2))
 }
 
-func issueCertificate(rawCA *Certificate, domain string) (*tls.Certificate, error) {
-	parent, err := cert.ParseCertificate(rawCA.Certificate, rawCA.Key)
+type caSnapshot struct {
+	certPEM []byte
+	keyPEM  []byte
+}
+
+type caHolder struct {
+	snap       atomic.Pointer[caSnapshot]
+	buildChain bool
+}
+
+func (c *Config) getCustomCA() []*caHolder {
+	cas := make([]*caHolder, 0, len(c.Certificate))
+	for _, certificate := range c.Certificate {
+		if certificate.Usage == Certificate_AUTHORITY_ISSUE {
+			holder := &caHolder{buildChain: certificate.BuildChain}
+			holder.snap.Store(&caSnapshot{
+				certPEM: certificate.Certificate,
+				keyPEM:  certificate.Key,
+			})
+			cas = append(cas, holder)
+			if !certificate.OneTimeLoading {
+				registerOcspTicker(setupOcspTicker(certificate, func(_ context.Context, certPEM, keyPEM []byte, isReloaded, _ bool) {
+					if isReloaded {
+						holder.snap.Store(&caSnapshot{certPEM: certPEM, keyPEM: keyPEM})
+					}
+				}))
+			}
+		}
+	}
+	return cas
+}
+
+type issuedCertEntry struct {
+	domain string
+	cert   *tls.Certificate
+}
+
+func issueCertificateFromHolder(holder *caHolder, domain string) (*tls.Certificate, error) {
+	snap := holder.snap.Load()
+	parent, err := cert.ParseCertificate(snap.certPEM, snap.keyPEM)
 	if err != nil {
 		return nil, errors.New("failed to parse raw certificate").Base(err)
 	}
@@ -215,86 +307,56 @@ func issueCertificate(rawCA *Certificate, domain string) (*tls.Certificate, erro
 		return nil, errors.New("failed to generate new certificate for ", domain).Base(err)
 	}
 	newCertPEM, newKeyPEM := newCert.ToPEM()
-	if rawCA.BuildChain {
-		newCertPEM = bytes.Join([][]byte{newCertPEM, rawCA.Certificate}, []byte("\n"))
+	if holder.buildChain {
+		newCertPEM = bytes.Join([][]byte{newCertPEM, snap.certPEM}, []byte("\n"))
 	}
-	cert, err := tls.X509KeyPair(newCertPEM, newKeyPEM)
-	return &cert, err
+	tlsCert, err := tls.X509KeyPair(newCertPEM, newKeyPEM)
+	return &tlsCert, err
 }
 
-func (c *Config) getCustomCA() []*Certificate {
-	certs := make([]*Certificate, 0, len(c.Certificate))
-	for _, certificate := range c.Certificate {
-		if certificate.Usage == Certificate_AUTHORITY_ISSUE {
-			certs = append(certs, certificate)
-			if !certificate.OneTimeLoading {
-				registerOcspTicker(setupOcspTicker(certificate, func(isReloaded, isOcspstapling bool) {}))
-			}
-		}
-	}
-	return certs
-}
-
-func getGetCertificateFunc(c *tls.Config, ca []*Certificate) func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
-	var access sync.RWMutex
+func getGetCertificateFunc(_ *tls.Config, ca []*caHolder) func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
+	const maxIssuedCertCache = 1024
+	var access sync.Mutex
+	lruList := list.New()
+	byDomain := make(map[string]*list.Element)
 
 	return func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
-		domain := hello.ServerName
-		certExpired := false
+		domain := strings.ToLower(hello.ServerName)
 
-		access.RLock()
-		certificate, found := c.NameToCertificate[domain]
-		access.RUnlock()
-
-		if found {
-			if !isCertificateExpired(certificate) {
-				return certificate, nil
+		access.Lock()
+		if elem, found := byDomain[domain]; found {
+			entry := elem.Value.(*issuedCertEntry)
+			if !isCertificateExpired(entry.cert) {
+				lruList.MoveToFront(elem)
+				access.Unlock()
+				return entry.cert, nil
 			}
-			certExpired = true
-		}
-
-		if certExpired {
-			newCerts := make([]tls.Certificate, 0, len(c.Certificates))
-
-			access.Lock()
-			for _, certificate := range c.Certificates {
-				if !isCertificateExpired(&certificate) {
-					newCerts = append(newCerts, certificate)
-				} else if certificate.Leaf != nil {
-					expTime := certificate.Leaf.NotAfter.Format(time.RFC3339)
-					errors.LogInfo(context.Background(), "old certificate for ", domain, " (expire on ", expTime, ") discarded")
-				}
+			lruList.Remove(elem)
+			delete(byDomain, domain)
+			if entry.cert.Leaf != nil {
+				expTime := entry.cert.Leaf.NotAfter.Format(time.RFC3339)
+				errors.LogInfo(context.Background(), "old certificate for ", domain, " (expire on ", expTime, ") discarded")
 			}
-
-			c.Certificates = newCerts
-			access.Unlock()
 		}
+		access.Unlock()
 
 		var issuedCertificate *tls.Certificate
-
-		// Create a new certificate from existing CA if possible
-		for _, rawCert := range ca {
-			if rawCert.Usage == Certificate_AUTHORITY_ISSUE {
-				newCert, err := issueCertificate(rawCert, domain)
-				if err != nil {
-					errors.LogInfoInner(context.Background(), err, "failed to issue new certificate for ", domain)
-					continue
-				}
-				parsed, err := x509.ParseCertificate(newCert.Certificate[0])
-				if err == nil {
-					newCert.Leaf = parsed
-					expTime := parsed.NotAfter.Format(time.RFC3339)
-					errors.LogInfo(context.Background(), "new certificate for ", domain, " (expire on ", expTime, ") issued")
-				} else {
-					errors.LogInfoInner(context.Background(), err, "failed to parse new certificate for ", domain)
-				}
-
-				access.Lock()
-				c.Certificates = append(c.Certificates, *newCert)
-				issuedCertificate = &c.Certificates[len(c.Certificates)-1]
-				access.Unlock()
-				break
+		for _, holder := range ca {
+			newCert, err := issueCertificateFromHolder(holder, domain)
+			if err != nil {
+				errors.LogInfoInner(context.Background(), err, "failed to issue new certificate for ", domain)
+				continue
 			}
+			parsed, err := x509.ParseCertificate(newCert.Certificate[0])
+			if err == nil {
+				newCert.Leaf = parsed
+				expTime := parsed.NotAfter.Format(time.RFC3339)
+				errors.LogInfo(context.Background(), "new certificate for ", domain, " (expire on ", expTime, ") issued")
+			} else {
+				errors.LogInfoInner(context.Background(), err, "failed to parse new certificate for ", domain)
+			}
+			issuedCertificate = newCert
+			break
 		}
 
 		if issuedCertificate == nil {
@@ -302,7 +364,27 @@ func getGetCertificateFunc(c *tls.Config, ca []*Certificate) func(hello *tls.Cli
 		}
 
 		access.Lock()
-		c.BuildNameToCertificate()
+		if existing, ok := byDomain[domain]; ok {
+			existingEntry := existing.Value.(*issuedCertEntry)
+			if !isCertificateExpired(existingEntry.cert) {
+				lruList.MoveToFront(existing)
+				issuedCertificate = existingEntry.cert
+				access.Unlock()
+				return issuedCertificate, nil
+			}
+			lruList.Remove(existing)
+			delete(byDomain, domain)
+		}
+		for lruList.Len() >= maxIssuedCertCache {
+			oldest := lruList.Back()
+			if oldest == nil {
+				break
+			}
+			lruList.Remove(oldest)
+			delete(byDomain, oldest.Value.(*issuedCertEntry).domain)
+		}
+		elem := lruList.PushFront(&issuedCertEntry{domain: domain, cert: issuedCertificate})
+		byDomain[domain] = elem
 		access.Unlock()
 
 		return issuedCertificate, nil
@@ -546,6 +628,8 @@ func (c *Config) GetTLSConfig(opts ...Option) *tls.Config {
 			errors.LogError(context.Background(), err)
 		}
 	}
+
+	installKTLSKeyCaptureHook(config)
 
 	return config
 }

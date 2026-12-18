@@ -275,7 +275,7 @@ func TestRecordCapConn_InvalidHeaderAutoDisablesWithoutDroppingBytes(t *testing.
 			cli, srv := mustLoopbackTCPPair(t)
 			capConn := newRecordCapConn(srv)
 			var autoCalls atomic.Int32
-			capConn.onAutoDisable = func() { autoCalls.Add(1) }
+			capConn.SetOnAutoDisable(func() { autoCalls.Add(1) })
 			capConn.EnableCap()
 
 			if _, err := cli.Write(tc.data); err != nil {
@@ -305,10 +305,10 @@ func TestRecordCapConn_MaxCappedRecordsAutoDisablesAndClearsCapture(t *testing.T
 	capConn := newRecordCapConn(srv)
 	var autoCalls atomic.Int32
 	kc := tls.NewKeyCapture(capConn.EnableCap)
-	capConn.onAutoDisable = func() {
+	capConn.SetOnAutoDisable(func() {
 		autoCalls.Add(1)
 		kc.Clear()
-	}
+	})
 
 	if _, err := kc.Write([]byte("CLIENT_TRAFFIC_SECRET_0 deadbeef aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n")); err != nil {
 		t.Fatalf("kc.Write client secret: %v", err)
@@ -1357,8 +1357,8 @@ func TestRealityServer_UnauthenticatedProbeMirrorConnPassthroughAndIdleCap(t *te
 			if serr := <-srvErrCh; serr == nil {
 				t.Fatal("expected reality.Server to return error for unauthenticated probe")
 			}
-			if capConn.IsCapped() || capConn.state.Load() != capStateIdle {
-				t.Fatalf("unauthenticated probe must keep recordCapConn idle (state=%d)", capConn.state.Load())
+			if capConn.IsCapped() || capConn.State() != capStateIdle {
+				t.Fatalf("unauthenticated probe must keep recordCapConn idle (state=%d)", capConn.State())
 			}
 			if secretCallbackCalls.Load() != 0 {
 				t.Fatalf("SERVER_TRAFFIC_SECRET_0 callback must never fire on probe (calls=%d)", secretCallbackCalls.Load())

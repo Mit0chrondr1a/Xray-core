@@ -83,10 +83,37 @@ func OverrideKTLSSupportedForTest(fn func() bool) func() {
 	}
 }
 
-var _ buf.Writer = (*Conn)(nil)
+var (
+	_ buf.Writer = (*Conn)(nil)
+	_ buf.Reader = (*Conn)(nil)
+)
 
 func (c *Conn) WriteMultiBuffer(mb buf.MultiBuffer) error {
+	if c == nil {
+		buf.ReleaseMulti(mb)
+		return gonet.ErrClosed
+	}
+	if st := c.ktls.Load(); st != nil && st.Enabled {
+		return st.WriteMultiBuffer(mb)
+	}
 	return tls.WriteCoalesced(c, mb)
+}
+
+func (c *Conn) ReadMultiBuffer() (buf.MultiBuffer, error) {
+	if c == nil {
+		return nil, gonet.ErrClosed
+	}
+	if st := c.ktls.Load(); st != nil && st.Enabled {
+		return st.ReadMultiBuffer()
+	}
+	if c.Conn == nil {
+		return nil, gonet.ErrClosed
+	}
+	b, err := buf.ReadBuffer(c.Conn)
+	if b == nil {
+		return nil, err
+	}
+	return buf.MultiBuffer{b}, err
 }
 
 // Read overrides reality.Conn.Read to route through kernel TLS RX once promoted.
@@ -414,7 +441,7 @@ func Server(c net.Conn, config *reality.Config) (net.Conn, error) {
 	if runtime.GOOS == "linux" && config != nil && !tls.KTLSDisabled() && isKTLSSupported() {
 		if capConn := newRecordCapConn(c); capConn != nil {
 			capture := tls.NewKeyCapture(capConn.EnableCap)
-			capConn.onAutoDisable = capture.Clear
+			capConn.SetOnAutoDisable(capture.Clear)
 			cloned := config.Clone()
 			cloned.KeyLogWriter = capture.WrapKeyLogWriter(cloned.KeyLogWriter)
 			realityConn, err := reality.Server(context.Background(), capConn, cloned)

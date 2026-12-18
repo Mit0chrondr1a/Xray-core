@@ -6,6 +6,7 @@ import (
 	"crypto/tls"
 	"math/big"
 	gonet "net"
+	"runtime"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -28,6 +29,7 @@ type Interface interface {
 
 var (
 	_ buf.Writer = (*Conn)(nil)
+	_ buf.Reader = (*Conn)(nil)
 	_ Interface  = (*Conn)(nil)
 )
 
@@ -40,6 +42,7 @@ type Conn struct {
 	writeClosed         atomic.Bool
 	isClient            bool
 	capture             *KeyCapture
+	recordCap           *RecordCapConn
 	suppressCloseNotify atomic.Bool
 }
 
@@ -124,10 +127,13 @@ func (c *Conn) SuppressCloseNotify() {
 	c.suppressCloseNotify.Store(true)
 }
 
-// ClearKeyCapture zeroes and releases any captured handshake traffic secrets.
+// ClearKeyCapture disarms record-boundary read capping and zeroes and releases any captured handshake traffic secrets.
 func (c *Conn) ClearKeyCapture() {
 	if c == nil {
 		return
+	}
+	if c.recordCap != nil {
+		c.recordCap.DisableCap()
 	}
 	c.capture.Clear()
 }
@@ -140,7 +146,7 @@ func (c *Conn) Close() error {
 		return nil
 	}
 	c.closed.Store(true)
-	c.capture.Clear()
+	c.ClearKeyCapture()
 	if st := c.ktls.Load(); st != nil && st.Enabled {
 		return st.Close(c.suppressCloseNotify.Load())
 	}
@@ -206,7 +212,31 @@ func (c *Conn) KTLSKeyUpdateHandler() *KTLSKeyUpdateHandler {
 }
 
 func (c *Conn) WriteMultiBuffer(mb buf.MultiBuffer) error {
+	if c == nil {
+		buf.ReleaseMulti(mb)
+		return gonet.ErrClosed
+	}
+	if st := c.ktls.Load(); st != nil && st.Enabled {
+		return st.WriteMultiBuffer(mb)
+	}
 	return WriteCoalesced(c, mb)
+}
+
+func (c *Conn) ReadMultiBuffer() (buf.MultiBuffer, error) {
+	if c == nil {
+		return nil, gonet.ErrClosed
+	}
+	if st := c.ktls.Load(); st != nil && st.Enabled {
+		return st.ReadMultiBuffer()
+	}
+	if c.Conn == nil {
+		return nil, gonet.ErrClosed
+	}
+	b, err := buf.ReadBuffer(c.Conn)
+	if b == nil {
+		return nil, err
+	}
+	return buf.MultiBuffer{b}, err
 }
 
 func (c *Conn) HandshakeContextServerName(ctx context.Context) string {
@@ -228,28 +258,25 @@ func (c *Conn) promoteKTLS() (*KTLSState, error) {
 func (c *Conn) promoteKTLSWith(enableFn func(*Conn) (*KTLSState, error)) (*KTLSState, error) {
 	c.promoteMu.Lock()
 	defer c.promoteMu.Unlock()
+	defer c.ClearKeyCapture()
 
 	if st := c.ktls.Load(); st != nil && st.Enabled {
 		return st, nil
 	}
 	if c.closed.Load() {
-		c.capture.Clear()
 		return nil, gonet.ErrClosed
 	}
 	if c.writeClosed.Load() {
-		c.capture.Clear()
 		return nil, nil
 	}
 
 	c.promoting.Store(true)
 	if c.closed.Load() {
 		c.promoting.Store(false)
-		c.capture.Clear()
 		return nil, gonet.ErrClosed
 	}
 	if c.writeClosed.Load() {
 		c.promoting.Store(false)
-		c.capture.Clear()
 		return nil, nil
 	}
 
@@ -280,7 +307,7 @@ func (c *Conn) promoteKTLSWith(enableFn func(*Conn) (*KTLSState, error)) (*KTLSS
 // a post-TLS_RX failure returns an error wrapping ErrKTLSPromotionFatal and closes the socket.
 func (c *Conn) HandshakeAndEnableKTLS(ctx context.Context) error {
 	if err := c.HandshakeContext(ctx); err != nil {
-		c.capture.Clear()
+		c.ClearKeyCapture()
 		return err
 	}
 	state, err := c.promoteKTLS()
@@ -348,13 +375,26 @@ func Client(c net.Conn, config *tls.Config) net.Conn {
 func Server(c net.Conn, config *tls.Config) net.Conn {
 	tlsConfig := config
 	var capture *KeyCapture
-	if config != nil && !KTLSDisabled() && KTLSSupportedCached() {
-		if _, ok := unwrapRawTCPConn(c); ok {
+	var capConn *RecordCapConn
+	if runtime.GOOS == "linux" && config != nil && !KTLSDisabled() && KTLSSupportedCached() {
+		if rc := NewRecordCapConn(c); rc != nil {
+			capConn = rc
+			capture = NewKeyCapture(capConn.EnableCap)
+			capConn.SetOnAutoDisable(capture.Clear)
+			if isKTLSKeyCaptureHooked(config) {
+				capConn.SetCapture(capture)
+			} else {
+				cloned := config.Clone()
+				cloned.KeyLogWriter = capture.WrapKeyLogWriter(cloned.KeyLogWriter)
+				tlsConfig = cloned
+			}
+			c = capConn
+		} else if _, ok := unwrapRawTCPConn(c); ok {
 			tlsConfig, capture = setupKeyCapture(config)
 		}
 	}
 	tlsConn := tls.Server(c, tlsConfig)
-	return &Conn{Conn: tlsConn, isClient: false, capture: capture}
+	return &Conn{Conn: tlsConn, isClient: false, capture: capture, recordCap: capConn}
 }
 
 type UConn struct {

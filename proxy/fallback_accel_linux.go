@@ -237,7 +237,7 @@ func tryCopyFallbackResponseKTLSSplice(ctx context.Context, backendConn, clientC
 		return false, nil
 	}
 	inbound := session.InboundFromContext(ctx)
-	if inbound == nil || inbound.CanSpliceCopy == 3 {
+	if inbound == nil || session.LoadCanSpliceCopy(&inbound.CanSpliceCopy) == 3 {
 		return false, nil
 	}
 	if backendConn == nil || clientConn == nil || writer == nil {
@@ -273,6 +273,31 @@ func tryCopyFallbackResponseKTLSSplice(ctx context.Context, backendConn, clientC
 	chunkMax := fallbackSpliceChunkMax
 	var totalWritten int64
 
+	lr := io.LimitedReader{R: src}
+	spliceStep := func(tc *gonet.TCPConn) (int64, error) {
+		return tc.ReadFrom(&lr)
+	}
+
+	var dstPollOpErr error
+	var dstPollFDs [1]unix.PollFd
+	dstPollCallback := func(fd uintptr) bool {
+		dstPollFDs[0] = unix.PollFd{
+			Fd:     int32(fd),
+			Events: unix.POLLOUT | unix.POLLERR | unix.POLLHUP | unix.POLLNVAL,
+		}
+		for {
+			n, err := unix.Poll(dstPollFDs[:], 0)
+			if goerrors.Is(err, unix.EINTR) {
+				continue
+			}
+			if err != nil {
+				dstPollOpErr = err
+				return true
+			}
+			return n > 0 && dstPollFDs[0].Revents != 0
+		}
+	}
+
 	for {
 		if err := ctx.Err(); err != nil {
 			return true, err
@@ -300,8 +325,11 @@ func tryCopyFallbackResponseKTLSSplice(ctx context.Context, backendConn, clientC
 			return true, err
 		}
 		if dstRaw != nil {
-			if err := waitOuterWritableRaw(dstRaw); err != nil {
-				return true, err
+			dstPollOpErr = nil
+			if rawErr := dstRaw.Write(dstPollCallback); dstPollOpErr != nil {
+				return true, dstPollOpErr
+			} else if rawErr != nil {
+				return true, rawErr
 			}
 			if err := ctx.Err(); err != nil {
 				return true, err
@@ -314,10 +342,9 @@ func tryCopyFallbackResponseKTLSSplice(ctx context.Context, backendConn, clientC
 		}
 
 		budget := min(int64(avail), chunkMax)
+		lr.N = budget
 		start := time.Now()
-		n, werr := locker.WithTXLock(func(tc *gonet.TCPConn) (int64, error) {
-			return tc.ReadFrom(&io.LimitedReader{R: src, N: budget})
-		})
+		n, werr := locker.WithTXLock(spliceStep)
 		elapsed := time.Since(start)
 		if n > 0 {
 			totalWritten += n

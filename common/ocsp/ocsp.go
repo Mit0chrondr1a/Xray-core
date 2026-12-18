@@ -2,8 +2,8 @@ package ocsp
 
 import (
 	"bytes"
+	"context"
 	"crypto/x509"
-	"encoding/pem"
 	"io"
 	"net/http"
 	"os"
@@ -59,88 +59,86 @@ func GetOCSPStapling(cert [][]byte, path string) ([]byte, error) {
 }
 
 func GetOCSPForCert(cert [][]byte) ([]byte, error) {
-	bundle := new(bytes.Buffer)
-	for _, derBytes := range cert {
-		err := pem.Encode(bundle, &pem.Block{Type: "CERTIFICATE", Bytes: derBytes})
-		if err != nil {
-			return nil, err
-		}
-	}
-	pemBundle := bundle.Bytes()
+	return GetOCSPForCertContext(context.Background(), cert)
+}
 
-	certificates, err := parsePEMBundle(pemBundle)
-	if err != nil {
-		return nil, err
+func GetOCSPForCertContext(ctx context.Context, cert [][]byte) ([]byte, error) {
+	if len(cert) == 0 {
+		return nil, errors.New("empty certificate chain")
 	}
-	issuedCert := certificates[0]
+	issuedCert, err := x509.ParseCertificate(cert[0])
+	if err != nil {
+		return nil, errors.New("failed to parse leaf certificate").Base(err)
+	}
 	if len(issuedCert.OCSPServer) == 0 {
 		return nil, errors.New("no OCSP server specified in cert")
 	}
-	if len(certificates) == 1 {
+
+	var issuerCert *x509.Certificate
+	if len(cert) > 1 {
+		issuerCert, err = x509.ParseCertificate(cert[1])
+		if err != nil {
+			return nil, errors.New("failed to parse issuer certificate").Base(err)
+		}
+	} else {
 		if len(issuedCert.IssuingCertificateURL) == 0 {
 			return nil, errors.New("no issuing certificate URL")
 		}
-		resp, errC := ocspHTTPClient.Get(issuedCert.IssuingCertificateURL[0])
+		req, errC := http.NewRequestWithContext(ctx, http.MethodGet, issuedCert.IssuingCertificateURL[0], nil)
 		if errC != nil {
-			return nil, errors.New("no issuing certificate URL")
+			return nil, errors.New("failed to create issuer cert request").Base(errC)
+		}
+		resp, errC := ocspHTTPClient.Do(req)
+		if errC != nil {
+			return nil, errors.New("failed to fetch issuer certificate").Base(errC)
 		}
 		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			return nil, errors.New("issuer certificate server returned status ", resp.StatusCode)
+		}
 
 		issuerBytes, errC := io.ReadAll(io.LimitReader(resp.Body, 1<<20)) // 1MB cap
 		if errC != nil {
 			return nil, errors.New(errC)
 		}
 
-		issuerCert, errC := x509.ParseCertificate(issuerBytes)
+		issuerCert, errC = x509.ParseCertificate(issuerBytes)
 		if errC != nil {
 			return nil, errors.New(errC)
 		}
-
-		certificates = append(certificates, issuerCert)
 	}
-	issuerCert := certificates[1]
 
 	ocspReq, err := ocsp.CreateRequest(issuedCert, issuerCert, nil)
 	if err != nil {
 		return nil, err
 	}
-	reader := bytes.NewReader(ocspReq)
-	req, err := ocspHTTPClient.Post(issuedCert.OCSPServer[0], "application/ocsp-request", reader)
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, issuedCert.OCSPServer[0], bytes.NewReader(ocspReq))
 	if err != nil {
 		return nil, errors.New(err)
 	}
-	defer req.Body.Close()
-	ocspResBytes, err := io.ReadAll(io.LimitReader(req.Body, 1<<20)) // 1MB cap
+	httpReq.Header.Set("Content-Type", "application/ocsp-request")
+	resp, err := ocspHTTPClient.Do(httpReq)
 	if err != nil {
 		return nil, errors.New(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, errors.New("ocsp server returned status ", resp.StatusCode)
+	}
+	ocspResBytes, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20)) // 1MB cap
+	if err != nil {
+		return nil, errors.New(err)
+	}
+
+	parsed, err := ocsp.ParseResponseForCert(ocspResBytes, issuedCert, issuerCert)
+	if err != nil {
+		return nil, errors.New("invalid OCSP response").Base(err)
+	}
+	if parsed.Status != ocsp.Good {
+		return nil, errors.New("OCSP certificate status not good: ", parsed.Status)
+	}
+	if !parsed.NextUpdate.IsZero() && parsed.NextUpdate.Before(time.Now()) {
+		return nil, errors.New("OCSP response already expired")
 	}
 	return ocspResBytes, nil
-}
-
-// parsePEMBundle parses a certificate bundle from top to bottom and returns
-// a slice of x509 certificates. This function will error if no certificates are found.
-func parsePEMBundle(bundle []byte) ([]*x509.Certificate, error) {
-	var certificates []*x509.Certificate
-	var certDERBlock *pem.Block
-
-	for {
-		certDERBlock, bundle = pem.Decode(bundle)
-		if certDERBlock == nil {
-			break
-		}
-
-		if certDERBlock.Type == "CERTIFICATE" {
-			cert, err := x509.ParseCertificate(certDERBlock.Bytes)
-			if err != nil {
-				return nil, err
-			}
-			certificates = append(certificates, cert)
-		}
-	}
-
-	if len(certificates) == 0 {
-		return nil, errors.New("no certificates were found while parsing the bundle")
-	}
-
-	return certificates, nil
 }

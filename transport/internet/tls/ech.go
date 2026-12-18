@@ -93,7 +93,8 @@ func ApplyECH(c *Config, config *tls.Config) error {
 type ECHConfigCache struct {
 	configRecord atomic.Pointer[echConfigRecord]
 	// updateLock is not for preventing concurrent read/write, but for preventing concurrent update
-	UpdateLock sync.Mutex
+	UpdateLock  sync.Mutex
+	lastFailure atomic.Int64
 }
 
 type echConfigRecord struct {
@@ -110,7 +111,13 @@ var (
 // sockopt can be nil if not specified.
 // if for clientForECHDOH, domain can be empty.
 func ECHCacheKey(server, domain string, sockopt *internet.SocketConfig) string {
-	return server + "|" + domain + "|" + fmt.Sprintf("%p", sockopt)
+	if sockopt == nil {
+		return server + "|" + domain + "|"
+	}
+	return fmt.Sprintf("%s|%s|%d|%s|%d|%d|%d|%v|%s|%s",
+		server, domain, sockopt.Mark, sockopt.Interface, sockopt.Tproxy,
+		sockopt.Tfo, sockopt.TcpKeepAliveInterval, sockopt.V6Only,
+		sockopt.DialerProxy, sockopt.DomainStrategy)
 }
 
 // Update updates the ECH config for given domain and server.
@@ -165,10 +172,21 @@ func QueryRecord(domain string, server string, sockopt *internet.SocketConfig) (
 	} else {
 		// If someone already acquired the lock, it means it is updating, do not start another update goroutine
 		if echConfigCache.UpdateLock.TryLock() {
-			go func() {
-				defer echConfigCache.UpdateLock.Unlock()
-				echConfigCache.Update(domain, server, true, sockopt)
-			}()
+			nowNano := time.Now().UnixNano()
+			lastFail := echConfigCache.lastFailure.Load()
+			if lastFail == 0 || nowNano-lastFail >= int64(30*time.Second) {
+				go func() {
+					defer echConfigCache.UpdateLock.Unlock()
+					if _, uerr := echConfigCache.Update(domain, server, true, sockopt); uerr != nil {
+						echConfigCache.lastFailure.Store(time.Now().UnixNano())
+						errors.LogDebugInner(context.Background(), uerr, "background ECH config refresh failed for ", domain)
+					} else {
+						echConfigCache.lastFailure.Store(0)
+					}
+				}()
+			} else {
+				echConfigCache.UpdateLock.Unlock()
+			}
 		}
 		return configRecord.config, nil
 	}
@@ -223,10 +241,12 @@ func dnsQuery(server string, domain string, sockopt *internet.SocketConfig) ([]b
 					}
 
 					if !h2c {
-						conn = utls.UClient(conn, &utls.Config{ServerName: host}, utls.HelloChrome_Auto)
-						if err := conn.(*utls.UConn).HandshakeContext(ctx); err != nil {
+						uconn := utls.UClient(conn, &utls.Config{ServerName: host}, utls.HelloChrome_Auto)
+						if err := uconn.HandshakeContext(ctx); err != nil {
+							_ = conn.Close()
 							return nil, err
 						}
+						conn = uconn
 					}
 					return conn, nil
 				},
@@ -288,23 +308,34 @@ func dnsQuery(server string, domain string, sockopt *internet.SocketConfig) ([]b
 				errors.LogDebug(context.Background(), "Failed to close connection: ", err)
 			}
 		}()
+		m.SetEdns0(4096, false)
 		msg, err := m.Pack()
 		if err != nil {
 			return nil, 0, err
 		}
-		conn.Write(msg)
-		udpResponse := make([]byte, 512)
-		conn.SetReadDeadline(time.Now().Add(5 * time.Second))
-		_, err = conn.Read(udpResponse)
+		if _, err := conn.Write(msg); err != nil {
+			return nil, 0, err
+		}
+		udpResponse := make([]byte, 4096)
+		_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+		n, err := conn.Read(udpResponse)
 		if err != nil {
 			return nil, 0, err
 		}
-		dnsResolve = udpResponse
+		dnsResolve = udpResponse[:n]
 	}
 	respMsg := new(dns.Msg)
 	err := respMsg.Unpack(dnsResolve)
 	if err != nil {
 		return nil, 0, errors.New("failed to unpack dns response for ECH: ", err)
+	}
+	if strings.HasPrefix(server, "udp://") {
+		if respMsg.Id != m.Id {
+			return nil, 0, errors.New("ECH DNS response ID mismatch")
+		}
+		if respMsg.Truncated {
+			return nil, 0, errors.New("ECH DNS UDP response truncated")
+		}
 	}
 	if len(respMsg.Answer) > 0 {
 		for _, answer := range respMsg.Answer {

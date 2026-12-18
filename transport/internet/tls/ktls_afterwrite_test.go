@@ -483,8 +483,8 @@ func TestKTLSStateWithTXLock_PartialWriteWithErrorDoesNotRotate(t *testing.T) {
 	if got := h.writeRecords.Load(); got != keyUpdateThreshold {
 		t.Fatalf("writeRecords = %d, want %d", got, keyUpdateThreshold)
 	}
-	if h.txReconcileOps != 1 || h.txReconcileBytes != maxRecordPayload {
-		t.Fatalf("reconcile counters = (%d, %d), want (1, %d)", h.txReconcileOps, h.txReconcileBytes, maxRecordPayload)
+	if h.txUnreconciledBytes != maxRecordPayload {
+		t.Fatalf("txUnreconciledBytes = %d, want %d", h.txUnreconciledBytes, maxRecordPayload)
 	}
 	if h.txBroken.Load() || closes.Load() != 0 {
 		t.Fatalf("unexpected txBroken=%v closes=%d", h.txBroken.Load(), closes.Load())
@@ -722,7 +722,7 @@ func TestReadKTLSTXRecSeq_AllSuitesAndZeroing(t *testing.T) {
 }
 
 func TestKTLSStateAfterWrite_ReconcilesKernelTXRecSeq(t *testing.T) {
-	t.Run("high_kernel_rec_seq_on_byte_cadence_triggers_rotation", func(t *testing.T) {
+	t.Run("high_kernel_rec_seq_on_byte_bound_triggers_rotation", func(t *testing.T) {
 		st, _, h, _ := newTestKTLSState(t)
 
 		var queries, rotations atomic.Int32
@@ -747,12 +747,22 @@ func TestKTLSStateAfterWrite_ReconcilesKernelTXRecSeq(t *testing.T) {
 			return nil
 		}
 
-		// Splice 1 MiB in a single WithTXLock call -> estimated 64 records,
-		// but byte cadence triggers reconciliation against kernel rec_seq >= threshold.
+		// Small write under keyUpdateThreshold bytes must not query getsockopt.
+		if _, err := st.WithTXLock(func(*net.TCPConn) (int64, error) {
+			return 64 * 1024, nil
+		}); err != nil {
+			t.Fatalf("small WithTXLock: %v", err)
+		}
+		if queries.Load() != 0 {
+			t.Fatalf("expected 0 queries before byte bound, got %d", queries.Load())
+		}
+
+		// Writing remaining >= keyUpdateThreshold - total bytes triggers reconciliation against kernel rec_seq >= threshold.
+		needBytes := int64(keyUpdateThreshold) - int64(h.writeRecords.Load())
 		n, err := st.WithTXLock(func(*net.TCPConn) (int64, error) {
-			return txRecSeqReconcileBytes, nil
+			return needBytes, nil
 		})
-		if err != nil || n != txRecSeqReconcileBytes {
+		if err != nil || n != needBytes {
 			t.Fatalf("WithTXLock = (%d, %v)", n, err)
 		}
 		if queries.Load() != 1 || rotations.Load() != 1 {
@@ -761,14 +771,13 @@ func TestKTLSStateAfterWrite_ReconcilesKernelTXRecSeq(t *testing.T) {
 		if got := h.writeRecords.Load(); got != 0 {
 			t.Fatalf("writeRecords after rotation = %d, want 0", got)
 		}
-		if h.txReconcileOps != 0 || h.txReconcileBytes != 0 {
-			t.Fatalf("reconcile counters not reset: ops=%d bytes=%d", h.txReconcileOps, h.txReconcileBytes)
+		if h.txUnreconciledBytes != 0 {
+			t.Fatalf("txUnreconciledBytes not reset: %d", h.txUnreconciledBytes)
 		}
 	})
 
-	t.Run("ops_cadence_fallback_on_error_and_monotonicity", func(t *testing.T) {
-		st, peer, h, _ := newTestKTLSState(t)
-		go io.Copy(io.Discard, peer)
+	t.Run("byte_bound_fallback_on_error_and_monotonicity", func(t *testing.T) {
+		st, _, h, _ := newTestKTLSState(t)
 
 		var queryCount atomic.Int32
 		h.getTXRecSeqFn = func() (uint64, error) {
@@ -783,34 +792,33 @@ func TestKTLSStateAfterWrite_ReconcilesKernelTXRecSeq(t *testing.T) {
 			}
 		}
 
-		// Trigger 1st ops cadence (error fallback)
-		for range txRecSeqReconcileOps {
-			if _, err := st.Write([]byte("x")); err != nil {
-				t.Fatalf("Write: %v", err)
-			}
+		// 1st bound crossing: ENOPROTOOPT keeps local record estimate.
+		need := int64(keyUpdateThreshold)
+		if _, err := st.WithTXLock(func(*net.TCPConn) (int64, error) { return need, nil }); err != nil {
+			t.Fatalf("1st WithTXLock: %v", err)
 		}
-		if queryCount.Load() != 1 || h.writeRecords.Load() != txRecSeqReconcileOps {
-			t.Fatalf("after 1st cadence: queries=%d records=%d", queryCount.Load(), h.writeRecords.Load())
-		}
-
-		// Trigger 2nd ops cadence (smaller kernel seq must not move writeRecords backward)
-		for range txRecSeqReconcileOps {
-			if _, err := st.Write([]byte("x")); err != nil {
-				t.Fatalf("Write: %v", err)
-			}
-		}
-		if queryCount.Load() != 2 || h.writeRecords.Load() != 2*txRecSeqReconcileOps {
-			t.Fatalf("after 2nd cadence: queries=%d records=%d", queryCount.Load(), h.writeRecords.Load())
+		want1 := uint64(need-1)/maxRecordPayload + 1
+		if queryCount.Load() != 1 || h.writeRecords.Load() != want1 {
+			t.Fatalf("after 1st bound: queries=%d records=%d (want %d)", queryCount.Load(), h.writeRecords.Load(), want1)
 		}
 
-		// Trigger 3rd ops cadence (larger kernel seq updates writeRecords)
-		for range txRecSeqReconcileOps {
-			if _, err := st.Write([]byte("x")); err != nil {
-				t.Fatalf("Write: %v", err)
-			}
+		// 2nd bound crossing: smaller kernel seq must not move writeRecords backward.
+		need2 := int64(keyUpdateThreshold - want1)
+		if _, err := st.WithTXLock(func(*net.TCPConn) (int64, error) { return need2, nil }); err != nil {
+			t.Fatalf("2nd WithTXLock: %v", err)
+		}
+		want2 := want1 + uint64(need2-1)/maxRecordPayload + 1
+		if queryCount.Load() != 2 || h.writeRecords.Load() != want2 {
+			t.Fatalf("after 2nd bound: queries=%d records=%d (want %d)", queryCount.Load(), h.writeRecords.Load(), want2)
+		}
+
+		// 3rd bound crossing: larger kernel seq updates writeRecords.
+		need3 := int64(keyUpdateThreshold - want2)
+		if _, err := st.WithTXLock(func(*net.TCPConn) (int64, error) { return need3, nil }); err != nil {
+			t.Fatalf("3rd WithTXLock: %v", err)
 		}
 		if queryCount.Load() != 3 || h.writeRecords.Load() != 5000 {
-			t.Fatalf("after 3rd cadence: queries=%d records=%d, want 3 and 5000", queryCount.Load(), h.writeRecords.Load())
+			t.Fatalf("after 3rd bound: queries=%d records=%d, want 3 and 5000", queryCount.Load(), h.writeRecords.Load())
 		}
 	})
 }

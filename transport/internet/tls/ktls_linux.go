@@ -32,6 +32,7 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/xtls/xray-core/common/buf"
 	xerrors "github.com/xtls/xray-core/common/errors"
 	"golang.org/x/sys/unix"
 )
@@ -46,11 +47,6 @@ const (
 	TLS_CIPHER_AES_GCM_128       = 51
 	TLS_CIPHER_AES_GCM_256       = 52
 	TLS_CIPHER_CHACHA20_POLY1305 = 54
-
-	// Periodic kernel TX rec_seq reconciliation thresholds (under txMu) so
-	// poll.Splice without SPLICE_F_MORE cannot drift past AEAD record limits.
-	txRecSeqReconcileOps   = 64
-	txRecSeqReconcileBytes = 1 << 20 // 1 MiB
 )
 
 // cryptoInfoAESGCM128 corresponds to struct tls_crypto_info + tls12_crypto_info_aes_gcm_128.
@@ -699,6 +695,10 @@ func (s *KTLSState) readWith(b []byte, readConn func([]byte) (int, error)) (int,
 			}
 			continue
 		}
+		if errors.Is(err, unix.EBADMSG) || errors.Is(err, unix.EMSGSIZE) {
+			h.clearHandBuf()
+			h.failClosed()
+		}
 		return n, err
 	}
 
@@ -730,18 +730,18 @@ func (h *KTLSKeyUpdateHandler) getTXRecSeq() (uint64, error) {
 }
 
 func (h *KTLSKeyUpdateHandler) recordPartialWriteLocked(n int64) uint64 {
+	if n <= 0 {
+		return h.writeRecords.Load()
+	}
 	records := uint64(n-1)/maxRecordPayload + 1
 	total := h.writeRecords.Add(records)
-	h.txReconcileOps++
-	h.txReconcileBytes += n
+	h.txUnreconciledBytes += uint64(n)
 	return total
 }
 
 func (h *KTLSKeyUpdateHandler) reconcileTXRecSeqLocked(total uint64) uint64 {
-	if total < keyUpdateThreshold &&
-		(h.txReconcileOps >= txRecSeqReconcileOps || h.txReconcileBytes >= txRecSeqReconcileBytes) {
-		h.txReconcileOps = 0
-		h.txReconcileBytes = 0
+	if total < keyUpdateThreshold && h.txUnreconciledBytes >= keyUpdateThreshold-total {
+		h.txUnreconciledBytes = 0
 		if kernelSeq, qerr := h.getTXRecSeq(); qerr == nil && kernelSeq > total {
 			h.writeRecords.Store(kernelSeq)
 			total = kernelSeq
@@ -753,6 +753,7 @@ func (h *KTLSKeyUpdateHandler) reconcileTXRecSeqLocked(total uint64) uint64 {
 func (s *KTLSState) rotateTXForThresholdLocked(total uint64) error {
 	h := s.keyUpdateHandler
 	h.writeRecords.Store(0)
+	h.txUnreconciledBytes = 0
 	wireSent, rerr := h.rotateTXLocked()
 	if rerr == nil {
 		return nil
@@ -766,12 +767,9 @@ func (s *KTLSState) rotateTXForThresholdLocked(total uint64) error {
 	}
 	h.writeRecords.Add(total)
 	if h.rotationFailures.Add(1) >= maxRotationFailures {
-		h.txBroken.Store(true)
-		h.txKeyUpdatePending.Store(false)
+		h.failClosed()
 		xerrors.LogError(context.Background(), "ktls: TX key rotation failed ", maxRotationFailures, " times, closing connection: ", rerr)
-		if h.closeConn != nil {
-			h.closeSocketOnce()
-		} else if s.tcpConn != nil {
+		if h.closeConn == nil && s.tcpConn != nil {
 			if cerr := s.tcpConn.Close(); cerr != nil {
 				xerrors.LogWarning(context.Background(), "ktls: failed to close connection after key exhaustion: ", cerr)
 			}
@@ -846,6 +844,302 @@ func (s *KTLSState) Write(b []byte) (int, error) {
 		h.recordPartialWriteLocked(int64(n))
 	}
 	return n, err
+}
+
+// WriteMultiBuffer writes mb to the kTLS socket using writev(2) under a single
+// txMu acquisition, avoiding intermediate 16 KiB scratch coalescing copies.
+func (s *KTLSState) WriteMultiBuffer(mb buf.MultiBuffer) error {
+	defer buf.ReleaseMulti(mb)
+
+	var nonEmpty int
+	var single *buf.Buffer
+	for _, b := range mb {
+		if b == nil || b.IsEmpty() {
+			continue
+		}
+		nonEmpty++
+		single = b
+	}
+	if nonEmpty == 0 {
+		return nil
+	}
+	if nonEmpty == 1 {
+		return buf.WriteAllBytes(s, single.Bytes(), nil)
+	}
+	if s == nil || s.tcpConn == nil || s.keyUpdateHandler == nil {
+		return net.ErrClosed
+	}
+
+	h := s.keyUpdateHandler
+	h.txMu.Lock()
+	defer h.txMu.Unlock()
+
+	if h.closed.Load() || h.txBroken.Load() || h.txHalfClosed.Load() {
+		return net.ErrClosed
+	}
+	skipRotate, err := s.beforeWriteLocked(true)
+	if err != nil {
+		return err
+	}
+
+	txBufs := h.txBufs[:0]
+	var remaining int64
+	for _, b := range mb {
+		if b == nil || b.IsEmpty() {
+			continue
+		}
+		bs := b.Bytes()
+		remaining += int64(len(bs))
+		txBufs = append(txBufs, bs)
+	}
+	nb := net.Buffers(txBufs)
+	var written int64
+	var werr error
+	for remaining > 0 {
+		var n int64
+		n, werr = nb.WriteTo(s.tcpConn)
+		written += n
+		remaining -= n
+		if werr != nil {
+			break
+		}
+	}
+	clear(txBufs)
+	h.txBufs = txBufs[:0]
+
+	if werr == nil && written > 0 {
+		if rerr := s.afterWriteLocked(written, skipRotate); rerr != nil {
+			return rerr
+		}
+	} else if written > 0 && !h.IsClosed() {
+		h.recordPartialWriteLocked(written)
+	}
+	return werr
+}
+
+// ReadMultiBuffer reads decrypted application data from the kTLS socket into
+// pooled buffers using adaptive 1..8 x 8 KiB readv(2) under rxMu.
+func (s *KTLSState) ReadMultiBuffer() (buf.MultiBuffer, error) {
+	if s == nil || s.tcpConn == nil || s.keyUpdateHandler == nil {
+		return nil, net.ErrClosed
+	}
+	h := s.keyUpdateHandler
+	h.rxMu.Lock()
+	defer h.rxMu.Unlock()
+
+	if h.closed.Load() || h.rxBroken.Load() {
+		return nil, net.ErrClosed
+	}
+	if h.rxEOF.Load() {
+		return nil, io.EOF
+	}
+
+	if len(h.pendingPlaintext) > 0 {
+		src := h.pendingPlaintext
+		var mb buf.MultiBuffer
+		for len(src) > 0 {
+			b := buf.New()
+			chunk := min(len(src), buf.Size)
+			copy(b.ExtendNoClear(int32(chunk)), src[:chunk])
+			src = src[chunk:]
+			mb = append(mb, b)
+		}
+		zeroBytes(h.pendingPlaintext)
+		h.pendingPlaintext = nil
+		return mb, nil
+	}
+
+	for range maxConsecutiveControlRecords {
+		if h.closed.Load() || h.rxBroken.Load() {
+			return nil, net.ErrClosed
+		}
+		if h.rxEOF.Load() {
+			return nil, io.EOF
+		}
+		if len(h.handBuf) > 0 {
+			b := buf.New()
+			cn, cerr := h.handleControlRecordLocked(b.ExtendNoClear(buf.Size))
+			if cerr != nil {
+				b.Release()
+				return nil, cerr
+			}
+			if cn > 0 {
+				b.Resize(0, int32(cn))
+				return buf.MultiBuffer{b}, nil
+			}
+			b.Release()
+			continue
+		}
+
+		nWant := int(h.rxAlloc)
+		if nWant < 1 || h.rawConn == nil {
+			nWant = 1
+		} else if nWant > len(h.rxIovecs) {
+			nWant = len(h.rxIovecs)
+		}
+
+		if nWant == 1 {
+			b := buf.New()
+			n, err := s.tcpConn.Read(b.BytesRange(0, 0)[:buf.Size])
+			if err == nil {
+				if n == 0 {
+					b.Release()
+					if len(h.handBuf) > 0 {
+						h.clearHandBuf()
+						h.failClosed()
+						return nil, io.ErrUnexpectedEOF
+					}
+					h.rxEOF.Store(true)
+					return nil, io.EOF
+				}
+				b.ExtendNoClear(int32(n))
+				if n == buf.Size && h.rawConn != nil {
+					h.rxAlloc = 2
+				}
+				return buf.MultiBuffer{b}, nil
+			}
+			if isEIO(err) || isKeyExpired(err) {
+				if n > 0 {
+					b.ExtendNoClear(int32(n))
+					return buf.MultiBuffer{b}, nil
+				}
+				b.Release()
+				pb := buf.New()
+				cn, cerr := h.handleControlRecordLocked(pb.ExtendNoClear(buf.Size))
+				if cerr != nil {
+					pb.Release()
+					return nil, cerr
+				}
+				if cn > 0 {
+					pb.Resize(0, int32(cn))
+					return buf.MultiBuffer{pb}, nil
+				}
+				pb.Release()
+				continue
+			}
+			if errors.Is(err, io.EOF) {
+				if n > 0 {
+					b.ExtendNoClear(int32(n))
+					return buf.MultiBuffer{b}, nil
+				}
+				b.Release()
+				if len(h.handBuf) > 0 {
+					h.clearHandBuf()
+					h.failClosed()
+					return nil, io.ErrUnexpectedEOF
+				}
+				h.rxEOF.Store(true)
+				return nil, io.EOF
+			}
+			if errors.Is(err, unix.EBADMSG) || errors.Is(err, unix.EMSGSIZE) {
+				h.clearHandBuf()
+				h.failClosed()
+			}
+			if n > 0 {
+				b.ExtendNoClear(int32(n))
+				return buf.MultiBuffer{b}, err
+			}
+			b.Release()
+			return nil, err
+		}
+
+		var bufs [8]*buf.Buffer
+		for i := range nWant {
+			b := buf.New()
+			bufs[i] = b
+			raw := b.BytesRange(0, 0)[:buf.Size]
+			h.rxIovecs[i] = syscall.Iovec{Base: &raw[0]}
+			h.rxIovecs[i].SetLen(buf.Size)
+		}
+
+		var nBytes int32
+		var readErr error
+		err := h.rawConn.Read(func(fd uintptr) bool {
+			for {
+				n, _, e := syscall.Syscall(syscall.SYS_READV, fd, uintptr(unsafe.Pointer(&h.rxIovecs[0])), uintptr(nWant))
+				if e == 0 {
+					nBytes = int32(n)
+					return true
+				}
+				if e == syscall.EINTR {
+					continue
+				}
+				if e == syscall.EAGAIN || e == syscall.EWOULDBLOCK {
+					return false
+				}
+				readErr = e
+				return true
+			}
+		})
+		for i := range nWant {
+			h.rxIovecs[i].Base = nil
+		}
+
+		if err != nil || readErr != nil {
+			for i := range nWant {
+				bufs[i].Release()
+			}
+			rerr := err
+			if rerr == nil {
+				rerr = readErr
+			}
+			if isEIO(rerr) || isKeyExpired(rerr) {
+				pb := buf.New()
+				cn, cerr := h.handleControlRecordLocked(pb.ExtendNoClear(buf.Size))
+				if cerr != nil {
+					pb.Release()
+					return nil, cerr
+				}
+				if cn > 0 {
+					pb.Resize(0, int32(cn))
+					return buf.MultiBuffer{pb}, nil
+				}
+				pb.Release()
+				continue
+			}
+			if errors.Is(rerr, unix.EBADMSG) || errors.Is(rerr, unix.EMSGSIZE) {
+				h.clearHandBuf()
+				h.failClosed()
+			}
+			return nil, rerr
+		}
+
+		if nBytes == 0 {
+			for i := range nWant {
+				bufs[i].Release()
+			}
+			if len(h.handBuf) > 0 {
+				h.clearHandBuf()
+				h.failClosed()
+				return nil, io.ErrUnexpectedEOF
+			}
+			h.rxEOF.Store(true)
+			return nil, io.EOF
+		}
+
+		nBuf := 0
+		for nBuf < nWant && nBytes > 0 {
+			chunk := min(nBytes, buf.Size)
+			bufs[nBuf].ExtendNoClear(chunk)
+			nBytes -= chunk
+			nBuf++
+		}
+		for i := nBuf; i < nWant; i++ {
+			bufs[i].Release()
+		}
+		if nBuf >= nWant {
+			h.rxAlloc = uint32(min(8, nWant*2))
+		} else {
+			h.rxAlloc = uint32(max(1, nBuf))
+		}
+		mb := make(buf.MultiBuffer, nBuf)
+		copy(mb, bufs[:nBuf])
+		return mb, nil
+	}
+
+	h.clearHandBuf()
+	h.failClosed()
+	return nil, fmt.Errorf("ktls: exceeded %d consecutive control records", maxConsecutiveControlRecords)
 }
 
 // WithTXLock executes fn while holding the per-connection kTLS TX mutex so
@@ -931,14 +1225,11 @@ func (s *KTLSState) Close(suppressCloseNotify bool) error {
 			wasHalfClosed := h.txHalfClosed.Swap(true)
 			h.txKeyUpdatePending.Store(false)
 			if !wasBroken && !wasHalfClosed {
-				if s.tcpConn != nil {
-					if err := s.tcpConn.SetWriteDeadline(time.Now().Add(tlsCloseTimeout)); err == nil || h.sendRecordFn != nil {
-						alert := [2]byte{alertLevelWarning, alertCloseNotify}
-						_, _ = h.sendRecord(recordTypeAlert, alert[:])
-					}
-				} else if h.sendRecordFn != nil {
-					alert := [2]byte{alertLevelWarning, alertCloseNotify}
+				alert := [2]byte{alertLevelWarning, alertCloseNotify}
+				if h.sendRecordFn != nil {
 					_, _ = h.sendRecord(recordTypeAlert, alert[:])
+				} else if h.rawConn != nil {
+					_, _ = h.sendRecordMode(recordTypeAlert, alert[:], true)
 				}
 			}
 			h.txMu.Unlock()
