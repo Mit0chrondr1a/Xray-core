@@ -94,3 +94,19 @@ func TestInstanceStartFailureRevertsRunningCount(t *testing.T) {
 		t.Fatalf("runningInstanceCount after failed Start = %d, want %d", got, before)
 	}
 }
+
+func TestNewInstanceCloseCancelsContext(t *testing.T) {
+	inst, err := New(&Config{})
+	if err != nil {
+		t.Fatalf("New(&Config{}) error = %v", err)
+	}
+	if inst.ctx.Err() != nil {
+		t.Fatalf("new instance ctx.Err() = %v, want nil", inst.ctx.Err())
+	}
+	if err := inst.Close(); err != nil {
+		t.Fatalf("Close() error = %v", err)
+	}
+	if !errors.Is(inst.ctx.Err(), context.Canceled) {
+		t.Fatalf("closed instance ctx.Err() = %v, want context.Canceled", inst.ctx.Err())
+	}
+}

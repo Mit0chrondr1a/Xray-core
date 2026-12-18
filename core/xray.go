@@ -103,7 +103,8 @@ type Instance struct {
 	running                    atomic.Bool
 	resolveLock                sync.Mutex
 
-	ctx context.Context
+	ctx    context.Context
+	cancel context.CancelFunc
 }
 
 var runningInstanceCount atomic.Int32
@@ -183,18 +184,15 @@ func OptionalFeatures(ctx context.Context, callback interface{}) error {
 // The instance is not started at this point.
 // To ensure Xray instance works properly, the config must contain one Dispatcher, one InboundHandlerManager and one OutboundHandlerManager. Other features are optional.
 func New(config *Config) (*Instance, error) {
-	server := &Instance{ctx: context.Background()}
-
-	done, err := initInstanceWithConfig(config, server)
-	if done {
-		return nil, err
-	}
-
-	return server, nil
+	return NewWithContext(context.Background(), config)
 }
 
 func NewWithContext(ctx context.Context, config *Config) (*Instance, error) {
-	server := &Instance{ctx: ctx}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	instCtx, cancel := context.WithCancel(ctx)
+	server := &Instance{ctx: instCtx, cancel: cancel}
 
 	done, err := initInstanceWithConfig(config, server)
 	if done {
@@ -205,22 +203,27 @@ func NewWithContext(ctx context.Context, config *Config) (*Instance, error) {
 }
 
 func initInstanceWithConfig(config *Config, server *Instance) (bool, error) {
+	fail := func(err error) (bool, error) {
+		_ = server.Close()
+		return true, err
+	}
+
 	if err := platform.ReloadEnvSettings(); err != nil {
-		return true, errors.New("failed to reload environment settings").Base(err)
+		return fail(errors.New("failed to reload environment settings").Base(err))
 	}
 
 	for _, appSettings := range config.App {
 		settings, err := appSettings.GetInstance()
 		if err != nil {
-			return true, err
+			return fail(err)
 		}
 		obj, err := CreateObject(server, settings)
 		if err != nil {
-			return true, err
+			return fail(err)
 		}
 		if feature, ok := obj.(features.Feature); ok {
 			if err := server.AddFeature(feature); err != nil {
-				return true, err
+				return fail(err)
 			}
 		}
 	}
@@ -238,9 +241,24 @@ func initInstanceWithConfig(config *Config, server *Instance) (bool, error) {
 	for _, f := range essentialFeatures {
 		if server.GetFeature(f.Type) == nil {
 			if err := server.AddFeature(f.Instance); err != nil {
-				return true, err
+				return fail(err)
 			}
 		}
+	}
+
+	server.resolveLock.Lock()
+	if server.pendingResolutions != nil {
+		server.resolveLock.Unlock()
+		return fail(errors.New("not all dependencies are resolved."))
+	}
+	server.resolveLock.Unlock()
+
+	if err := addInboundHandlers(server, config.Inbound); err != nil {
+		return fail(err)
+	}
+
+	if err := addOutboundHandlers(server, config.Outbound); err != nil {
+		return fail(err)
 	}
 
 	internet.InitSystemDialer(
@@ -250,21 +268,6 @@ func initInstanceWithConfig(config *Config, server *Instance) (bool, error) {
 			return obm
 		}(),
 	)
-
-	server.resolveLock.Lock()
-	if server.pendingResolutions != nil {
-		server.resolveLock.Unlock()
-		return true, errors.New("not all dependencies are resolved.")
-	}
-	server.resolveLock.Unlock()
-
-	if err := addInboundHandlers(server, config.Inbound); err != nil {
-		return true, err
-	}
-
-	if err := addOutboundHandlers(server, config.Outbound); err != nil {
-		return true, err
-	}
 	return false, nil
 }
 
@@ -278,6 +281,9 @@ func (s *Instance) Close() error {
 	s.statusLock.Lock()
 	defer s.statusLock.Unlock()
 
+	if s.cancel != nil {
+		s.cancel()
+	}
 	wasRunning := s.running.Swap(false)
 
 	var errs []interface{}
@@ -329,15 +335,21 @@ func (s *Instance) RequireFeatures(callback interface{}, optional bool) error {
 	if foundAll {
 		s.resolveLock.Unlock()
 		return r.callbackResolution(s.features)
-	} else {
-		if optional {
-			s.pendingOptionalResolutions = append(s.pendingOptionalResolutions, r)
-		} else {
-			s.pendingResolutions = append(s.pendingResolutions, r)
-		}
-		s.resolveLock.Unlock()
-		return nil
 	}
+	if s.running.Load() {
+		s.resolveLock.Unlock()
+		if optional {
+			return nil
+		}
+		return errors.New("required dependency not found while instance is running")
+	}
+	if optional {
+		s.pendingOptionalResolutions = append(s.pendingOptionalResolutions, r)
+	} else {
+		s.pendingResolutions = append(s.pendingResolutions, r)
+	}
+	s.resolveLock.Unlock()
+	return nil
 }
 
 // AddFeature registers a feature into current Instance.

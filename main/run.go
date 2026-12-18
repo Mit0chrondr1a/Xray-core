@@ -98,6 +98,7 @@ func executeRun(cmd *base.Command, args []string) {
 	}
 
 	if *test {
+		_ = server.Close()
 		fmt.Println("Configuration OK.")
 		os.Exit(0)
 	}
@@ -148,18 +149,11 @@ func executeRun(cmd *base.Command, args []string) {
 					}
 				}
 
-				rollbackServer, rollbackErr := newXrayServer(cloneXrayConfig(activeConfig))
+				rollbackServer, rollbackErr := startRollbackServer(func() (core.Server, error) {
+					return newXrayServer(cloneXrayConfig(activeConfig))
+				}, 5, 200*time.Millisecond)
 				if rollbackErr != nil {
-					errors.LogError(context.Background(), "rollback failed to build previous server: ", rollbackErr, "; exiting")
-					os.Exit(1)
-				}
-				if rollbackErr = rollbackServer.Start(); rollbackErr != nil {
-					errors.LogError(context.Background(), "rollback failed to start previous server: ", rollbackErr, "; exiting")
-					if closeErr, timedOut := closeServerWithTimeout(rollbackServer, serverCloseTimeout); timedOut {
-						errors.LogWarning(context.Background(), "closing failed rollback server timed out after ", serverCloseTimeout)
-					} else if closeErr != nil {
-						errors.LogWarning(context.Background(), "failed to close failed rollback server: ", closeErr)
-					}
+					errors.LogError(context.Background(), "rollback failed to restore previous server: ", rollbackErr, "; exiting")
 					os.Exit(1)
 				}
 				server = rollbackServer
@@ -385,4 +379,30 @@ func newXrayServer(c *core.Config) (core.Server, error) {
 	}
 
 	return server, nil
+}
+
+func startRollbackServer(build func() (core.Server, error), attempts int, backoff time.Duration) (core.Server, error) {
+	if attempts < 1 {
+		attempts = 1
+	}
+	var lastErr error
+	for i := range attempts {
+		srv, err := build()
+		if err != nil {
+			lastErr = err
+		} else if startErr := srv.Start(); startErr == nil {
+			return srv, nil
+		} else {
+			lastErr = startErr
+			if closeErr, timedOut := closeServerWithTimeout(srv, serverCloseTimeout); timedOut {
+				errors.LogWarning(context.Background(), "closing failed rollback server timed out after ", serverCloseTimeout)
+			} else if closeErr != nil {
+				errors.LogWarning(context.Background(), "failed to close failed rollback server: ", closeErr)
+			}
+		}
+		if i+1 < attempts && backoff > 0 {
+			time.Sleep(backoff)
+		}
+	}
+	return nil, lastErr
 }

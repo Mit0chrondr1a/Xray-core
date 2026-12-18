@@ -6,6 +6,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/xtls/xray-core/core"
 )
 
 type stubServer struct {
@@ -69,6 +71,32 @@ func TestWaitForShutdownIgnoresSIGHUP(t *testing.T) {
 		t.Fatal("waitForShutdown did not exit when done closed")
 	}
 }
+
+func TestStartRollbackServerRetriesTransientFailure(t *testing.T) {
+	attempts := 0
+	srv, err := startRollbackServer(func() (core.Server, error) {
+		attempts++
+		if attempts < 3 {
+			return failingStartServer{startErr: errors.New("address in use"), closeErr: nil}, nil
+		}
+		return stubServer{closeFn: func() error { return nil }}, nil
+	}, 5, time.Millisecond)
+	if err != nil {
+		t.Fatalf("startRollbackServer() error = %v", err)
+	}
+	if srv == nil || attempts != 3 {
+		t.Fatalf("got srv=%v attempts=%d, want non-nil after 3 attempts", srv, attempts)
+	}
+}
+
+type failingStartServer struct {
+	startErr error
+	closeErr error
+}
+
+func (s failingStartServer) Type() interface{} { return s }
+func (s failingStartServer) Start() error      { return s.startErr }
+func (s failingStartServer) Close() error      { return s.closeErr }
 
 func TestWaitForShutdownExitsOnSecondTermSignal(t *testing.T) {
 	done := make(chan struct{})

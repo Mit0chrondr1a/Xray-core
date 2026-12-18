@@ -26,7 +26,6 @@ tasks:
         go build -o {{.OUT_NAME}} \
           -trimpath -buildvcs=false \
           -pgo=auto \
-          -gcflags="all=-l=4" \
           -ldflags="-s -w -buildid= -X github.com/xtls/xray-core/core.build={{.COMMID}}" \
           ./main
       - |
