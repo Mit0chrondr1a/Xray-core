@@ -2,6 +2,7 @@ package session
 
 import (
 	"context"
+	"strings"
 
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
@@ -10,9 +11,14 @@ import (
 
 // Context is an implementation of routing.Context, which is a wrapper of context.context with session info.
 type Context struct {
-	Inbound  *session.Inbound
-	Outbound *session.Outbound
-	Content  *session.Content
+	Inbound           *session.Inbound
+	Outbound          *session.Outbound
+	Content           *session.Content
+	srcIPBuf          [1]net.IP
+	dstIPBuf          [1]net.IP
+	localIPBuf        [1]net.IP
+	targetDomainLower string
+	targetDomainSet   bool
 }
 
 // GetInboundTag implements routing.Context.
@@ -30,7 +36,8 @@ func (ctx *Context) GetSourceIPs() []net.IP {
 	}
 
 	if ctx.Inbound.Source.Address.Family().IsIP() {
-		return []net.IP{ctx.Inbound.Source.Address.IP()}
+		ctx.srcIPBuf[0] = ctx.Inbound.Source.Address.IP()
+		return ctx.srcIPBuf[:]
 	}
 
 	return nil
@@ -51,7 +58,8 @@ func (ctx *Context) GetTargetIPs() []net.IP {
 	}
 
 	if ctx.Outbound.Target.Address.Family().IsIP() {
-		return []net.IP{ctx.Outbound.Target.Address.IP()}
+		ctx.dstIPBuf[0] = ctx.Outbound.Target.Address.IP()
+		return ctx.dstIPBuf[:]
 	}
 
 	return nil
@@ -72,7 +80,8 @@ func (ctx *Context) GetLocalIPs() []net.IP {
 	}
 
 	if ctx.Inbound.Local.Address.Family().IsIP() {
-		return []net.IP{ctx.Inbound.Local.Address.IP()}
+		ctx.localIPBuf[0] = ctx.Inbound.Local.Address.IP()
+		return ctx.localIPBuf[:]
 	}
 
 	return nil
@@ -101,6 +110,15 @@ func (ctx *Context) GetTargetDomain() string {
 		return ""
 	}
 	return dest.Address.Domain()
+}
+
+// GetTargetDomainLower returns the lowercased target domain, cached on first call.
+func (ctx *Context) GetTargetDomainLower() string {
+	if !ctx.targetDomainSet {
+		ctx.targetDomainLower = strings.ToLower(ctx.GetTargetDomain())
+		ctx.targetDomainSet = true
+	}
+	return ctx.targetDomainLower
 }
 
 // GetNetwork implements routing.Context.

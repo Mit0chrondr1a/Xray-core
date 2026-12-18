@@ -32,6 +32,10 @@ func IsValidTLSVersion(major, minor byte) bool {
 // ReadClientHello returns server name (if any) from TLS client hello message.
 // https://github.com/golang/go/blob/master/src/crypto/tls/handshake_messages.go#L300
 func ReadClientHello(data []byte, h *SniffHeader) error {
+	return readClientHello(data, h, true)
+}
+
+func readClientHello(data []byte, h *SniffHeader, isQUIC bool) error {
 	if len(data) < 42 {
 		return common.ErrNoClue
 	}
@@ -110,7 +114,10 @@ func ReadClientHello(data []byte, h *SniffHeader) error {
 					b := byte(0)
 					for _, b = range d[:nameLen] {
 						if b <= ' ' {
-							return protocol.ErrProtoNeedMoreData
+							if isQUIC {
+								return protocol.ErrProtoNeedMoreData
+							}
+							return errNotClientHello
 						}
 					}
 					// An SNI value may not include a
@@ -149,7 +156,7 @@ func SniffTLS(b []byte) (*SniffHeader, error) {
 	}
 
 	h := &SniffHeader{}
-	err := ReadClientHello(b[5:5+headerLen], h)
+	err := readClientHello(b[5:5+headerLen], h, false)
 	if err == nil {
 		return h, nil
 	}

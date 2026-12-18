@@ -455,3 +455,52 @@ func TestIPMatcherIgnoresInvalidPrefixes(t *testing.T) {
 		t.Error("valid prefix should still match")
 	}
 }
+
+func TestHeuristicMultiIPMatcherMixedFineAndCoarseFilterIPs(t *testing.T) {
+	ipsetCoarse, err := newIPSetFactory().CreateFromCIDRs([]*CIDR{
+		{Ip: []byte{10, 0, 0, 0}, Prefix: 24},
+		{Ip: []byte{0x20, 0x01, 0x0d, 0xb8, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}, Prefix: 64},
+	})
+	common.Must(err)
+	ipsetFine, err := newIPSetFactory().CreateFromCIDRs([]*CIDR{
+		{Ip: []byte{192, 0, 2, 1}, Prefix: 32},
+		{Ip: []byte{0x20, 0x01, 0x0d, 0xb8, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}, Prefix: 128},
+	})
+	common.Must(err)
+	coarse := &HeuristicIPMatcher{ipset: ipsetCoarse}
+	fine := &HeuristicIPMatcher{ipset: ipsetFine}
+	mm := &HeuristicMultiIPMatcher{matchers: []*HeuristicIPMatcher{coarse, fine}}
+
+	ips := []net.IP{
+		net.ParseIP("10.0.0.1"),
+		net.ParseIP("10.0.0.2"),
+		net.ParseIP("192.0.2.1"),
+		net.ParseIP("192.0.2.1"),
+		net.ParseIP("192.0.2.2"),
+		net.ParseIP("2001:db8:1::1"),
+		net.ParseIP("2001:db8:2::1"),
+		net.ParseIP("2001:db8:2::2"),
+		nil,
+	}
+	matched, unmatched := mm.FilterIPs(ips)
+	wantMatched := []string{
+		"10.0.0.1",
+		"10.0.0.2",
+		"192.0.2.1",
+		"192.0.2.1",
+		"2001:db8:1::1",
+		"2001:db8:2::1",
+	}
+	wantUnmatched := []string{
+		"192.0.2.2",
+		"2001:db8:2::2",
+	}
+	slices.Sort(wantMatched)
+	slices.Sort(wantUnmatched)
+	if got := sortIPStrings(matched); !reflect.DeepEqual(got, wantMatched) {
+		t.Fatalf("matched = %v, want %v", got, wantMatched)
+	}
+	if got := sortIPStrings(unmatched); !reflect.DeepEqual(got, wantUnmatched) {
+		t.Fatalf("unmatched = %v, want %v", got, wantUnmatched)
+	}
+}

@@ -43,31 +43,49 @@ func (s *RoundRobinStrategy) GetPrincipleTarget(strings []string) []string {
 	return strings
 }
 
-func (s *RoundRobinStrategy) PickOutbound(tags []string) string {
-	if s.observatory != nil {
-		observeReport, err := s.observatory.GetObservation(s.ctx)
-		if err == nil {
-			aliveTags := make([]string, 0)
-			if result, ok := observeReport.(*observatory.ObservationResult); ok {
-				status := result.Status
-				statusMap := make(map[string]*observatory.OutboundStatus)
-				for _, outboundStatus := range status {
-					statusMap[outboundStatus.OutboundTag] = outboundStatus
+func filterAliveCandidates(obs extension.Observatory, ctx context.Context, candidates []string) []string {
+	if obs == nil {
+		return candidates
+	}
+	observeReport, err := obs.GetObservation(ctx)
+	if err != nil {
+		return candidates
+	}
+	result, ok := observeReport.(*observatory.ObservationResult)
+	if !ok {
+		return candidates
+	}
+	status := result.Status
+	aliveTags := make([]string, 0, len(candidates))
+	if len(status) <= 16 {
+		for _, candidate := range candidates {
+			alive := true
+			for _, outboundStatus := range status {
+				if outboundStatus.OutboundTag == candidate {
+					alive = outboundStatus.Alive
+					break
 				}
-				for _, candidate := range tags {
-					if outboundStatus, found := statusMap[candidate]; found {
-						if outboundStatus.Alive {
-							aliveTags = append(aliveTags, candidate)
-						}
-					} else {
-						// unfound candidate is considered alive
-						aliveTags = append(aliveTags, candidate)
-					}
-				}
-				tags = aliveTags
+			}
+			if alive {
+				aliveTags = append(aliveTags, candidate)
 			}
 		}
+		return aliveTags
 	}
+	statusMap := make(map[string]*observatory.OutboundStatus, len(status))
+	for _, outboundStatus := range status {
+		statusMap[outboundStatus.OutboundTag] = outboundStatus
+	}
+	for _, candidate := range candidates {
+		if outboundStatus, found := statusMap[candidate]; !found || outboundStatus.Alive {
+			aliveTags = append(aliveTags, candidate)
+		}
+	}
+	return aliveTags
+}
+
+func (s *RoundRobinStrategy) PickOutbound(tags []string) string {
+	tags = filterAliveCandidates(s.observatory, s.ctx, tags)
 
 	n := len(tags)
 	if n == 0 {

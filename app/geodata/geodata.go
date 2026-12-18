@@ -20,6 +20,7 @@ type Instance struct {
 	assets     []*Asset
 	downloader *downloader
 	tasker     *cron.Cron
+	cancel     context.CancelFunc
 
 	mu      sync.Mutex
 	running bool
@@ -48,8 +49,10 @@ func New(ctx context.Context, config *Config) (*Instance, error) {
 		return nil, errors.New("geodata cron interval must be at least 1 minute")
 	}
 
+	dlCtx, cancel := context.WithCancel(ctx)
 	g := &Instance{
 		assets: config.Assets,
+		cancel: cancel,
 	}
 
 	if len(g.assets) > 0 {
@@ -57,9 +60,10 @@ func New(ctx context.Context, config *Config) (*Instance, error) {
 		if err := core.RequireFeatures(ctx, func(d routing.Dispatcher) {
 			dispatcher = d
 		}); err != nil {
+			cancel()
 			return nil, errors.New("failed to get dispatcher for geodata downloader").Base(err)
 		}
-		g.downloader = newDownloader(ctx, dispatcher, config.Outbound)
+		g.downloader = newDownloader(dlCtx, dispatcher, config.Outbound)
 	}
 
 	g.tasker = cron.New(
@@ -134,10 +138,15 @@ func (g *Instance) Close() error {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 
+	if g.cancel != nil {
+		g.cancel()
+	}
 	if !g.running {
 		return nil
 	}
-
+	if g.downloader != nil && g.downloader.httpsClient != nil {
+		g.downloader.httpsClient.CloseIdleConnections()
+	}
 	if g.tasker != nil {
 		<-g.tasker.Stop().Done()
 	}

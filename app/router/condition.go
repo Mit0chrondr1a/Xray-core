@@ -64,6 +64,13 @@ func (m *DomainMatcher) ApplyDomain(domain string) bool {
 
 // Apply implements Condition.
 func (m *DomainMatcher) Apply(ctx routing.Context) bool {
+	if lc, ok := ctx.(interface{ GetTargetDomainLower() string }); ok {
+		domain := lc.GetTargetDomainLower()
+		if len(domain) == 0 {
+			return false
+		}
+		return m.DomainMatcher.MatchAny(domain)
+	}
 	domain := ctx.GetTargetDomain()
 	if len(domain) == 0 {
 		return false
@@ -149,14 +156,17 @@ type NetworkMatcher struct {
 func NewNetworkMatcher(network []net.Network) NetworkMatcher {
 	var matcher NetworkMatcher
 	for _, n := range network {
-		matcher.list[int(n)] = true
+		if idx := int(n); idx >= 0 && idx < len(matcher.list) {
+			matcher.list[idx] = true
+		}
 	}
 	return matcher
 }
 
 // Apply implements Condition.
 func (v NetworkMatcher) Apply(ctx routing.Context) bool {
-	return v.list[int(ctx.GetNetwork())]
+	idx := int(ctx.GetNetwork())
+	return idx >= 0 && idx < len(v.list) && v.list[idx]
 }
 
 type UserMatcher struct {

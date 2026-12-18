@@ -42,9 +42,12 @@ type WebhookNotifier struct {
 	client        *http.Client
 	seen          sync.Map
 	lastSweep     atomic.Int64
-	done          chan struct{}
+	mu            sync.RWMutex
+	closed        bool
+	ctx           context.Context
+	cancel        context.CancelFunc
+	sem           chan struct{}
 	wg            sync.WaitGroup
-	closeOnce     sync.Once
 }
 
 func NewWebhookNotifier(cfg *WebhookConfig) (*WebhookNotifier, error) {
@@ -53,13 +56,16 @@ func NewWebhookNotifier(cfg *WebhookConfig) (*WebhookNotifier, error) {
 	}
 
 	httpURL, socketPath := utils.SplitHTTPUnixURL(cfg.Url)
+	ctx, cancel := context.WithCancel(context.Background())
 	h := &WebhookNotifier{
 		url:           httpURL,
 		deduplication: cfg.Deduplication,
 		client: &http.Client{
 			Timeout: 5 * time.Second,
 		},
-		done: make(chan struct{}),
+		ctx:    ctx,
+		cancel: cancel,
+		sem:    make(chan struct{}, 64),
 	}
 
 	if socketPath != "" {
@@ -93,15 +99,23 @@ func (h *WebhookNotifier) Fire(ctx routing.Context, outboundTag string) {
 		return
 	}
 
-	h.wg.Add(1)
-	select {
-	case <-h.done:
-		h.wg.Done()
+	h.mu.RLock()
+	if h.closed {
+		h.mu.RUnlock()
 		return
-	default:
 	}
+	select {
+	case h.sem <- struct{}{}:
+	default:
+		h.mu.RUnlock()
+		errors.LogWarning(context.Background(), "webhook: max concurrent requests reached, dropping event")
+		return
+	}
+	h.wg.Add(1)
+	h.mu.RUnlock()
 	go func() {
 		defer h.wg.Done()
+		defer func() { <-h.sem }()
 		h.post(ev)
 	}()
 }
@@ -167,7 +181,7 @@ func (h *WebhookNotifier) post(ev *event) {
 		return
 	}
 
-	req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, h.url, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(h.ctx, http.MethodPost, h.url, bytes.NewReader(body))
 	if err != nil {
 		errors.LogWarning(context.Background(), "webhook: request build failed: ", err)
 		return
@@ -184,7 +198,7 @@ func (h *WebhookNotifier) post(ev *event) {
 		return
 	}
 	defer func() {
-		io.Copy(io.Discard, resp.Body)
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64*1024))
 		resp.Body.Close()
 	}()
 	if resp.StatusCode >= 400 {
@@ -226,9 +240,13 @@ func (h *WebhookNotifier) maybeSweep(now time.Time, ttl time.Duration) {
 
 // Only need to call if the Notifier is really used, otherwise GC can clean it
 func (h *WebhookNotifier) Close() error {
-	h.closeOnce.Do(func() {
-		close(h.done)
-	})
+	h.mu.Lock()
+	alreadyClosed := h.closed
+	h.closed = true
+	h.mu.Unlock()
+	if !alreadyClosed {
+		h.cancel()
+	}
 	h.wg.Wait()
 	h.client.CloseIdleConnections()
 	return nil

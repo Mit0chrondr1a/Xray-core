@@ -70,6 +70,15 @@ func SniffQUIC(b []byte) (*SniffHeader, error) {
 	if len(b) == 0 {
 		return nil, common.ErrNoClue
 	}
+	if b[0]&0x80 == 0 || b[0]&0x40 == 0 {
+		return nil, errNotQUICInitial
+	}
+	if len(b) < 5 {
+		return nil, errNotQUIC
+	}
+	if _, ok := quicVersionSpecMap[binary.BigEndian.Uint32(b[1:5])]; !ok {
+		return nil, errNotQUIC
+	}
 
 	// Crypto data separated across packets
 	cryptoLen := int32(0)
@@ -77,9 +86,13 @@ func SniffQUIC(b []byte) (*SniffHeader, error) {
 	defer cryptoDataBuf.Release()
 	cache := buf.New()
 	defer cache.Release()
+	sawInitial := false
 
-	// Parse QUIC packets
-	for len(b) > 0 {
+	const maxCoalescedPackets = 16
+	for pktCount := 0; len(b) > 0; pktCount++ {
+		if pktCount >= maxCoalescedPackets {
+			return nil, errNotQUIC
+		}
 		buffer := buf.FromBytes(b)
 		typeByte, err := buffer.ReadByte()
 		if err != nil {
@@ -154,6 +167,7 @@ func SniffQUIC(b []byte) (*SniffHeader, error) {
 			b = restPayload
 			continue
 		}
+		sawInitial = true
 
 		salt := s.initialSalt
 		label := s.labelPrefix
@@ -284,6 +298,9 @@ func SniffQUIC(b []byte) (*SniffHeader, error) {
 			continue
 		}
 		return &SniffHeader{domain: tlsHdr.Domain()}, nil
+	}
+	if !sawInitial {
+		return nil, errNotQUICInitial
 	}
 	// All payload is parsed as valid QUIC packets, but we need more packets for crypto data to read client hello.
 	return nil, protocol.ErrProtoNeedMoreData

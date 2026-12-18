@@ -8,26 +8,19 @@ import (
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/features/dns"
 )
 
-// newFakeDNSSniffer Creates a Fake DNS metadata sniffer
-func newFakeDNSSniffer(ctx context.Context) (protocolSnifferWithMetadata, error) {
-	var fakeDNSEngine dns.FakeDNSEngine
-	{
-		fakeDNSEngineFeat := core.MustFromContext(ctx).GetFeature((*dns.FakeDNSEngine)(nil))
-		if fakeDNSEngineFeat != nil {
-			fakeDNSEngine = fakeDNSEngineFeat.(dns.FakeDNSEngine)
-		}
-	}
-
+// newFakeDNSSniffer creates a Fake DNS metadata sniffer.
+func newFakeDNSSniffer(fakeDNSEngine dns.FakeDNSEngine) (protocolSnifferWithMetadata, bool) {
 	if fakeDNSEngine == nil {
-		errNotInit := errors.New("FakeDNSEngine is not initialized, but such a sniffer is used")
-		return protocolSnifferWithMetadata{}, errNotInit
+		return protocolSnifferWithMetadata{}, false
 	}
 	return protocolSnifferWithMetadata{protocolSniffer: func(ctx context.Context, bytes []byte) (SniffResult, error) {
 		outbounds := session.OutboundsFromContext(ctx)
+		if len(outbounds) == 0 {
+			return nil, common.ErrNoClue
+		}
 		ob := outbounds[len(outbounds)-1]
 		if ob.Target.Network == net.Network_TCP || ob.Target.Network == net.Network_UDP {
 			domainFromFakeDNS := fakeDNSEngine.GetDomainFromFakeDNS(ob.Target.Address)
@@ -46,7 +39,7 @@ func newFakeDNSSniffer(ctx context.Context) (protocolSnifferWithMetadata, error)
 		}
 
 		return nil, common.ErrNoClue
-	}, metadataSniffer: true}, nil
+	}, metadataSniffer: true}, true
 }
 
 type fakeDNSSniffResult struct {
@@ -101,8 +94,18 @@ func newFakeDNSThenOthers(ctx context.Context, fakeDNSSniffer protocolSnifferWit
 			}
 			if ipAddressInRangeValue.addressInRange != nil {
 				if *ipAddressInRangeValue.addressInRange {
+					var targetNet net.Network
+					if obs := session.OutboundsFromContext(ctx); len(obs) > 0 {
+						targetNet = obs[len(obs)-1].Target.Network
+					}
 					for _, v := range others {
-						if v.metadataSniffer || bytes != nil {
+						if v.metadataSniffer {
+							continue
+						}
+						if targetNet != net.Network_Unknown && v.network != net.Network_Unknown && v.network != targetNet {
+							continue
+						}
+						if bytes != nil {
 							if result, err := v.protocolSniffer(ctx, bytes); err == nil {
 								return DNSThenOthersSniffResult{domainName: result.Domain(), protocolOriginalName: result.Protocol()}, nil
 							}

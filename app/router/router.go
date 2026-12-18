@@ -93,70 +93,87 @@ func (r *Router) AddRule(config *serial.TypedMessage, shouldAppend bool) error {
 }
 
 func (r *Router) ReloadRules(config *Config, shouldAppend bool) error {
-	r.mu.Lock()
-	defer r.mu.Unlock()
+	var oldToClose []*Rule
 
-	oldRules := *r.rules.Load()
-	oldBalancers := *r.balancers.Load()
+	err := func() error {
+		r.mu.Lock()
+		defer r.mu.Unlock()
 
-	var newRules []*Rule
-	newBalancers := make(map[string]*Balancer)
-	existTags := make(map[string]bool, len(oldRules)+len(config.Rule))
-	if shouldAppend {
-		newRules = append(newRules, oldRules...)
-		maps.Copy(newBalancers, oldBalancers)
-		for _, rule := range oldRules {
-			existTags[rule.RuleTag] = true
-		}
-	}
+		oldRules := *r.rules.Load()
+		oldBalancers := *r.balancers.Load()
 
-	for _, rule := range config.BalancingRule {
-		if _, found := newBalancers[rule.Tag]; found {
-			return errors.New("duplicate balancer tag")
+		var newRules []*Rule
+		newBalancers := make(map[string]*Balancer)
+		addedBalancers := make([]*Balancer, 0, len(config.BalancingRule))
+		existTags := make(map[string]bool, len(oldRules)+len(config.Rule))
+		if shouldAppend {
+			newRules = append(newRules, oldRules...)
+			maps.Copy(newBalancers, oldBalancers)
+			for _, rule := range oldRules {
+				existTags[rule.RuleTag] = true
+			}
 		}
-		balancer, err := rule.Build(r.ohm, r.dispatcher)
-		if err != nil {
-			return err
-		}
-		balancer.InjectContext(r.ctx)
-		newBalancers[rule.Tag] = balancer
-	}
 
-	for _, rule := range config.Rule {
-		cond, err := rule.BuildCondition()
-		if err != nil {
-			return err
-		}
-		rr := &Rule{
-			Condition: cond,
-			Tag:       rule.GetTag(),
-			RuleTag:   rule.GetRuleTag(),
-		}
-		if rr.RuleTag != "" && existTags[rr.RuleTag] {
-			return errors.New("duplicate ruleTag ", rr.RuleTag)
-		}
-		existTags[rr.RuleTag] = true
-		if wh := rule.GetWebhook(); wh != nil {
-			notifier, err := NewWebhookNotifier(wh)
+		for _, rule := range config.BalancingRule {
+			if _, found := newBalancers[rule.Tag]; found {
+				return errors.New("duplicate balancer tag")
+			}
+			balancer, err := rule.Build(r.ohm, r.dispatcher)
 			if err != nil {
 				return err
 			}
-			rr.Webhook = notifier
+			newBalancers[rule.Tag] = balancer
+			addedBalancers = append(addedBalancers, balancer)
 		}
-		if btag := rule.GetBalancingTag(); len(btag) > 0 {
-			brule, found := newBalancers[btag]
-			if !found {
-				return errors.New("balancer ", btag, " not found")
-			}
-			rr.Balancer = brule
-		}
-		newRules = append(newRules, rr)
-	}
 
-	r.balancers.Store(&newBalancers)
-	r.rules.Store(&newRules)
-	if !shouldAppend {
-		closeWebhooks(oldRules)
+		for _, rule := range config.Rule {
+			cond, err := rule.BuildCondition()
+			if err != nil {
+				return err
+			}
+			rr := &Rule{
+				Condition:   cond,
+				Tag:         rule.GetTag(),
+				RuleTag:     rule.GetRuleTag(),
+				hasTargetIP: len(rule.Ip) > 0,
+			}
+			if rr.RuleTag != "" && existTags[rr.RuleTag] {
+				return errors.New("duplicate ruleTag ", rr.RuleTag)
+			}
+			existTags[rr.RuleTag] = true
+			if wh := rule.GetWebhook(); wh != nil {
+				notifier, err := NewWebhookNotifier(wh)
+				if err != nil {
+					return err
+				}
+				rr.Webhook = notifier
+			}
+			if btag := rule.GetBalancingTag(); len(btag) > 0 {
+				brule, found := newBalancers[btag]
+				if !found {
+					return errors.New("balancer ", btag, " not found")
+				}
+				rr.Balancer = brule
+			}
+			newRules = append(newRules, rr)
+		}
+
+		for _, balancer := range addedBalancers {
+			balancer.InjectContext(r.ctx)
+		}
+
+		r.balancers.Store(&newBalancers)
+		r.rules.Store(&newRules)
+		if !shouldAppend {
+			oldToClose = oldRules
+		}
+		return nil
+	}()
+	if err != nil {
+		return err
+	}
+	if len(oldToClose) > 0 {
+		closeWebhooks(oldToClose)
 	}
 	return nil
 }
@@ -168,8 +185,6 @@ func (r *Router) RemoveRule(tag string) error {
 	}
 
 	r.mu.Lock()
-	defer r.mu.Unlock()
-
 	oldRules := *r.rules.Load()
 	newRules := make([]*Rule, 0, len(oldRules))
 	var removed []*Rule
@@ -181,7 +196,10 @@ func (r *Router) RemoveRule(tag string) error {
 		}
 	}
 	r.rules.Store(&newRules)
-	closeWebhooks(removed)
+	r.mu.Unlock()
+	if len(removed) > 0 {
+		closeWebhooks(removed)
+	}
 	return nil
 }
 
@@ -222,8 +240,10 @@ func (r *Router) pickRouteInternal(ctx routing.Context) (*Rule, routing.Context,
 
 	ctx = routing_dns.ContextWithDNSClient(ctx, r.dns)
 
-	// Try applying rules again if we have IPs.
 	for _, rule := range rules {
+		if !rule.hasTargetIP {
+			continue
+		}
 		if rule.Apply(ctx) {
 			return rule, ctx, nil
 		}
@@ -257,8 +277,9 @@ func (r *Router) Close() error {
 		r.script.close()
 	}
 	r.mu.Lock()
-	defer r.mu.Unlock()
-	closeWebhooks(*r.rules.Load())
+	rules := *r.rules.Load()
+	r.mu.Unlock()
+	closeWebhooks(rules)
 	return nil
 }
 

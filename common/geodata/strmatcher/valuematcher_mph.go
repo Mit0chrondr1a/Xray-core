@@ -42,18 +42,24 @@ func (g *MphValueMatcher) Add(matcher Matcher, value uint32) {
 	}
 }
 
+func gcOnMobile() {
+	if runtime.GOOS == "ios" || runtime.GOOS == "android" {
+		runtime.GC()
+	}
+}
+
 // Build implements ValueMatcher.Build.
 func (g *MphValueMatcher) Build() error {
 	if g.mph != nil {
-		runtime.GC() // peak mem
+		gcOnMobile()
 		if err := g.mph.Build(); err != nil {
 			return err
 		}
 	}
-	runtime.GC() // peak mem
+	gcOnMobile()
 	if g.ac != nil {
 		g.ac.Build()
-		runtime.GC() // peak mem
+		gcOnMobile()
 	}
 	return nil
 }

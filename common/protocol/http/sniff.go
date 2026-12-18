@@ -46,11 +46,13 @@ var (
 
 func beginWithHTTPMethod(b []byte) error {
 	for _, m := range &methods {
-		if len(b) >= len(m) && strings.EqualFold(string(b[:len(m)]), m) {
-			return nil
+		if len(b) > len(m) {
+			if b[len(m)] == ' ' && strings.EqualFold(string(b[:len(m)]), m) {
+				return nil
+			}
+			continue
 		}
-
-		if len(b) < len(m) {
+		if strings.EqualFold(string(b), m[:len(b)]) {
 			return common.ErrNoClue
 		}
 	}
@@ -74,22 +76,36 @@ func SniffHTTP(b []byte, c context.Context) (*SniffHeader, error) {
 		version: HTTP1,
 	}
 
-	headers := bytes.Split(b, []byte{'\n'})
-	for i := 1; i < len(headers); i++ {
-		header := headers[i]
-		if len(header) == 0 {
-			break
+	var line0 []byte
+	firstLine := true
+	for rem := b; len(rem) > 0; {
+		var line []byte
+		if idx := bytes.IndexByte(rem, '\n'); idx >= 0 {
+			line = rem[:idx]
+			rem = rem[idx+1:]
+		} else {
+			line = rem
+			rem = nil
 		}
-		parts := bytes.SplitN(header, []byte{':'}, 2)
-		if len(parts) != 2 {
+		line = bytes.TrimSuffix(line, []byte{'\r'})
+		if firstLine {
+			line0 = line
+			firstLine = false
 			continue
 		}
-		key := strings.ToLower(string(parts[0]))
-		value := string(bytes.TrimSpace(parts[1]))
-		if ShouldSniffAttr {
-			content.SetAttribute(key, value) // Put header in attribute
+		if len(line) == 0 {
+			break
 		}
-		if key == "host" {
+		colon := bytes.IndexByte(line, ':')
+		if colon < 0 {
+			continue
+		}
+		key := strings.ToLower(string(line[:colon]))
+		value := string(bytes.TrimSpace(line[colon+1:]))
+		if ShouldSniffAttr {
+			content.SetAttribute(key, value)
+		}
+		if key == "host" && sh.host == "" {
 			rawHost := strings.ToLower(value)
 			dest, err := ParseHost(rawHost, net.Port(80))
 			if err != nil {
@@ -98,14 +114,14 @@ func SniffHTTP(b []byte, c context.Context) (*SniffHeader, error) {
 			sh.host = dest.Address.String()
 		}
 	}
-	// Parse request line
-	// Request line is like this
-	// "GET /homo/114514 HTTP/1.1"
-	if len(headers) > 0 && ShouldSniffAttr {
-		RequestLineParts := bytes.Split(headers[0], []byte{' '})
-		if len(RequestLineParts) == 3 {
-			content.SetAttribute(":method", string(RequestLineParts[0]))
-			content.SetAttribute(":path", string(RequestLineParts[1]))
+	// Parse request line ("GET /path HTTP/1.1")
+	if len(line0) > 0 && ShouldSniffAttr {
+		if sp1 := bytes.IndexByte(line0, ' '); sp1 > 0 {
+			rest := line0[sp1+1:]
+			if sp2 := bytes.IndexByte(rest, ' '); sp2 >= 0 && bytes.IndexByte(rest[sp2+1:], ' ') < 0 {
+				content.SetAttribute(":method", string(line0[:sp1]))
+				content.SetAttribute(":path", string(rest[:sp2]))
+			}
 		}
 	}
 

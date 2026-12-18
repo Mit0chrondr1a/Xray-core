@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	. "github.com/xtls/xray-core/common/protocol/http"
+	"github.com/xtls/xray-core/common/session"
 )
 
 func TestHTTPHeaders(t *testing.T) {
@@ -102,5 +103,27 @@ first_name=John&last_name=Doe&action=Submit`,
 				t.Error("expected domain ", test.domain, " but got ", header.Domain())
 			}
 		}
+	}
+}
+
+func TestSniffHTTPStopsAtCRLFCRLFBody(t *testing.T) {
+	req := "GET /ok HTTP/1.1\r\nHost: good.example\r\n\r\nHost: evil.example\r\nX-Injected: injected\r\n"
+	content := &session.Content{}
+	ctx := session.ContextWithContent(context.Background(), content)
+	header, err := SniffHTTP([]byte(req), ctx)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if got := header.Domain(); got != "good.example" {
+		t.Fatalf("Domain = %q, want %q", got, "good.example")
+	}
+	if _, injected := content.Attributes["x-injected"]; injected {
+		t.Fatalf("body header injected into content attributes: %v", content.Attributes)
+	}
+	if got := content.Attributes[":method"]; got != "GET" {
+		t.Fatalf(":method = %q, want GET", got)
+	}
+	if got := content.Attributes[":path"]; got != "/ok" {
+		t.Fatalf(":path = %q, want /ok", got)
 	}
 }

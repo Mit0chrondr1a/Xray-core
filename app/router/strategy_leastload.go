@@ -152,29 +152,34 @@ func (s *LeastLoadStrategy) getNodes(candidates []string) []*node {
 
 	results := observeResult.(*observatory.ObservationResult)
 
-	var ret []*node
-
+	backing := make([]node, 0, len(results.Status))
 	for _, v := range results.Status {
-		if s.shouldSelectNode(v, candidates) {
-			record := &node{
-				Tag:              v.OutboundTag,
-				CountAll:         1,
-				CountFail:        1,
-				RTTAverage:       time.Duration(v.Delay) * time.Millisecond,
-				RTTDeviation:     time.Duration(v.Delay) * time.Millisecond,
-				RTTDeviationCost: time.Duration(s.costs.Apply(v.OutboundTag, float64(time.Duration(v.Delay)*time.Millisecond))),
-			}
-
-			if v.HealthPing != nil {
-				record.RTTAverage = time.Duration(v.HealthPing.Average)
-				record.RTTDeviation = time.Duration(v.HealthPing.Deviation)
-				record.RTTDeviationCost = time.Duration(s.costs.Apply(v.OutboundTag, float64(v.HealthPing.Deviation)))
-				record.CountAll = int(v.HealthPing.All)
-				record.CountFail = int(v.HealthPing.Fail)
-			}
-
-			ret = append(ret, record)
+		if !s.shouldSelectNode(v, candidates) {
+			continue
 		}
+		record := node{
+			Tag: v.OutboundTag,
+		}
+		if v.HealthPing != nil {
+			record.RTTAverage = time.Duration(v.HealthPing.Average)
+			record.RTTDeviation = time.Duration(v.HealthPing.Deviation)
+			record.RTTDeviationCost = time.Duration(s.costs.Apply(v.OutboundTag, float64(v.HealthPing.Deviation)))
+			record.CountAll = int(v.HealthPing.All)
+			record.CountFail = int(v.HealthPing.Fail)
+		} else {
+			delay := time.Duration(v.Delay) * time.Millisecond
+			record.CountAll = 1
+			record.CountFail = 1
+			record.RTTAverage = delay
+			record.RTTDeviation = delay
+			record.RTTDeviationCost = time.Duration(s.costs.Apply(v.OutboundTag, float64(delay)))
+		}
+		backing = append(backing, record)
+	}
+
+	ret := make([]*node, len(backing))
+	for i := range backing {
+		ret[i] = &backing[i]
 	}
 
 	leastloadSort(ret)

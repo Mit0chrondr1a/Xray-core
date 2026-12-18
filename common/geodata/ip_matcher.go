@@ -3,7 +3,6 @@ package geodata
 import (
 	"context"
 	"net/netip"
-	"runtime"
 	"slices"
 	"sort"
 	"strings"
@@ -610,185 +609,122 @@ func (mm *HeuristicMultiIPMatcher) FilterIPs(ips []net.IP) (matched []net.IP, un
 		return []net.IP{}, ips
 	}
 
-	var views ipBucketViews
+	addrs := make([]netip.Addr, n)
+	matchedFlag := make([]bool, n)
+	var buckets4, buckets6 map[[9]byte][]int
 
-	matched = make([]net.IP, 0, n)
+	buildBuckets := func() {
+		if buckets4 != nil {
+			return
+		}
+		buckets4 = make(map[[9]byte][]int, n)
+		buckets6 = make(map[[9]byte][]int, n)
+		for i, ip := range ips {
+			if !addrs[i].IsValid() {
+				continue
+			}
+			key, ok := prefixKeyFromIP(ip)
+			if !ok {
+				addrs[i] = netip.Addr{}
+				continue
+			}
+			if key[0] == 4 {
+				buckets4[key] = append(buckets4[key], i)
+			} else if key[0] == 6 {
+				buckets6[key] = append(buckets6[key], i)
+			}
+		}
+	}
+
+	for i, ip := range ips {
+		if ipx, ok := netipx.FromStdIP(ip); ok {
+			addrs[i] = ipx
+		}
+	}
+
 	for _, m := range mm.matchers {
-		views.ensureForMatcher(m, ips)
-
 		if m.ipset.max4 <= 24 {
-			for key, b := range views.buckets4 {
-				if b == nil {
+			buildBuckets()
+			for key, idxs := range buckets4 {
+				repIdx := -1
+				for _, idx := range idxs {
+					if !matchedFlag[idx] {
+						repIdx = idx
+						break
+					}
+				}
+				if repIdx < 0 {
+					delete(buckets4, key)
 					continue
 				}
-				if m.matchAddr(b.rep) {
-					views.buckets4[key] = nil
-					matched = append(matched, b.ips...)
+				if m.matchAddr(addrs[repIdx]) {
+					for _, idx := range idxs {
+						matchedFlag[idx] = true
+					}
+					delete(buckets4, key)
 				}
 			}
 		} else {
-			for ipx, ip := range views.precise4 {
-				if ip == nil {
-					continue
-				}
-				if m.matchAddr(ipx) {
-					views.precise4[ipx] = nil
-					matched = append(matched, ip)
+			for i := range ips {
+				if !matchedFlag[i] && addrs[i].Is4() && m.matchAddr(addrs[i]) {
+					matchedFlag[i] = true
 				}
 			}
 		}
 
 		if m.ipset.max6 <= 64 {
-			for key, b := range views.buckets6 {
-				if b == nil {
+			buildBuckets()
+			for key, idxs := range buckets6 {
+				repIdx := -1
+				for _, idx := range idxs {
+					if !matchedFlag[idx] {
+						repIdx = idx
+						break
+					}
+				}
+				if repIdx < 0 {
+					delete(buckets6, key)
 					continue
 				}
-				if m.matchAddr(b.rep) {
-					views.buckets6[key] = nil
-					matched = append(matched, b.ips...)
+				if m.matchAddr(addrs[repIdx]) {
+					for _, idx := range idxs {
+						matchedFlag[idx] = true
+					}
+					delete(buckets6, key)
 				}
 			}
 		} else {
-			for ipx, ip := range views.precise6 {
-				if ip == nil {
-					continue
-				}
-				if m.matchAddr(ipx) {
-					views.precise6[ipx] = nil
-					matched = append(matched, ip)
+			for i := range ips {
+				if !matchedFlag[i] && addrs[i].Is6() && m.matchAddr(addrs[i]) {
+					matchedFlag[i] = true
 				}
 			}
 		}
 	}
 
-	unmatched = make([]net.IP, 0, n-len(matched))
-	if views.buckets4 != nil {
-		for _, b := range views.buckets4 {
-			if b == nil {
-				continue
-			}
-			unmatched = append(unmatched, b.ips...)
+	var matchedCount, validCount int
+	for i := range ips {
+		if !addrs[i].IsValid() {
+			continue
+		}
+		validCount++
+		if matchedFlag[i] {
+			matchedCount++
 		}
 	}
-	if views.precise4 != nil {
-		for _, ip := range views.precise4 {
-			if ip == nil {
-				continue
-			}
+	matched = make([]net.IP, 0, matchedCount)
+	unmatched = make([]net.IP, 0, validCount-matchedCount)
+	for i, ip := range ips {
+		if !addrs[i].IsValid() {
+			continue
+		}
+		if matchedFlag[i] {
+			matched = append(matched, ip)
+		} else {
 			unmatched = append(unmatched, ip)
 		}
 	}
-	if views.buckets6 != nil {
-		for _, b := range views.buckets6 {
-			if b == nil {
-				continue
-			}
-			unmatched = append(unmatched, b.ips...)
-		}
-	}
-	if views.precise6 != nil {
-		for _, ip := range views.precise6 {
-			if ip == nil {
-				continue
-			}
-			unmatched = append(unmatched, ip)
-		}
-	}
-
 	return
-}
-
-type ipBucketViews struct {
-	buckets4, buckets6 map[[9]byte]*ipBucket
-	precise4, precise6 map[netip.Addr]net.IP
-}
-
-func (v *ipBucketViews) ensureForMatcher(m *HeuristicIPMatcher, ips []net.IP) {
-	needHeur4 := m.ipset.max4 <= 24 && v.buckets4 == nil
-	needHeur6 := m.ipset.max6 <= 64 && v.buckets6 == nil
-	needPrec4 := m.ipset.max4 > 24 && v.precise4 == nil
-	needPrec6 := m.ipset.max6 > 64 && v.precise6 == nil
-
-	if !needHeur4 && !needHeur6 && !needPrec4 && !needPrec6 {
-		return
-	}
-
-	if needHeur4 {
-		v.buckets4 = make(map[[9]byte]*ipBucket, len(ips))
-	}
-	if needHeur6 {
-		v.buckets6 = make(map[[9]byte]*ipBucket, len(ips))
-	}
-	if needPrec4 {
-		v.precise4 = make(map[netip.Addr]net.IP, len(ips))
-	}
-	if needPrec6 {
-		v.precise6 = make(map[netip.Addr]net.IP, len(ips))
-	}
-
-	for _, ip := range ips {
-		key, ok := prefixKeyFromIP(ip)
-		if !ok {
-			continue // illegal ip, ignore
-		}
-
-		switch key[0] {
-		case 4:
-			var ipx netip.Addr
-			if needHeur4 {
-				b, exists := v.buckets4[key]
-				if !exists {
-					// build bucket
-					ipx, ok = netipx.FromStdIP(ip)
-					if !ok {
-						continue // illegal ip, ignore
-					}
-					b = &ipBucket{
-						rep: ipx,
-						ips: make([]net.IP, 0, 4), // for dns answer
-					}
-					v.buckets4[key] = b
-				}
-				b.ips = append(b.ips, ip)
-			}
-			if needPrec4 {
-				if !ipx.IsValid() {
-					ipx, ok = netipx.FromStdIP(ip)
-					if !ok {
-						continue // illegal ip, ignore
-					}
-				}
-				v.precise4[ipx] = ip
-			}
-		case 6:
-			var ipx netip.Addr
-			if needHeur6 {
-				b, exists := v.buckets6[key]
-				if !exists {
-					// build bucket
-					ipx, ok = netipx.FromStdIP(ip)
-					if !ok {
-						continue // illegal ip, ignore
-					}
-					b = &ipBucket{
-						rep: ipx,
-						ips: make([]net.IP, 0, 4), // for dns answer
-					}
-					v.buckets6[key] = b
-				}
-				b.ips = append(b.ips, ip)
-			}
-			if needPrec6 {
-				if !ipx.IsValid() {
-					ipx, ok = netipx.FromStdIP(ip)
-					if !ok {
-						continue // illegal ip, ignore
-					}
-				}
-				v.precise6[ipx] = ip
-			}
-		}
-	}
 }
 
 // ToggleReverse implements IPMatcher.
@@ -905,9 +841,8 @@ func (f *IPSetFactory) createFrom(yield func(func(*CIDR)) error) (*IPSet, error)
 		return nil, err
 	}
 
-	// peak mem
-	runtime.GC()
-	defer runtime.GC()
+	gcOnMobile()
+	defer gcOnMobile()
 
 	ipv4, err := ipv4Builder.IPSet()
 	if err != nil {

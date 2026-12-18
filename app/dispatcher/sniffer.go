@@ -11,6 +11,8 @@ import (
 	"github.com/xtls/xray-core/common/protocol/http"
 	"github.com/xtls/xray-core/common/protocol/quic"
 	"github.com/xtls/xray-core/common/protocol/tls"
+	"github.com/xtls/xray-core/core"
+	"github.com/xtls/xray-core/features/dns"
 )
 
 type SniffResult interface {
@@ -34,6 +36,16 @@ type Sniffer struct {
 }
 
 func NewSniffer(ctx context.Context) *Sniffer {
+	var fdns dns.FakeDNSEngine
+	if c := core.FromContext(ctx); c != nil {
+		if f := c.GetFeature((*dns.FakeDNSEngine)(nil)); f != nil {
+			fdns, _ = f.(dns.FakeDNSEngine)
+		}
+	}
+	return newSniffer(ctx, fdns)
+}
+
+func newSniffer(ctx context.Context, fdns dns.FakeDNSEngine) *Sniffer {
 	ret := &Sniffer{
 		sniffer: []protocolSnifferWithMetadata{
 			{func(c context.Context, b []byte) (SniffResult, error) { return http.SniffHTTP(b, c) }, false, net.Network_TCP},
@@ -43,7 +55,7 @@ func NewSniffer(ctx context.Context) *Sniffer {
 			{func(c context.Context, b []byte) (SniffResult, error) { return bittorrent.SniffUTP(b) }, false, net.Network_UDP},
 		},
 	}
-	if sniffer, err := newFakeDNSSniffer(ctx); err == nil {
+	if sniffer, ok := newFakeDNSSniffer(fdns); ok {
 		others := ret.sniffer
 		ret.sniffer = append(ret.sniffer, sniffer)
 		fakeDNSThenOthers, err := newFakeDNSThenOthers(ctx, sniffer, others)

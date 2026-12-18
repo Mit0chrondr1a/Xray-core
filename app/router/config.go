@@ -11,11 +11,12 @@ import (
 )
 
 type Rule struct {
-	Tag       string
-	RuleTag   string
-	Balancer  *Balancer
-	Condition Condition
-	Webhook   *WebhookNotifier
+	Tag         string
+	RuleTag     string
+	Balancer    *Balancer
+	Condition   Condition
+	Webhook     *WebhookNotifier
+	hasTargetIP bool
 }
 
 func (r *Rule) GetTag() (string, error) {
@@ -70,9 +71,13 @@ func (rr *RoutingRule) BuildCondition() (Condition, error) {
 	}
 
 	if len(rr.Attributes) > 0 {
-		configuredKeys := make(map[string]*regexp.Regexp)
+		configuredKeys := make(map[string]*regexp.Regexp, len(rr.Attributes))
 		for key, value := range rr.Attributes {
-			configuredKeys[strings.ToLower(key)] = regexp.MustCompile(value)
+			re, err := regexp.Compile(value)
+			if err != nil {
+				return nil, errors.New("invalid attribute regex for ", key).Base(err)
+			}
+			configuredKeys[strings.ToLower(key)] = re
 		}
 		conds.Add(&AttributeMatcher{configuredKeys})
 	}

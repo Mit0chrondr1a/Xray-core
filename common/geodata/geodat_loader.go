@@ -28,8 +28,14 @@ func checkFile(file, code string) error {
 	return nil
 }
 
+func gcOnMobile() {
+	if runtime.GOOS == "ios" || runtime.GOOS == "android" {
+		runtime.GC()
+	}
+}
+
 func loadFile(file, code string) ([]byte, error) {
-	runtime.GC() // peak mem
+	gcOnMobile()
 	r, size, err := filesystem.OpenAsset(file)
 	if err != nil {
 		return nil, errors.New("failed to open ", file).Base(err)
@@ -47,7 +53,7 @@ func loadIP(file, code string) ([]*CIDR, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer runtime.GC() // peak mem
+	defer gcOnMobile()
 	var geoip GeoIP
 	if err := proto.Unmarshal(bs, &geoip); err != nil {
 		return nil, errors.New("error unmarshal IP in ", file, ":", code).Base(err)
@@ -59,7 +65,7 @@ func loadIP(file, code string) ([]*CIDR, error) {
 // that has all the "@"-separated attrs. It decodes the entry while reading the file instead of
 // unmarshalling it into a []*Domain, so value is only valid during fn.
 func loadSite(file, code, attrs string, fn func(Domain_Type, []byte)) error {
-	runtime.GC() // peak mem
+	gcOnMobile()
 	r, size, err := filesystem.OpenAsset(file)
 	if err != nil {
 		return errors.New("failed to open ", file).Base(err)

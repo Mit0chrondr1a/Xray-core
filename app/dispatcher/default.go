@@ -39,17 +39,29 @@ type cachedReader struct {
 	cache  buf.MultiBuffer
 }
 
+const maxSniffCacheBytes = 32767
+
 func (r *cachedReader) Cache(b *buf.Buffer, deadline time.Duration) error {
+	r.Lock()
+	cacheLen := r.cache.Len()
+	r.Unlock()
+	if cacheLen >= maxSniffCacheBytes {
+		return errSniffingTimeout
+	}
+
 	mb, err := r.reader.ReadMultiBufferTimeout(deadline)
-	if err != nil {
+	if mb.IsEmpty() {
+		buf.ReleaseMulti(mb)
 		return err
 	}
 	r.Lock()
-	if !mb.IsEmpty() {
-		r.cache, _ = buf.MergeMulti(r.cache, mb)
+	r.cache, _ = buf.MergeMulti(r.cache, mb)
+	if err != nil {
+		r.Unlock()
+		return err
 	}
 	b.Clear()
-	rawBytes := b.Extend(min(r.cache.Len(), b.Cap()))
+	rawBytes := b.ExtendNoClear(min(r.cache.Len(), b.Cap()))
 	n := r.cache.Copy(rawBytes)
 	b.Resize(0, int32(n))
 	r.Unlock()
@@ -223,6 +235,10 @@ func WrapLink(ctx context.Context, policyManager policy.Manager, statsManager st
 
 	if reader, ok := link.Reader.(nativeReader); ok {
 		reader.SetUplinkCounter(uplinkCounter)
+	} else if twr, ok := link.Reader.(*buf.TimeoutWrapperReader); ok {
+		if twr.Counter == nil && uplinkCounter != nil {
+			twr.Counter = uplinkCounter
+		}
 	} else {
 		link.Reader = &buf.TimeoutWrapperReader{Reader: link.Reader, Counter: uplinkCounter}
 	}
@@ -316,7 +332,7 @@ func (d *DefaultDispatcher) Dispatch(ctx context.Context, destination net.Destin
 				reader: outbound.Reader.(*pipe.Reader),
 			}
 			outbound.Reader = cReader
-			result, err := sniffer(ctx, cReader, sniffingRequest.MetadataOnly, destination.Network)
+			result, err := sniffer(ctx, cReader, sniffingRequest.MetadataOnly, destination.Network, d.fdns)
 			if err == nil {
 				content.Protocol = result.Protocol()
 			}
@@ -371,7 +387,7 @@ func (d *DefaultDispatcher) DispatchLink(ctx context.Context, destination net.De
 			reader: outbound.Reader.(buf.TimeoutReader),
 		}
 		outbound.Reader = cReader
-		result, err := sniffer(ctx, cReader, sniffingRequest.MetadataOnly, destination.Network)
+		result, err := sniffer(ctx, cReader, sniffingRequest.MetadataOnly, destination.Network, d.fdns)
 		if err == nil {
 			content.Protocol = result.Protocol()
 		}
@@ -399,21 +415,26 @@ func (d *DefaultDispatcher) DispatchLink(ctx context.Context, destination net.De
 	return nil
 }
 
-func sniffer(ctx context.Context, cReader *cachedReader, metadataOnly bool, network net.Network) (SniffResult, error) {
-	payload := buf.NewWithSize(32767)
-	defer payload.Release()
+func sniffer(ctx context.Context, cReader *cachedReader, metadataOnly bool, network net.Network, fdns dns.FakeDNSEngine) (SniffResult, error) {
+	s := newSniffer(ctx, fdns)
 
-	sniffer := NewSniffer(ctx)
-
-	metaresult, metadataErr := sniffer.SniffMetadata(ctx)
+	var metaresult SniffResult
+	var metadataErr error = errUnknownContent
+	if fdns != nil {
+		metaresult, metadataErr = s.SniffMetadata(ctx)
+	}
 
 	if metadataOnly {
 		return metaresult, metadataErr
 	}
 
+	payload := buf.NewWithSize(maxSniffCacheBytes)
+	defer payload.Release()
+
 	contentResult, contentErr := func() (SniffResult, error) {
 		cacheDeadline := 200 * time.Millisecond
 		totalAttempt := 0
+		needMoreAttempts := 0
 		for {
 			select {
 			case <-ctx.Done():
@@ -428,12 +449,15 @@ func sniffer(ctx context.Context, cReader *cachedReader, metadataOnly bool, netw
 				cacheDeadline -= cachingTimeElapsed
 
 				if !payload.IsEmpty() {
-					result, err := sniffer.Sniff(ctx, payload.Bytes(), network)
+					result, err := s.Sniff(ctx, payload.Bytes(), network)
 					switch err {
 					case common.ErrNoClue: // No Clue: protocol not matches, and sniffer cannot determine whether there will be a match or not
 						totalAttempt++
 					case protocol.ErrProtoNeedMoreData: // Protocol Need More Data: protocol matches, but need more data to complete sniffing
-						// in this case, do not add totalAttempt(allow to read until timeout)
+						needMoreAttempts++
+						if needMoreAttempts >= 8 || payload.Len() >= maxSniffCacheBytes {
+							return nil, errSniffingTimeout
+						}
 					default:
 						return result, err
 					}
