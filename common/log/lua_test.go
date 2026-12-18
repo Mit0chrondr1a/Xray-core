@@ -19,8 +19,8 @@ func (h *luaLogHandler) Handle(msg Message) {
 }
 
 func TestLuaLog(t *testing.T) {
-	previous := logHandler.Load()
-	t.Cleanup(func() { logHandler.Store(previous) })
+	previous := currentHandler.Load()
+	t.Cleanup(func() { currentHandler.Store(previous) })
 	handler := &luaLogHandler{}
 	RegisterHandler(handler)
 
@@ -123,8 +123,8 @@ type luaSeverityLogHandler struct {
 func (h *luaSeverityLogHandler) Severity() Severity { return h.level }
 
 func TestLuaLogSeverity(t *testing.T) {
-	previous := logHandler.Load()
-	t.Cleanup(func() { logHandler.Store(previous) })
+	previous := currentHandler.Load()
+	t.Cleanup(func() { currentHandler.Store(previous) })
 	L := lua.NewState()
 	defer L.Close()
 	RegisterLua(L)
@@ -178,8 +178,8 @@ func BenchmarkLuaLogFiltered(b *testing.B) {
 }
 
 func benchmarkLuaLog(b *testing.B, level Severity) {
-	previous := logHandler.Load()
-	b.Cleanup(func() { logHandler.Store(previous) })
+	previous := currentHandler.Load()
+	b.Cleanup(func() { currentHandler.Store(previous) })
 	RegisterHandler(luaDiscardLogHandler{level: level})
 	L := lua.NewState()
 	defer L.Close()

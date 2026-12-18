@@ -4,12 +4,31 @@ package errors // import "github.com/xtls/xray-core/common/errors"
 import (
 	"context"
 	"runtime"
+	"slices"
 	"strings"
+	"sync"
 
 	c "github.com/xtls/xray-core/common/ctx"
 	"github.com/xtls/xray-core/common/log"
 	"github.com/xtls/xray-core/common/serial"
 )
+
+var callerPkgCache sync.Map
+
+func callerPackage(pc uintptr) string {
+	if cached, ok := callerPkgCache.Load(pc); ok {
+		return cached.(string)
+	}
+	details := runtime.FuncForPC(pc).Name()
+	if len(details) >= trim {
+		details = details[trim:]
+	}
+	if i := strings.Index(details, "."); i > 0 {
+		details = details[:i]
+	}
+	callerPkgCache.Store(pc, details)
+	return details
+}
 
 const trim = len("github.com/xtls/xray-core/")
 
@@ -78,49 +97,65 @@ type ExportOption func(*ExportOptionHolder)
 // New returns a new error object with message formed from given arguments.
 func New(msg ...interface{}) *Error {
 	pc, _, _, _ := runtime.Caller(1)
-	details := runtime.FuncForPC(pc).Name()
-	if len(details) >= trim {
-		details = details[trim:]
-	}
-	i := strings.Index(details, ".")
-	if i > 0 {
-		details = details[:i]
-	}
 	return &Error{
 		message: msg,
-		caller:  details,
+		caller:  callerPackage(pc),
 	}
 }
 
 func LogDebug(ctx context.Context, msg ...interface{}) {
+	if log.GetSeverity() < log.Severity_Debug {
+		return
+	}
 	doLog(ctx, nil, log.Severity_Debug, msg...)
 }
 
 func LogDebugInner(ctx context.Context, inner error, msg ...interface{}) {
+	if log.GetSeverity() < log.Severity_Debug {
+		return
+	}
 	doLog(ctx, inner, log.Severity_Debug, msg...)
 }
 
 func LogInfo(ctx context.Context, msg ...interface{}) {
+	if log.GetSeverity() < log.Severity_Info {
+		return
+	}
 	doLog(ctx, nil, log.Severity_Info, msg...)
 }
 
 func LogInfoInner(ctx context.Context, inner error, msg ...interface{}) {
+	if log.GetSeverity() < log.Severity_Info {
+		return
+	}
 	doLog(ctx, inner, log.Severity_Info, msg...)
 }
 
 func LogWarning(ctx context.Context, msg ...interface{}) {
+	if log.GetSeverity() < log.Severity_Warning {
+		return
+	}
 	doLog(ctx, nil, log.Severity_Warning, msg...)
 }
 
 func LogWarningInner(ctx context.Context, inner error, msg ...interface{}) {
+	if log.GetSeverity() < log.Severity_Warning {
+		return
+	}
 	doLog(ctx, inner, log.Severity_Warning, msg...)
 }
 
 func LogError(ctx context.Context, msg ...interface{}) {
+	if log.GetSeverity() < log.Severity_Error {
+		return
+	}
 	doLog(ctx, nil, log.Severity_Error, msg...)
 }
 
 func LogErrorInner(ctx context.Context, inner error, msg ...interface{}) {
+	if log.GetSeverity() < log.Severity_Error {
+		return
+	}
 	doLog(ctx, inner, log.Severity_Error, msg...)
 }
 
@@ -129,17 +164,9 @@ func doLog(ctx context.Context, inner error, severity log.Severity, msg ...inter
 		return
 	}
 	pc, _, _, _ := runtime.Caller(2)
-	details := runtime.FuncForPC(pc).Name()
-	if len(details) >= trim {
-		details = details[trim:]
-	}
-	i := strings.Index(details, ".")
-	if i > 0 {
-		details = details[:i]
-	}
 	err := &Error{
-		message: msg,
-		caller:  details,
+		message: slices.Clone(msg),
+		caller:  callerPackage(pc),
 		inner:   inner,
 	}
 	if ctx != nil && ctx != context.Background() {

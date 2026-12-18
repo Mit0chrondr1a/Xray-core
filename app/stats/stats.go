@@ -50,6 +50,13 @@ func (m *Manager) RegisterCounter(name string) (stats.Counter, error) {
 
 // GetOrRegisterCounter implements stats.Manager.
 func (m *Manager) GetOrRegisterCounter(name string) (stats.Counter, error) {
+	m.access.RLock()
+	c, found := m.counters[name]
+	m.access.RUnlock()
+	if found {
+		return c, nil
+	}
+
 	m.access.Lock()
 	defer m.access.Unlock()
 
@@ -57,7 +64,7 @@ func (m *Manager) GetOrRegisterCounter(name string) (stats.Counter, error) {
 		return c, nil
 	}
 	errors.LogDebug(context.Background(), "create new counter ", name)
-	c := new(Counter)
+	c = new(Counter)
 	m.counters[name] = c
 	return c, nil
 }
@@ -113,6 +120,13 @@ func (m *Manager) RegisterOnlineMap(name string) (stats.OnlineMap, error) {
 
 // GetOrRegisterOnlineMap implements stats.Manager.
 func (m *Manager) GetOrRegisterOnlineMap(name string) (stats.OnlineMap, error) {
+	m.access.RLock()
+	om, found := m.onlineMaps[name]
+	m.access.RUnlock()
+	if found {
+		return om, nil
+	}
+
 	m.access.Lock()
 	defer m.access.Unlock()
 
@@ -120,7 +134,7 @@ func (m *Manager) GetOrRegisterOnlineMap(name string) (stats.OnlineMap, error) {
 		return om, nil
 	}
 	errors.LogDebug(context.Background(), "create new OnlineMap ", name)
-	om := NewOnlineMap()
+	om = NewOnlineMap()
 	m.onlineMaps[name] = om
 	return om, nil
 }
@@ -179,6 +193,13 @@ func (m *Manager) RegisterChannel(name string) (stats.Channel, error) {
 
 // GetOrRegisterChannel implements stats.Manager.
 func (m *Manager) GetOrRegisterChannel(name string) (stats.Channel, error) {
+	m.access.RLock()
+	c, found := m.channels[name]
+	m.access.RUnlock()
+	if found {
+		return c, nil
+	}
+
 	m.access.Lock()
 	defer m.access.Unlock()
 
@@ -186,7 +207,7 @@ func (m *Manager) GetOrRegisterChannel(name string) (stats.Channel, error) {
 		return c, nil
 	}
 	errors.LogDebug(context.Background(), "create new channel ", name)
-	c := NewChannel(&ChannelConfig{BufferSize: 64, Blocking: false})
+	c = NewChannel(&ChannelConfig{BufferSize: 64, Blocking: false})
 	if m.running {
 		// Start before publishing so no goroutine can observe an unstarted channel.
 		if err := c.Start(); err != nil {

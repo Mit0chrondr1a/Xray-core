@@ -34,6 +34,29 @@ func TestActivityTimerUpdate(t *testing.T) {
 	runtime.KeepAlive(timer)
 }
 
+func TestActivityTimerTimeoutOnlyOutlivesParentContext(t *testing.T) {
+	parentCtx, parentCancel := context.WithCancel(context.Background())
+	outCtx, outCancel := context.WithCancel(context.Background())
+	defer outCancel()
+
+	timer := CancelAfterInactivity(parentCtx, outCancel, 2*time.Second)
+	defer timer.SetTimeout(0)
+
+	parentCancel()
+	time.Sleep(20 * time.Millisecond)
+
+	if outCtx.Err() != nil {
+		t.Fatal("parent ctx cancellation must not fire TimeoutOnly timer")
+	}
+
+	timer.SetTimeout(30 * time.Millisecond)
+	select {
+	case <-outCtx.Done():
+	case <-time.After(time.Second):
+		t.Fatal("expected TimeoutOnly timer to fire SetTimeout(30ms) after parent ctx canceled")
+	}
+}
+
 func TestActivityTimerNonBlocking(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	timer := CancelAfterInactivity(ctx, cancel, 0)

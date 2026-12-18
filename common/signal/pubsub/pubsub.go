@@ -36,8 +36,9 @@ func (s *Subscriber) IsClosed() bool {
 
 type Service struct {
 	sync.RWMutex
-	subs  map[string][]*Subscriber
-	ctask *task.Periodic
+	subs   map[string][]*Subscriber
+	ctask  *task.Periodic
+	closed bool
 }
 
 func NewService() *Service {
@@ -87,10 +88,22 @@ func (s *Service) Subscribe(name string) *Subscriber {
 		done:   done.New(),
 	}
 	s.Lock()
+	if s.closed {
+		s.Unlock()
+		_ = sub.Close()
+		return sub
+	}
 	s.subs[name] = append(s.subs[name], sub)
-	s.Unlock()
 	common.Must(s.ctask.Start())
+	s.Unlock()
 	return sub
+}
+
+func (s *Service) Close() error {
+	s.Lock()
+	s.closed = true
+	s.Unlock()
+	return s.ctask.Close()
 }
 
 func (s *Service) Publish(name string, message interface{}) {

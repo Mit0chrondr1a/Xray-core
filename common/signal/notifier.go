@@ -5,6 +5,11 @@ type Notifier struct {
 	c chan struct{}
 }
 
+// Init initializes a Notifier in-place.
+func (n *Notifier) Init() {
+	n.c = make(chan struct{}, 1)
+}
+
 // NewNotifier creates a new Notifier.
 func NewNotifier() *Notifier {
 	return &Notifier{

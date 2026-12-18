@@ -16,7 +16,7 @@ type ActivityUpdater interface {
 
 type ActivityTimer struct {
 	mu        sync.RWMutex
-	updated   chan struct{}
+	updated   atomic.Bool
 	checkTask *task.Periodic
 	onTimeout func()
 	consumed  atomic.Bool
@@ -24,16 +24,13 @@ type ActivityTimer struct {
 }
 
 func (t *ActivityTimer) Update() {
-	select {
-	case t.updated <- struct{}{}:
-	default:
+	if !t.updated.Load() {
+		t.updated.Store(true)
 	}
 }
 
 func (t *ActivityTimer) check() error {
-	select {
-	case <-t.updated:
-	default:
+	if !t.updated.Swap(false) {
 		t.finish()
 	}
 	return nil
@@ -43,9 +40,8 @@ func (t *ActivityTimer) finish() {
 	t.once.Do(func() {
 		t.consumed.Store(true)
 		t.mu.Lock()
-		defer t.mu.Unlock()
-
 		common.CloseIfExists(t.checkTask)
+		t.mu.Unlock()
 		t.onTimeout()
 	})
 }
@@ -76,7 +72,6 @@ func (t *ActivityTimer) SetTimeout(timeout time.Duration) {
 
 func CancelAfterInactivity(ctx context.Context, cancel context.CancelFunc, timeout time.Duration) *ActivityTimer {
 	timer := &ActivityTimer{
-		updated:   make(chan struct{}, 1),
 		onTimeout: cancel,
 	}
 	timer.SetTimeout(timeout)

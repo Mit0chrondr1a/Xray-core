@@ -11,6 +11,11 @@ type Instance struct {
 	closed bool
 }
 
+// Init initializes a Done instance in-place.
+func (d *Instance) Init() {
+	d.c = make(chan struct{})
+}
+
 // New returns a new Done.
 func New() *Instance {
 	return &Instance{

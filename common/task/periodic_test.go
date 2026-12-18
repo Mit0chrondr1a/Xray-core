@@ -1,6 +1,8 @@
 package task_test
 
 import (
+	"errors"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -43,5 +45,40 @@ func TestPeriodicTaskStop(t *testing.T) {
 
 	common.Must(task.Start())
 	waitForAtLeast(stopped+2, 250*time.Millisecond)
+	common.Must(task.Close())
+}
+
+func TestPeriodicStartDuringFailingExecuteKeepsRunning(t *testing.T) {
+	entered := make(chan struct{}, 1)
+	release := make(chan struct{})
+	var calls atomic.Int32
+	var once sync.Once
+
+	task := &Periodic{
+		Interval: 10 * time.Millisecond,
+		Execute: func() error {
+			n := calls.Add(1)
+			if n == 1 {
+				once.Do(func() { close(entered) })
+				<-release
+				return errors.New("empty")
+			}
+			return nil
+		},
+	}
+
+	common.Must(task.Start())
+	<-entered
+	// Concurrent Start() while first Execute() is failing must keep task scheduled.
+	common.Must(task.Start())
+	close(release)
+
+	deadline := time.Now().Add(time.Second)
+	for calls.Load() < 2 {
+		if time.Now().After(deadline) {
+			t.Fatalf("expected second execution after concurrent Start, got calls=%d", calls.Load())
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
 	common.Must(task.Close())
 }

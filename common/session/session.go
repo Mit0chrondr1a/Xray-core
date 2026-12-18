@@ -4,6 +4,8 @@ package session // import "github.com/xtls/xray-core/common/session"
 import (
 	"context"
 	"math/rand"
+	"sync/atomic"
+	"unsafe"
 
 	c "github.com/xtls/xray-core/common/ctx"
 	"github.com/xtls/xray-core/common/errors"
@@ -56,6 +58,14 @@ type Inbound struct {
 	// CanSpliceCopy is a property for this connection
 	// 1 = can, 2 = after processing protocol info should be able to, 3 = cannot
 	CanSpliceCopy int
+}
+
+func LoadCanSpliceCopy(p *int) int {
+	return int(atomic.LoadUintptr((*uintptr)(unsafe.Pointer(p))))
+}
+
+func StoreCanSpliceCopy(p *int, v int) {
+	atomic.StoreUintptr((*uintptr)(unsafe.Pointer(p)), uintptr(v))
 }
 
 // Outbound is the metadata of an outbound connection.
