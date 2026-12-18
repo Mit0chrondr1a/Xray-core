@@ -25,12 +25,20 @@ func (r *posixReader) Init(bs []*Buffer) {
 	r.iovecs = iovecs
 }
 
-func (r *posixReader) Read(fd uintptr) int32 {
-	n, _, e := syscall.Syscall(syscall.SYS_READV, fd, uintptr(unsafe.Pointer(&r.iovecs[0])), uintptr(len(r.iovecs)))
-	if e != 0 {
-		return -1
+func (r *posixReader) Read(fd uintptr) (int32, bool, error) {
+	for {
+		n, _, e := syscall.Syscall(syscall.SYS_READV, fd, uintptr(unsafe.Pointer(&r.iovecs[0])), uintptr(len(r.iovecs)))
+		if e == 0 {
+			return int32(n), true, nil
+		}
+		if e == syscall.EINTR {
+			continue
+		}
+		if e == syscall.EAGAIN || e == syscall.EWOULDBLOCK {
+			return 0, false, nil
+		}
+		return 0, true, e
 	}
-	return int32(n)
 }
 
 func (r *posixReader) Clear() {

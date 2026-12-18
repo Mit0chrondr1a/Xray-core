@@ -4,6 +4,7 @@ import (
 	"errors"
 	"io"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/xtls/xray-core/common"
@@ -32,12 +33,16 @@ func (o *pipeOption) isFull(curSize int32) bool {
 type pipe struct {
 	sync.Mutex
 	data        buf.MultiBuffer
-	readSignal  *signal.Notifier
-	writeSignal *signal.Notifier
-	done        *done.Instance
+	dataLen     atomic.Int32
+	waitWriters int32
+	readSignal  signal.Notifier
+	writeSignal signal.Notifier
+	done        done.Instance
 	errChan     chan error
 	option      pipeOption
 	state       state
+	reader      Reader
+	writer      Writer
 }
 
 var (
@@ -46,17 +51,13 @@ var (
 )
 
 func (p *pipe) Len() int32 {
-	data := p.data
-	if data == nil {
-		return 0
-	}
-	return data.Len()
+	return p.dataLen.Load()
 }
 
 func (p *pipe) getState(forRead bool) error {
 	switch p.state {
 	case open:
-		if !forRead && p.option.isFull(p.data.Len()) {
+		if !forRead && p.option.isFull(p.dataLen.Load()) {
 			return errBufferFull
 		}
 		return nil
@@ -75,24 +76,28 @@ func (p *pipe) getState(forRead bool) error {
 	}
 }
 
-func (p *pipe) readMultiBufferInternal() (buf.MultiBuffer, error) {
+func (p *pipe) readMultiBufferInternal() (buf.MultiBuffer, error, bool) {
 	p.Lock()
 	defer p.Unlock()
 
+	notifyWrite := p.waitWriters > 0
 	if err := p.getState(true); err != nil {
-		return nil, err
+		return nil, err, notifyWrite
 	}
 
 	data := p.data
 	p.data = nil
-	return data, nil
+	p.dataLen.Store(0)
+	return data, nil, notifyWrite
 }
 
 func (p *pipe) ReadMultiBuffer() (buf.MultiBuffer, error) {
 	for {
-		data, err := p.readMultiBufferInternal()
-		if data != nil || err != nil {
+		data, err, notifyWrite := p.readMultiBufferInternal()
+		if notifyWrite {
 			p.writeSignal.Signal()
+		}
+		if data != nil || err != nil {
 			return data, err
 		}
 
@@ -106,50 +111,79 @@ func (p *pipe) ReadMultiBuffer() (buf.MultiBuffer, error) {
 }
 
 func (p *pipe) ReadMultiBufferTimeout(d time.Duration) (buf.MultiBuffer, error) {
+	data, err, notifyWrite := p.readMultiBufferInternal()
+	if notifyWrite {
+		p.writeSignal.Signal()
+	}
+	if data != nil || err != nil {
+		return data, err
+	}
+
 	timer := time.NewTimer(d)
 	defer timer.Stop()
 
 	for {
-		data, err := p.readMultiBufferInternal()
-		if data != nil || err != nil {
-			p.writeSignal.Signal()
-			return data, err
-		}
-
 		select {
 		case <-p.readSignal.Wait():
 		case <-p.done.Wait():
+		case err = <-p.errChan:
+			return nil, err
 		case <-timer.C:
 			return nil, buf.ErrReadTimeout
+		}
+
+		data, err, notifyWrite = p.readMultiBufferInternal()
+		if notifyWrite {
+			p.writeSignal.Signal()
+		}
+		if data != nil || err != nil {
+			return data, err
 		}
 	}
 }
 
-func (p *pipe) writeMultiBufferInternal(mb buf.MultiBuffer) error {
+func (p *pipe) writeMultiBufferInternal(mb buf.MultiBuffer, wasWaiting bool) (error, bool, bool) {
 	p.Lock()
 	defer p.Unlock()
 
+	if wasWaiting {
+		p.waitWriters--
+	}
 	if err := p.getState(false); err != nil {
-		return err
+		if err == errBufferFull && !p.option.discardOverflow {
+			p.waitWriters++
+		}
+		return err, false, false
 	}
 
-	if p.data == nil {
+	wasEmpty := p.data == nil
+	if wasEmpty {
 		p.data = mb
 	} else {
 		p.data, _ = buf.MergeMulti(p.data, mb)
 	}
-	return nil
+	newLen := p.data.Len()
+	p.dataLen.Store(newLen)
+	return nil, wasEmpty, p.waitWriters > 0 && !p.option.isFull(newLen)
 }
 
 func (p *pipe) WriteMultiBuffer(mb buf.MultiBuffer) error {
 	if mb.IsEmpty() {
+		buf.ReleaseMulti(mb)
 		return nil
 	}
 
+	waiting := false
 	for {
-		err := p.writeMultiBufferInternal(mb)
+		err, notifyRead, notifyNextWriter := p.writeMultiBufferInternal(mb, waiting)
+		waiting = false
 		if err == nil {
-			p.readSignal.Signal()
+			if notifyRead {
+				p.readSignal.Signal()
+			}
+			if notifyNextWriter {
+				p.writeSignal.Signal()
+			}
 			return nil
 		}
 
@@ -158,10 +192,14 @@ func (p *pipe) WriteMultiBuffer(mb buf.MultiBuffer) error {
 				buf.ReleaseMulti(mb)
 				return nil
 			}
+			waiting = true
 			select {
 			case <-p.writeSignal.Wait():
 				continue
 			case <-p.done.Wait():
+				p.Lock()
+				p.waitWriters--
+				p.Unlock()
 				buf.ReleaseMulti(mb)
 				return io.ErrClosedPipe
 			}
@@ -194,6 +232,7 @@ func (p *pipe) Interrupt() {
 	if !p.data.IsEmpty() {
 		buf.ReleaseMulti(p.data)
 		p.data = nil
+		p.dataLen.Store(0)
 		if p.state == closed {
 			p.state = errord
 		}

@@ -136,6 +136,18 @@ func (b *Buffer) Extend(n int32) []byte {
 	return ext
 }
 
+// ExtendNoClear increases the buffer size by n bytes without zeroing, and returns the extended part.
+// Callers must overwrite the entire returned slice before reading.
+func (b *Buffer) ExtendNoClear(n int32) []byte {
+	end := b.end + n
+	if end > int32(len(b.v)) {
+		panic("extending out of bound")
+	}
+	ext := b.v[b.end:end]
+	b.end = end
+	return ext
+}
+
 // BytesRange returns a slice of this buffer with given from and to boundary.
 func (b *Buffer) BytesRange(from, to int32) []byte {
 	if from < 0 {
@@ -264,7 +276,12 @@ func (b *Buffer) WriteByte(v byte) error {
 
 // WriteString implements io.StringWriter.
 func (b *Buffer) WriteString(s string) (int, error) {
-	return b.Write([]byte(s))
+	nBytes := copy(b.v[b.end:], s)
+	b.end += int32(nBytes)
+	if nBytes < len(s) {
+		return nBytes, ErrBufferFull
+	}
+	return nBytes, nil
 }
 
 // ReadByte implements io.ByteReader

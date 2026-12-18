@@ -110,6 +110,8 @@ func copyInternalNoOptions(reader Reader, writer Writer) error {
 			if werr := writer.WriteMultiBuffer(buffer); werr != nil {
 				return writeError{werr}
 			}
+		} else {
+			ReleaseMulti(buffer)
 		}
 
 		if err != nil {
@@ -137,6 +139,8 @@ func copyInternal(reader Reader, writer Writer, handler *copyHandler) error {
 			if werr := writer.WriteMultiBuffer(buffer); werr != nil {
 				return writeError{werr}
 			}
+		} else {
+			ReleaseMulti(buffer)
 		}
 
 		if err != nil {
@@ -171,8 +175,12 @@ func CopyOnceTimeout(reader Reader, writer Writer, timeout time.Duration) error 
 		return ErrNotTimeoutReader
 	}
 	mb, err := timeoutReader.ReadMultiBufferTimeout(timeout)
-	if err != nil {
+	if !mb.IsEmpty() {
+		if werr := writer.WriteMultiBuffer(mb); werr != nil {
+			return werr
+		}
 		return err
 	}
-	return writer.WriteMultiBuffer(mb)
+	ReleaseMulti(mb)
+	return err
 }

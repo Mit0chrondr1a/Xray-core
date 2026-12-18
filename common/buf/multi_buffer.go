@@ -192,10 +192,17 @@ func Compact(mb MultiBuffer) MultiBuffer {
 	}
 
 	mb2 := make(MultiBuffer, 0, len(mb))
-	last := mb[0]
+	var last *Buffer
 
-	for i := 1; i < len(mb); i++ {
-		curr := mb[i]
+	for _, curr := range mb {
+		if curr == nil || curr.IsEmpty() {
+			curr.Release()
+			continue
+		}
+		if last == nil {
+			last = curr
+			continue
+		}
 		if curr.Len() > last.Available() {
 			mb2 = append(mb2, last)
 			last = curr
@@ -205,7 +212,9 @@ func Compact(mb MultiBuffer) MultiBuffer {
 		}
 	}
 
-	mb2 = append(mb2, last)
+	if last != nil {
+		mb2 = append(mb2, last)
+	}
 	return mb2
 }
 
@@ -229,7 +238,7 @@ func SplitSize(mb MultiBuffer, size int32) (MultiBuffer, MultiBuffer) {
 
 	if mb[0].Len() > size {
 		b := New()
-		copy(b.Extend(size), mb[0].BytesTo(size))
+		copy(b.ExtendNoClear(size), mb[0].BytesTo(size))
 		mb[0].Advance(size)
 		return mb, MultiBuffer{b}
 	}

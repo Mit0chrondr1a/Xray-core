@@ -74,15 +74,17 @@ func (r *BufferedReader) Read(b []byte) (int, error) {
 	}
 
 	mb, err := r.Reader.ReadMultiBuffer()
-	if err != nil {
-		return 0, err
-	}
-
-	mb, nBytes := spliter(mb, b)
 	if !mb.IsEmpty() {
-		r.Buffer = mb
+		mb, nBytes := spliter(mb, b)
+		if !mb.IsEmpty() {
+			r.Buffer = mb
+			return nBytes, nil
+		}
+		ReleaseMulti(mb)
+		return nBytes, err
 	}
-	return nBytes, nil
+	ReleaseMulti(mb)
+	return 0, err
 }
 
 // ReadMultiBuffer implements Reader.
@@ -101,6 +103,7 @@ func (r *BufferedReader) ReadAtMost(size int32) (MultiBuffer, error) {
 	if r.Buffer.IsEmpty() {
 		mb, err := r.Reader.ReadMultiBuffer()
 		if mb.IsEmpty() && err != nil {
+			ReleaseMulti(mb)
 			return nil, err
 		}
 		r.Buffer = mb
@@ -118,11 +121,12 @@ func (r *BufferedReader) writeToInternal(writer io.Writer) (int64, error) {
 	mbWriter := NewWriter(writer)
 	var sc SizeCounter
 	if r.Buffer != nil {
-		sc.Size = int64(r.Buffer.Len())
-		if err := mbWriter.WriteMultiBuffer(r.Buffer); err != nil {
+		buffered := r.Buffer
+		r.Buffer = nil
+		sc.Size = int64(buffered.Len())
+		if err := mbWriter.WriteMultiBuffer(buffered); err != nil {
 			return 0, err
 		}
-		r.Buffer = nil
 	}
 
 	err := Copy(r.Reader, mbWriter, CountSize(&sc))
@@ -156,6 +160,9 @@ type SingleReader struct {
 // ReadMultiBuffer implements Reader.
 func (r *SingleReader) ReadMultiBuffer() (MultiBuffer, error) {
 	b, err := ReadBuffer(r.Reader)
+	if b == nil {
+		return nil, err
+	}
 	return MultiBuffer{b}, err
 }
 

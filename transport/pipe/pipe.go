@@ -3,8 +3,6 @@ package pipe
 import (
 	"context"
 
-	"github.com/xtls/xray-core/common/signal"
-	"github.com/xtls/xray-core/common/signal/done"
 	"github.com/xtls/xray-core/features/policy"
 )
 
@@ -49,22 +47,20 @@ func OptionsFromContext(ctx context.Context) []Option {
 // New creates a new Reader and Writer that connects to each other.
 func New(opts ...Option) (*Reader, *Writer) {
 	p := &pipe{
-		readSignal:  signal.NewNotifier(),
-		writeSignal: signal.NewNotifier(),
-		done:        done.New(),
-		errChan:     make(chan error, 1),
+		errChan: make(chan error, 1),
 		option: pipeOption{
 			limit: -1,
 		},
 	}
+	p.readSignal.Init()
+	p.writeSignal.Init()
+	p.done.Init()
+	p.reader.pipe = p
+	p.writer.pipe = p
 
 	for _, opt := range opts {
 		opt(&p.option)
 	}
 
-	return &Reader{
-		pipe: p,
-	}, &Writer{
-		pipe: p,
-	}
+	return &p.reader, &p.writer
 }

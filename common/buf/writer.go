@@ -85,7 +85,6 @@ type BufferedWriter struct {
 func NewBufferedWriter(writer Writer) *BufferedWriter {
 	return &BufferedWriter{
 		writer:   writer,
-		buffer:   New(),
 		buffered: true,
 	}
 }
@@ -137,6 +136,7 @@ func (w *BufferedWriter) Write(b []byte) (int, error) {
 // WriteMultiBuffer implements Writer. It takes ownership of the given MultiBuffer.
 func (w *BufferedWriter) WriteMultiBuffer(b MultiBuffer) error {
 	if b.IsEmpty() {
+		ReleaseMulti(b)
 		return nil
 	}
 
@@ -183,6 +183,10 @@ func (w *BufferedWriter) Flush() error {
 
 func (w *BufferedWriter) flushInternal() error {
 	if w.buffer.IsEmpty() {
+		if w.buffer != nil {
+			w.buffer.Release()
+			w.buffer = nil
+		}
 		return nil
 	}
 
@@ -230,13 +234,27 @@ func (w *BufferedWriter) ReadFrom(reader io.Reader) (int64, error) {
 
 // Close implements io.Closable.
 func (w *BufferedWriter) Close() error {
-	if err := w.Flush(); err != nil {
-		return err
+	flushErr := w.Flush()
+	w.Lock()
+	if w.buffer != nil {
+		w.buffer.Release()
+		w.buffer = nil
 	}
-	return common.Close(w.writer)
+	w.Unlock()
+	closeErr := common.Close(w.writer)
+	if flushErr != nil {
+		return flushErr
+	}
+	return closeErr
 }
 
 func (w *BufferedWriter) Interrupt() {
+	w.Lock()
+	if w.buffer != nil {
+		w.buffer.Release()
+		w.buffer = nil
+	}
+	w.Unlock()
 	common.Interrupt(w.writer)
 }
 

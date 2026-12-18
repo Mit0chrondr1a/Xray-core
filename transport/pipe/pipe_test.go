@@ -151,3 +151,65 @@ func BenchmarkPipeReadWrite(b *testing.B) {
 		c = d
 	}
 }
+
+func TestPipeMultiWriterBackpressure(t *testing.T) {
+	pReader, pWriter := New(WithSizeLimit(10))
+
+	const numWriters = 4
+	const msgsPerWriter = 50
+	var errg errgroup.Group
+	for w := range numWriters {
+		errg.Go(func() error {
+			for i := range msgsPerWriter {
+				b := buf.New()
+				b.WriteString("abcdefghij")
+				_ = w
+				_ = i
+				if err := pWriter.WriteMultiBuffer(buf.MultiBuffer{b}); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+	}
+
+	doneClose := make(chan error, 1)
+	go func() {
+		err := errg.Wait()
+		_ = pWriter.Close()
+		doneClose <- err
+	}()
+
+	var totalBytes int32
+	deadline := time.After(5 * time.Second)
+	for {
+		readDone := make(chan struct{})
+		var mb buf.MultiBuffer
+		var rerr error
+		go func() {
+			mb, rerr = pReader.ReadMultiBuffer()
+			close(readDone)
+		}()
+		select {
+		case <-readDone:
+		case <-deadline:
+			t.Fatal("deadlock in multi-writer pipe backpressure")
+		}
+		totalBytes += mb.Len()
+		buf.ReleaseMulti(mb)
+		if rerr == io.EOF {
+			break
+		}
+		if rerr != nil {
+			t.Fatalf("unexpected read error: %v", rerr)
+		}
+	}
+
+	if err := <-doneClose; err != nil {
+		t.Fatalf("writer error: %v", err)
+	}
+	want := int32(numWriters * msgsPerWriter * 10)
+	if totalBytes != want {
+		t.Fatalf("got %d bytes, want %d", totalBytes, want)
+	}
+}
