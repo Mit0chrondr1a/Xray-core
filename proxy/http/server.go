@@ -102,9 +102,7 @@ func (s *Server) ProcessWithFirstbyte(ctx context.Context, network net.Network, 
 	}
 	var reader *bufio.Reader
 	if len(firstbyte) > 0 {
-		readerWithoutFirstbyte := bufio.NewReaderSize(readerOnly{conn}, buf.Size)
-		multiReader := io.MultiReader(bytes.NewReader(firstbyte), readerWithoutFirstbyte)
-		reader = bufio.NewReaderSize(multiReader, buf.Size)
+		reader = bufio.NewReaderSize(io.MultiReader(bytes.NewReader(firstbyte), readerOnly{conn}), buf.Size)
 	} else {
 		reader = bufio.NewReaderSize(readerOnly{conn}, buf.Size)
 	}
@@ -187,8 +185,8 @@ func (s *Server) handleConnect(ctx context.Context, _ *http.Request, buffer *buf
 		buffer = nil
 	}
 
-	if inbound.CanSpliceCopy == 2 {
-		inbound.CanSpliceCopy = 1
+	if session.LoadCanSpliceCopy(&inbound.CanSpliceCopy) == 2 {
+		session.StoreCanSpliceCopy(&inbound.CanSpliceCopy, 1)
 	}
 	if err := dispatcher.DispatchLink(
 		ctx, dest, &transport.Link{

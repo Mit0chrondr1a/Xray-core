@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -23,7 +24,6 @@ import (
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/common/signal"
 	"github.com/xtls/xray-core/common/task"
-	"github.com/xtls/xray-core/common/utils"
 	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/features/policy"
 	"github.com/xtls/xray-core/features/stats"
@@ -282,17 +282,27 @@ func (h *Handler) blackhole(ctx context.Context, input buf.Reader, output buf.Wr
 		mbc := buf.MultiBufferContainer{}
 		common.Must2(mbc.Write(rule.reply))
 		output.WriteMultiBuffer(mbc.MultiBuffer)
-		// Sleep a little here to make sure the reply is sent to client.
-		time.Sleep(time.Second)
+		t1 := time.NewTimer(time.Second)
+		select {
+		case <-t1.C:
+		case <-ctx.Done():
+			t1.Stop()
+			return nil
+		}
 	}
 	done := make(chan struct{})
 	go func() { // a DispatchLink inbound's reader ignores Interrupt, so don't wait for this copy
 		_ = buf.Copy(input, buf.Discard)
 		close(done)
 	}()
+	t2 := time.NewTimer(delay)
+	defer t2.Stop()
 	select {
 	case <-done:
-	case <-time.After(delay):
+	case <-ctx.Done():
+		common.Interrupt(input)
+		common.Interrupt(output)
+	case <-t2.C:
 		common.Interrupt(input)
 		common.Interrupt(output)
 		rule.log(ctx, "closed blackholed connection to blocked target: ", *dest)
@@ -317,7 +327,7 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 		return errors.New("target not specified.")
 	}
 	ob.Name = "freedom"
-	ob.CanSpliceCopy = 1
+	session.StoreCanSpliceCopy(&ob.CanSpliceCopy, 1)
 
 	if !h.usesDialerProxy && len(h.firewall) > 0 {
 		rule := h.firewall[0]
@@ -361,9 +371,14 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 	var conn stat.Connection
 	var blockedDest *net.Destination
 	var blockedRule *Firewall
+	var dnsChecked bool
+	var validatedIPs []net.Address
+	ipStart := 0
+	attempt := 0
 	err := retry.ExponentialBackoff(5, 100).On(func() error {
+		dialTarget := destination
 		if destination.Address.Family().IsDomain() {
-			if defaultRule != nil || len(h.firewall) > 0 {
+			if (defaultRule != nil || len(h.firewall) > 0) && !dnsChecked {
 				if strategy := h.resolveStrategy; strategy.HasStrategy() {
 					ips, err := internet.LookupForIP(destination.Address.Domain(), strategy, outGateway)
 					if err != nil { // non-force may still dial with system DNS
@@ -371,33 +386,45 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 						if strategy.ForceIP() {
 							return err // retry
 						}
-					}
-					for _, ip := range ips {
-						if addr := net.IPAddress(ip); addr != nil {
-							if rule := h.matchRule(destination.Network, addr, destination.Port, defaultRule); rule != nil && rule.action == RuleAction_Block {
-								blockedDest = &destination
-								blockedDest.Address = addr
-								blockedRule = rule
-								return nil
+					} else {
+						for _, ip := range ips {
+							if addr := net.IPAddress(ip); addr != nil {
+								if rule := h.matchRule(destination.Network, addr, destination.Port, defaultRule); rule != nil && rule.action == RuleAction_Block {
+									blockedDest = &destination
+									blockedDest.Address = addr
+									blockedRule = rule
+									return nil
+								}
+								validatedIPs = append(validatedIPs, addr)
 							}
 						}
+						dnsChecked = true
 					}
 				} else {
 					addrs, err := net.DefaultResolver.LookupIPAddr(ctx, destination.Address.Domain())
 					if err != nil { // dialer may retry DNS
 						errors.LogInfoInner(ctx, err, "failed to get IP address for domain ", destination.Address.Domain())
-					}
-					for _, addr := range addrs {
-						if ipAddr := net.IPAddress(addr.IP); ipAddr != nil {
-							if rule := h.matchRule(destination.Network, ipAddr, destination.Port, defaultRule); rule != nil && rule.action == RuleAction_Block {
-								blockedDest = &destination
-								blockedDest.Address = ipAddr
-								blockedRule = rule
-								return nil
+					} else {
+						for _, addr := range addrs {
+							if ipAddr := net.IPAddress(addr.IP); ipAddr != nil {
+								if rule := h.matchRule(destination.Network, ipAddr, destination.Port, defaultRule); rule != nil && rule.action == RuleAction_Block {
+									blockedDest = &destination
+									blockedDest.Address = ipAddr
+									blockedRule = rule
+									return nil
+								}
+								validatedIPs = append(validatedIPs, ipAddr)
 							}
 						}
+						dnsChecked = true
 					}
 				}
+				if len(validatedIPs) > 1 {
+					ipStart = dice.Roll(len(validatedIPs))
+				}
+			}
+			if !h.usesDialerProxy && len(validatedIPs) > 0 {
+				dialTarget.Address = validatedIPs[(ipStart+attempt)%len(validatedIPs)]
 			}
 		} else {
 			if rule := h.matchRule(destination.Network, destination.Address, destination.Port, defaultRule); rule != nil && rule.action == RuleAction_Block {
@@ -406,8 +433,9 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 				return nil
 			}
 		}
+		attempt++
 
-		rawConn, err := dialer.Dial(ctx, destination)
+		rawConn, err := dialer.Dial(ctx, dialTarget)
 		if err != nil {
 			return err
 		}
@@ -437,16 +465,19 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 	var newCancel context.CancelFunc
 	if session.TimeoutOnlyFromContext(ctx) {
 		newCtx, newCancel = context.WithCancel(context.Background())
+		defer newCancel()
 	}
 
 	plcy := h.policy()
 	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	timer := signal.CancelAfterInactivity(ctx, func() {
 		cancel()
 		if newCancel != nil {
 			newCancel()
 		}
 	}, plcy.Timeouts.ConnectionIdle)
+	defer timer.SetTimeout(0)
 
 	requestDone := func() error {
 		defer timer.SetTimeout(plcy.Timeouts.DownlinkOnly)
@@ -464,7 +495,7 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 				writer = buf.NewWriter(conn)
 			}
 		} else {
-			writer = NewPacketWriter(conn, h, defaultRule, UDPOverride, destination, outGateway)
+			writer = newPacketWriter(ctx, conn, h, defaultRule, UDPOverride, destination, outGateway)
 			if h.config.Noises != nil {
 				errors.LogDebug(ctx, "NOISE", h.config.Noises)
 				writer = &NoisePacketWriter{
@@ -593,8 +624,48 @@ func (r *PacketReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
 	}
 }
 
+const maxResolvedUDPAddr = 256
+
+type resolvedUDPCache struct {
+	mu    sync.Mutex
+	items map[string]net.Address
+	order []string
+}
+
+func (c *resolvedUDPCache) get(domain string) (net.Address, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	addr, ok := c.items[domain]
+	return addr, ok
+}
+
+func (c *resolvedUDPCache) putOrLoad(domain string, addr net.Address) net.Address {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if existing, ok := c.items[domain]; ok {
+		return existing
+	}
+	if c.items == nil {
+		c.items = make(map[string]net.Address)
+	}
+	if len(c.order) >= maxResolvedUDPAddr {
+		oldest := c.order[0]
+		copy(c.order, c.order[1:])
+		c.order[len(c.order)-1] = domain
+		delete(c.items, oldest)
+	} else {
+		c.order = append(c.order, domain)
+	}
+	c.items[domain] = addr
+	return addr
+}
+
 // DialDest means the dial target used in the dialer when creating conn
 func NewPacketWriter(conn net.Conn, h *Handler, defaultRule *Firewall, UDPOverride net.Destination, DialDest net.Destination, outGateway net.Address) buf.Writer {
+	return newPacketWriter(context.Background(), conn, h, defaultRule, UDPOverride, DialDest, outGateway)
+}
+
+func newPacketWriter(ctx context.Context, conn net.Conn, h *Handler, defaultRule *Firewall, UDPOverride net.Destination, DialDest net.Destination, outGateway net.Address) buf.Writer {
 	iConn := conn
 	statConn, ok := iConn.(*stat.CounterConnection)
 	if ok {
@@ -607,9 +678,9 @@ func NewPacketWriter(conn net.Conn, h *Handler, defaultRule *Firewall, UDPOverri
 	if c, ok := iConn.(*net.PacketConnWrapper); ok {
 		// If DialDest is a domain, it will be resolved in dialer
 		// check this behavior and add it to map
-		resolvedUDPAddr := utils.NewTypedSyncMap[string, net.Address]()
+		cache := &resolvedUDPCache{}
 		if DialDest.Address.Family().IsDomain() {
-			resolvedUDPAddr.Store(DialDest.Address.Domain(), net.DestinationFromAddr(conn.RemoteAddr()).Address)
+			cache.putOrLoad(DialDest.Address.Domain(), net.DestinationFromAddr(conn.RemoteAddr()).Address)
 		}
 		return &PacketWriter{
 			PacketConnWrapper: c,
@@ -617,7 +688,8 @@ func NewPacketWriter(conn net.Conn, h *Handler, defaultRule *Firewall, UDPOverri
 			Handler:           h,
 			DefaultRule:       defaultRule,
 			UDPOverride:       UDPOverride,
-			ResolvedUDPAddr:   resolvedUDPAddr,
+			ctx:               ctx,
+			resolvedUDPAddr:   cache,
 			OutGateway:        outGateway,
 		}
 	}
@@ -631,11 +703,8 @@ type PacketWriter struct {
 	DefaultRule *Firewall
 	UDPOverride net.Destination
 
-	// Dest of udp packets might be a domain, we will resolve them to IP
-	// But resolver will return a random one if the domain has many IPs
-	// Resulting in these packets being sent to many different IPs randomly
-	// So, cache and keep the resolve result
-	ResolvedUDPAddr *utils.TypedSyncMap[string, net.Address]
+	ctx             context.Context
+	resolvedUDPAddr *resolvedUDPCache
 	OutGateway      net.Address
 }
 
@@ -656,7 +725,7 @@ func (w *PacketWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 				b.UDP.Port = w.UDPOverride.Port
 			}
 			if b.UDP.Address.Family().IsDomain() {
-				if ip, ok := w.ResolvedUDPAddr.Load(b.UDP.Address.Domain()); ok {
+				if ip, ok := w.resolvedUDPAddr.get(b.UDP.Address.Domain()); ok {
 					b.UDP.Address = ip
 				} else {
 					shouldUseSystemResolver := true
@@ -674,16 +743,21 @@ func (w *PacketWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 						}
 					}
 					if shouldUseSystemResolver {
-						udpAddr, err := net.ResolveUDPAddr("udp", b.UDP.NetAddr())
-						if err != nil {
+						lookupCtx := w.ctx
+						if lookupCtx == nil {
+							lookupCtx = context.Background()
+						}
+						lookupCtx, lookupCancel := context.WithTimeout(lookupCtx, 5*time.Second)
+						addrs, err := net.DefaultResolver.LookupIPAddr(lookupCtx, b.UDP.Address.Domain())
+						lookupCancel()
+						if err != nil || len(addrs) == 0 {
 							b.Release()
 							continue
-						} else {
-							ip = net.IPAddress(udpAddr.IP)
 						}
+						ip = net.IPAddress(addrs[dice.Roll(len(addrs))].IP)
 					}
 					if ip != nil {
-						b.UDP.Address, _ = w.ResolvedUDPAddr.LoadOrStore(b.UDP.Address.Domain(), ip)
+						b.UDP.Address = w.resolvedUDPAddr.putOrLoad(b.UDP.Address.Domain(), ip)
 					}
 				}
 			}

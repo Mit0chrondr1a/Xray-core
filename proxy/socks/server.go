@@ -154,8 +154,8 @@ func (s *Server) processTCP(ctx context.Context, conn stat.Connection, dispatche
 				Email:  inbound.User.Email,
 			})
 		}
-		if inbound.CanSpliceCopy == 2 {
-			inbound.CanSpliceCopy = 1
+		if session.LoadCanSpliceCopy(&inbound.CanSpliceCopy) == 2 {
+			session.StoreCanSpliceCopy(&inbound.CanSpliceCopy, 1)
 		}
 		if err := dispatcher.DispatchLink(
 			ctx, dest, &transport.Link{

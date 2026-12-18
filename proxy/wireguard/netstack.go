@@ -144,6 +144,16 @@ func (tun *netTun) Close() error {
 		close(tun.closed)
 		tun.stack.Close()
 		close(tun.events)
+		for {
+			select {
+			case p := <-tun.packets:
+				if p != nil {
+					p.Release()
+				}
+			default:
+				return
+			}
+		}
 	})
 	return nil
 }
@@ -375,6 +385,7 @@ func (tnet *Net) exchange(ctx context.Context, server netip.Addr, q dnsmessage.Q
 		if d, ok := ctx.Deadline(); ok && !d.IsZero() {
 			err := c.SetDeadline(d)
 			if err != nil {
+				_ = c.Close()
 				return dnsmessage.Parser{}, dnsmessage.Header{}, err
 			}
 		}
@@ -467,6 +478,17 @@ func (tnet *Net) tryOneName(ctx context.Context, name string, qtype dnsmessage.T
 
 	for i := 0; i < 2; i++ {
 		for _, server := range tnet.dnsServers {
+			if ctx.Err() != nil {
+				if lastErr != nil {
+					return dnsmessage.Parser{}, "", lastErr
+				}
+				return dnsmessage.Parser{}, "", &net.DNSError{
+					Err:       ctx.Err().Error(),
+					Name:      name,
+					Server:    server.String(),
+					IsTimeout: errors.Is(ctx.Err(), context.DeadlineExceeded),
+				}
+			}
 			p, h, err := tnet.exchange(ctx, server, q, time.Second*5)
 			if err != nil {
 				dnsErr := &net.DNSError{

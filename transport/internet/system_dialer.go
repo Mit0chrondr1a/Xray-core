@@ -5,7 +5,9 @@ import (
 	go_errors "errors"
 	"fmt"
 	"runtime"
+	"slices"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -18,8 +20,22 @@ import (
 var (
 	Controllers           []func(network, address string, c syscall.RawConn) error
 	ControllersLock       sync.Mutex
+	controllerEntries     []controllerEntry
+	nextControllerID      atomic.Uint64
 	effectiveSystemDialer SystemDialer = &DefaultSystemDialer{}
 )
+
+type controllerEntry struct {
+	id uint64
+	fn func(network, address string, c syscall.RawConn) error
+}
+
+func SnapshotControllers() []func(network, address string, c syscall.RawConn) error {
+	ControllersLock.Lock()
+	ctls := slices.Clone(Controllers)
+	ControllersLock.Unlock()
+	return ctls
+}
 
 type SystemDialer interface {
 	Dial(ctx context.Context, source net.Address, destination net.Destination, sockopt *SocketConfig) (net.Conn, error)
@@ -116,11 +132,12 @@ func (d *DefaultSystemDialer) Dial(ctx context.Context, src net.Address, dest ne
 				Port: 0,
 			}
 		}
+		ctls := SnapshotControllers()
 		var lc net.ListenConfig
-		if sockopt != nil || len(Controllers) > 0 {
+		if sockopt != nil || len(ctls) > 0 {
 			lc.Control = func(network, _ string, c syscall.RawConn) error {
 				// ListenPacket supplies a local address; dialer controllers need the destination.
-				for _, ctl := range Controllers {
+				for _, ctl := range ctls {
 					if err := ctl(network, destAddr.String(), c); err != nil {
 						return errors.New("failed to apply external controller").Base(err)
 					}
@@ -170,12 +187,13 @@ func (d *DefaultSystemDialer) Dial(ctx context.Context, src net.Address, dest ne
 		KeepAliveConfig: keepAliveConfig,
 	}
 
-	if sockopt != nil || len(Controllers) > 0 {
+	ctls := SnapshotControllers()
+	if sockopt != nil || len(ctls) > 0 {
 		if sockopt != nil && sockopt.TcpMptcp {
 			dialer.SetMultipathTCP(true)
 		}
 		dialer.Control = func(network, address string, c syscall.RawConn) error {
-			for _, ctl := range Controllers {
+			for _, ctl := range ctls {
 				if err := ctl(network, address, c); err != nil {
 					return errors.New("failed to apply external controller").Base(err)
 				}
@@ -248,20 +266,49 @@ func UseAlternativeSystemDialer(dialer SystemDialer) {
 //
 // xray:api:beta
 func RegisterDialerController(ctl func(network, address string, c syscall.RawConn) error) error {
+	_, err := RegisterDialerControllerWithCleanup(ctl)
+	return err
+}
+
+// RegisterDialerControllerWithCleanup registers a dialer controller and returns
+// a function that unregisters only this controller.
+func RegisterDialerControllerWithCleanup(ctl func(network, address string, c syscall.RawConn) error) (func(), error) {
 	if ctl == nil {
-		return errors.New("nil listener controller")
+		return nil, errors.New("nil listener controller")
 	}
 
+	id := nextControllerID.Add(1)
 	ControllersLock.Lock()
+	controllerEntries = append(controllerEntries, controllerEntry{id: id, fn: ctl})
 	Controllers = append(Controllers, ctl)
 	ControllersLock.Unlock()
 
-	_, ok := effectiveSystemDialer.(*DefaultSystemDialer)
-	if !ok {
-		return errors.New("RegisterListenerController not supported in custom dialer")
+	cleanup := func() {
+		ControllersLock.Lock()
+		defer ControllersLock.Unlock()
+		idx := -1
+		for i, entry := range controllerEntries {
+			if entry.id == id {
+				idx = i
+				break
+			}
+		}
+		if idx >= 0 {
+			controllerEntries = append(controllerEntries[:idx], controllerEntries[idx+1:]...)
+			Controllers = make([]func(network, address string, c syscall.RawConn) error, len(controllerEntries))
+			for i, entry := range controllerEntries {
+				Controllers[i] = entry.fn
+			}
+		}
 	}
 
-	return nil
+	_, ok := effectiveSystemDialer.(*DefaultSystemDialer)
+	if !ok {
+		cleanup()
+		return nil, errors.New("RegisterListenerController not supported in custom dialer")
+	}
+
+	return cleanup, nil
 }
 
 type FakePacketConn struct {

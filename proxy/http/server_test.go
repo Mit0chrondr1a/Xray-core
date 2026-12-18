@@ -3,11 +3,26 @@ package http
 import (
 	"bufio"
 	"bytes"
+	"context"
+	gotls "crypto/tls"
 	"io"
+	gonet "net"
 	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"testing/iotest"
+	"time"
+
+	"github.com/xtls/xray-core/app/policy"
+	"github.com/xtls/xray-core/common/buf"
+	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/protocol"
+	"github.com/xtls/xray-core/common/session"
+	"github.com/xtls/xray-core/transport"
+	"github.com/xtls/xray-core/transport/internet/stat"
+	"github.com/xtls/xray-core/transport/internet/tls"
 )
 
 // A malformed upstream response containing a bare '\n' before the real
@@ -46,5 +61,187 @@ func TestReadResponseAndHandle100ContinueForwardsAndParsesFinalResponse(t *testi
 	}
 	if !strings.Contains(forwarded.String(), "100 Continue") {
 		t.Fatalf("expected 1xx response to be forwarded, got %q", forwarded.String())
+	}
+}
+
+type captureDispatcher struct {
+	payload []byte
+	done    chan struct{}
+}
+
+func (d *captureDispatcher) Type() interface{} { return nil }
+func (d *captureDispatcher) Start() error      { return nil }
+func (d *captureDispatcher) Close() error      { return nil }
+func (d *captureDispatcher) Dispatch(_ context.Context, _ net.Destination) (*transport.Link, error) {
+	return nil, nil
+}
+func (d *captureDispatcher) DispatchLink(_ context.Context, _ net.Destination, link *transport.Link) error {
+	mb, err := link.Reader.ReadMultiBuffer()
+	if err == nil {
+		d.payload = make([]byte, mb.Len())
+		mb.Copy(d.payload)
+		buf.ReleaseMulti(mb)
+	}
+	close(d.done)
+	return nil
+}
+
+func TestProcessWithFirstbytePreservesEarlyData(t *testing.T) {
+	c1, c2 := gonet.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+
+	paddingHdr := "X-Pad: " + strings.Repeat("p", 9000) + "\r\n\r\n"
+	earlyBody := "EARLY-PAYLOAD-12345"
+	fullReq := "ONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n" + paddingHdr + earlyBody
+
+	go func() {
+		_, _ = c2.Write([]byte(fullReq))
+		_, _ = io.Copy(io.Discard, c2)
+	}()
+
+	pm, err := policy.New(context.Background(), &policy.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pm.Close()
+
+	disp := &captureDispatcher{done: make(chan struct{})}
+	s := &Server{config: &ServerConfig{}, policyManager: pm}
+	ctx := session.ContextWithInbound(context.Background(), &session.Inbound{
+		Source: net.TCPDestination(net.LocalHostIP, 1234),
+	})
+	if err := s.ProcessWithFirstbyte(ctx, net.Network_TCP, &stat.CounterConnection{Connection: c1}, disp, 'C'); err != nil {
+		t.Fatalf("ProcessWithFirstbyte error = %v", err)
+	}
+	<-disp.done
+	if string(disp.payload) != earlyBody {
+		t.Fatalf("captured early data = %q, want %q", string(disp.payload), earlyBody)
+	}
+}
+
+type h2TestDialer struct {
+	tlsCfg *gotls.Config
+}
+
+func (d *h2TestDialer) Dial(ctx context.Context, dest net.Destination) (stat.Connection, error) {
+	raw, err := (&gonet.Dialer{}).DialContext(ctx, "tcp", dest.NetAddr())
+	if err != nil {
+		return nil, err
+	}
+	return tls.Client(raw, d.tlsCfg), nil
+}
+func (d *h2TestDialer) DestIpAddress() net.IP { return nil }
+func (d *h2TestDialer) SetOutboundGateway(context.Context, *session.Outbound) {
+}
+
+func TestHTTP2ConnectFailureKeepsSharedConnAndAvoidsUAF(t *testing.T) {
+	var stream1Done sync.WaitGroup
+	stream1Done.Add(1)
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Host == "allow.example:443" {
+			w.WriteHeader(http.StatusOK)
+			w.(http.Flusher).Flush()
+			buf := make([]byte, 5)
+			_, _ = io.ReadFull(r.Body, buf)
+			_, _ = w.Write([]byte("pong"))
+			w.(http.Flusher).Flush()
+			stream1Done.Done()
+			return
+		}
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	srv.EnableHTTP2 = true
+	srv.StartTLS()
+	defer srv.Close()
+
+	cliTLS := &gotls.Config{InsecureSkipVerify: true, NextProtos: []string{"h2"}, ServerName: "example.com"}
+
+	addr := srv.Listener.Addr().(*gonet.TCPAddr)
+	dest := net.TCPDestination(net.IPAddress(addr.IP), net.Port(addr.Port))
+	client := &Client{
+		server: &protocol.ServerSpec{Destination: dest},
+	}
+	defer client.Close()
+	dialer := &h2TestDialer{tlsCfg: cliTLS}
+
+	c1, err := client.setUpHTTPTunnel(context.Background(), dest, "allow.example:443", nil, dialer, nil, []byte("ping1"), 0)
+	if err != nil {
+		t.Fatalf("stream1 setUpHTTPTunnel error = %v", err)
+	}
+	defer c1.Close()
+
+	// Rejected stream with large payload must not UAF, leak writer goroutine, or close c1.
+	if c2, err := client.setUpHTTPTunnel(context.Background(), dest, "deny.example:443", nil, dialer, nil, bytes.Repeat([]byte("x"), 16), 0); err == nil {
+		c2.Close()
+		t.Fatal("expected error for 403 CONNECT")
+	}
+
+	reply := make([]byte, 4)
+	if _, err := io.ReadFull(c1, reply); err != nil {
+		t.Fatalf("sibling H2 stream1 died after stream2 error: %v", err)
+	}
+	if string(reply) != "pong" {
+		t.Fatalf("stream1 reply = %q, want pong", string(reply))
+	}
+	stream1Done.Wait()
+}
+
+func TestHTTP2TunnelSurvivesPastHandshakeTimeoutAndHTTP1EnforcesIt(t *testing.T) {
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		w.(http.Flusher).Flush()
+		b := make([]byte, 5)
+		_, _ = io.ReadFull(r.Body, b)
+		_, _ = w.Write([]byte("live"))
+		w.(http.Flusher).Flush()
+	}))
+	srv.EnableHTTP2 = true
+	srv.StartTLS()
+	defer srv.Close()
+
+	cliTLS := &gotls.Config{InsecureSkipVerify: true, NextProtos: []string{"h2"}, ServerName: "example.com"}
+	addr := srv.Listener.Addr().(*gonet.TCPAddr)
+	dest := net.TCPDestination(net.IPAddress(addr.IP), net.Port(addr.Port))
+	client := &Client{server: &protocol.ServerSpec{Destination: dest}}
+	defer client.Close()
+
+	c1, err := client.setUpHTTPTunnel(context.Background(), dest, "h2.example:443", nil, &h2TestDialer{tlsCfg: cliTLS}, nil, []byte("hello"), 50*time.Millisecond)
+	if err != nil {
+		t.Fatalf("setUpHTTPTunnel error = %v", err)
+	}
+	defer c1.Close()
+
+	time.Sleep(80 * time.Millisecond)
+	reply := make([]byte, 4)
+	if _, err := io.ReadFull(c1, reply); err != nil {
+		t.Fatalf("H2 tunnel died after handshake timeout elapsed: %v", err)
+	}
+	if string(reply) != "live" {
+		t.Fatalf("reply = %q, want live", string(reply))
+	}
+
+	ln, err := gonet.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		time.Sleep(300 * time.Millisecond)
+	}()
+
+	stalledAddr := ln.Addr().(*gonet.TCPAddr)
+	stalledDest := net.TCPDestination(net.IPAddress(stalledAddr.IP), net.Port(stalledAddr.Port))
+	start := time.Now()
+	if c, err := client.setUpHTTPTunnel(context.Background(), stalledDest, "h1.example:443", nil, &h2TestDialer{}, nil, nil, 40*time.Millisecond); err == nil {
+		c.Close()
+		t.Fatal("expected HTTP/1.1 handshake timeout error")
+	} else if elapsed := time.Since(start); elapsed > 250*time.Millisecond {
+		t.Fatalf("HTTP/1.1 handshake took %v, expected <= 250ms timeout", elapsed)
 	}
 }

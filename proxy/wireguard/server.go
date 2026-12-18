@@ -33,6 +33,7 @@ import (
 type Server struct {
 	conf          *DeviceConfig
 	ctx           context.Context
+	cancel        context.CancelFunc
 	policyManager policy.Manager
 	dispatcher    routing.Dispatcher
 
@@ -107,9 +108,11 @@ func NewServer(ctx context.Context, conf *DeviceConfig) (*Server, error) {
 		users.Store(user.Account.(*MemoryAccount).Pub, user)
 	}
 
+	detachedCtx, cancel := context.WithCancel(core.ToBackgroundDetachedContext(ctx))
 	s := &Server{
 		conf:          conf,
-		ctx:           core.ToBackgroundDetachedContext(ctx),
+		ctx:           detachedCtx,
+		cancel:        cancel,
 		policyManager: p,
 		dispatcher:    d,
 
@@ -232,6 +235,9 @@ func (s *Server) Process(ctx context.Context, network net.Network, conn stat.Con
 
 // Close implements common.Closable.Close.
 func (s *Server) Close() error {
+	if s.cancel != nil {
+		s.cancel()
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.dev != nil {
@@ -311,10 +317,12 @@ func (s *Server) Start() error {
 	})
 	err := dev.IpcSet(cfg.String())
 	if err != nil {
+		dev.Close()
 		return err
 	}
 	err = dev.Up()
 	if err != nil {
+		dev.Close()
 		return err
 	}
 	s.dev = dev

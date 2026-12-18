@@ -4,13 +4,16 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"fmt"
 	"net/http"
 	"testing"
+	"time"
 
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/transport"
+	"github.com/xtls/xray-core/transport/pipe"
 )
 
 func TestUnconditionalBlockFastPath(t *testing.T) {
@@ -83,5 +86,40 @@ func TestFirewallReply(t *testing.T) {
 				t.Fatalf("reply has %d bytes, want %d", output.Len(), len(test.want))
 			}
 		})
+	}
+}
+
+func TestBlackholeRespectsContextCancellation(t *testing.T) {
+	rule, err := buildRule(&FirewallConfig{
+		Action: RuleAction_Block,
+		Delay:  &Range{Min: 30, Max: 60},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	inR, inW := pipe.New()
+	defer inW.Close()
+	defer inR.Interrupt()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	dest := net.TCPDestination(net.LocalHostIP, 80)
+	start := time.Now()
+	if err := new(Handler).blackhole(ctx, inR, buf.Discard, rule, &dest); err != nil {
+		t.Fatal(err)
+	}
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Fatalf("blackhole blocked %v after ctx cancellation", elapsed)
+	}
+}
+
+func TestResolvedUDPCacheBounded(t *testing.T) {
+	var c resolvedUDPCache
+	for i := range maxResolvedUDPAddr + 100 {
+		addr := net.IPAddress([]byte{10, 0, byte(i >> 8), byte(i)})
+		c.putOrLoad(fmt.Sprintf("d%d.example", i), addr)
+	}
+	if len(c.items) != maxResolvedUDPAddr || len(c.order) != maxResolvedUDPAddr {
+		t.Fatalf("cache len = (%d, %d), want %d", len(c.items), len(c.order), maxResolvedUDPAddr)
 	}
 }

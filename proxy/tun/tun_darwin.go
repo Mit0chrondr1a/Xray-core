@@ -56,8 +56,13 @@ type DarwinTun struct {
 
 	routeMonitor     *os.File
 	routeMonitorOnce sync.Once
+	updater          *InterfaceUpdater
 	systemRoutes     []netip.Prefix
 	gateway          netip.Prefix
+}
+
+func (t *DarwinTun) SetUpdater(u *InterfaceUpdater) {
+	t.updater = u
 }
 
 // waitKqueue owns a kqueue fd used by DarwinTun.Wait() to block on
@@ -212,7 +217,7 @@ func (t *DarwinTun) Start() error {
 		return err
 	}
 
-	if updater != nil {
+	if t.updater != nil {
 		fd, err := unix.Socket(unix.AF_ROUTE, unix.SOCK_RAW, 0)
 		if err != nil {
 			_ = t.unsetSystemRoutes()
@@ -246,8 +251,8 @@ func (t *DarwinTun) monitorRouteChanges() {
 			}
 			return
 		}
-		if updater != nil {
-			updater.Update()
+		if t.updater != nil {
+			t.updater.Update()
 		}
 	}
 }

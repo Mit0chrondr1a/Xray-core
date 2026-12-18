@@ -6,6 +6,7 @@ import (
 	"io"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/xtls/xray-core/common"
@@ -77,12 +78,15 @@ type Handler struct {
 	ownLinkVerifier ownLinkVerifier
 	rewriteServer   net.Destination
 	timeout         time.Duration
+	downlinkOnly    time.Duration
 	rules           []*DNSRule
 }
 
 func (h *Handler) Init(config *Config, dnsClient dns.Client, policyManager policy.Manager) error {
 	h.client = dnsClient
-	h.timeout = policyManager.ForLevel(config.UserLevel).Timeouts.ConnectionIdle
+	plcy := policyManager.ForLevel(config.UserLevel)
+	h.timeout = plcy.Timeouts.ConnectionIdle
+	h.downlinkOnly = plcy.Timeouts.DownlinkOnly
 
 	if v, ok := dnsClient.(ownLinkVerifier); ok {
 		h.ownLinkVerifier = v
@@ -218,7 +222,18 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, d internet.
 		ctx = context.Background()
 	}
 
+	var queryMu sync.Mutex
+	var queryClosing bool
+	var queryWG sync.WaitGroup
+	defer func() {
+		queryMu.Lock()
+		queryClosing = true
+		queryMu.Unlock()
+		queryWG.Wait()
+	}()
+
 	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	terminate := func() {
 		cancel()
 		conn.Close()
@@ -226,8 +241,24 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, d internet.
 	timer := signal.CancelAfterInactivity(ctx, terminate, h.timeout)
 	defer timer.SetTimeout(0)
 
+	const maxConcurrentIPQueries = 64
+	querySem := make(chan struct{}, maxConcurrentIPQueries)
+	var forwarded atomic.Bool
+
+	downlinkOnly := h.downlinkOnly
+	if downlinkOnly <= 0 {
+		downlinkOnly = 2 * time.Second
+	}
+
 	request := func() error {
-		defer timer.SetTimeout(0)
+		defer func() {
+			queryWG.Wait()
+			if forwarded.Load() {
+				timer.SetTimeout(downlinkOnly)
+			} else {
+				timer.SetTimeout(0)
+			}
+		}()
 		for {
 			b, err := reader.ReadMessage()
 			if err == io.EOF {
@@ -240,6 +271,7 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, d internet.
 			timer.Update()
 
 			if h.isOwnLink(ctx) {
+				forwarded.Store(true)
 				if err := connWriter.WriteMessage(b); err != nil {
 					return err
 				}
@@ -271,9 +303,27 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, d internet.
 						return err
 					}
 				} else {
-					go h.handleIPQuery(id, qType, domain, writer, timer)
+					select {
+					case querySem <- struct{}{}:
+						queryMu.Lock()
+						if queryClosing {
+							queryMu.Unlock()
+							<-querySem
+							return context.Canceled
+						}
+						queryWG.Add(1)
+						queryMu.Unlock()
+						go func(qID uint16, qt dnsmessage.Type, dom string) {
+							defer queryWG.Done()
+							defer func() { <-querySem }()
+							h.handleIPQuery(ctx, qID, qt, dom, writer, timer)
+						}(id, qType, domain)
+					case <-ctx.Done():
+						return ctx.Err()
+					}
 				}
 			case RuleAction_Direct:
+				forwarded.Store(true)
 				if err := connWriter.WriteMessage(b); err != nil {
 					return err
 				}
@@ -310,7 +360,10 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, d internet.
 	return nil
 }
 
-func (h *Handler) handleIPQuery(id uint16, qType dnsmessage.Type, domain string, writer dns_proto.MessageWriter, timer *signal.ActivityTimer) {
+func (h *Handler) handleIPQuery(ctx context.Context, id uint16, qType dnsmessage.Type, domain string, writer dns_proto.MessageWriter, timer *signal.ActivityTimer) {
+	if ctx.Err() != nil {
+		return
+	}
 	var ips []net.IP
 	var ttl uint32
 	var err error
@@ -329,15 +382,18 @@ func (h *Handler) handleIPQuery(id uint16, qType dnsmessage.Type, domain string,
 			FakeEnable: true,
 		})
 	}
+	if ctx.Err() != nil {
+		return
+	}
 
 	rCode := dns.RCodeFromError(err)
 	if rCode == 0 && len(ips) == 0 && !go_errors.Is(err, dns.ErrEmptyResponse) {
-		errors.LogInfoInner(context.Background(), err, "ip query")
+		errors.LogInfoInner(ctx, err, "ip query")
 		return
 	}
 
 	b := buf.New()
-	rawBytes := b.Extend(buf.Size)
+	rawBytes := b.ExtendNoClear(buf.Size)
 	builder := dnsmessage.NewBuilder(rawBytes[:0], dnsmessage.Header{
 		ID:                 id,
 		RCode:              dnsmessage.RCode(rCode),
@@ -403,7 +459,7 @@ func (h *Handler) rejectNonIPQuery(id uint16, qType dnsmessage.Type, domain stri
 		return errors.New("empty domain name")
 	}
 	b := buf.New()
-	rawBytes := b.Extend(buf.Size)
+	rawBytes := b.ExtendNoClear(buf.Size)
 	builder := dnsmessage.NewBuilder(rawBytes[:0], dnsmessage.Header{
 		ID:                 id,
 		RCode:              rCode,

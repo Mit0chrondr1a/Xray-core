@@ -36,6 +36,10 @@ type Client struct {
 	server        *protocol.ServerSpec
 	policyManager policy.Manager
 	header        []*Header
+
+	cachedH2Mutex sync.Mutex
+	cachedH2Conns map[net.Destination]h2Conn
+	closed        bool
 }
 
 type h2Conn struct {
@@ -43,10 +47,36 @@ type h2Conn struct {
 	h2Conn  *http2.ClientConn
 }
 
-var (
-	cachedH2Mutex sync.Mutex
-	cachedH2Conns map[net.Destination]h2Conn
-)
+func (c *Client) Close() error {
+	c.cachedH2Mutex.Lock()
+	c.closed = true
+	conns := c.cachedH2Conns
+	c.cachedH2Conns = nil
+	c.cachedH2Mutex.Unlock()
+	for _, h2 := range conns {
+		_ = h2.rawConn.Close()
+	}
+	return nil
+}
+
+func (c *Client) evictH2Conn(dest net.Destination, target *http2.ClientConn) {
+	c.cachedH2Mutex.Lock()
+	if cur, ok := c.cachedH2Conns[dest]; ok && cur.h2Conn == target {
+		delete(c.cachedH2Conns, dest)
+	}
+	c.cachedH2Mutex.Unlock()
+}
+
+func (c *Client) cleanupFailedH2(dest net.Destination, rawConn net.Conn, h2clientConn *http2.ClientConn, isShared bool) {
+	if !isShared {
+		_ = rawConn.Close()
+		return
+	}
+	if !h2clientConn.CanTakeNewRequest() {
+		c.evictH2Conn(dest, h2clientConn)
+		_ = rawConn.Close()
+	}
+}
 
 // NewClient create a new http client based on the given config.
 func NewClient(ctx context.Context, config *ClientConfig) (*Client, error) {
@@ -74,7 +104,7 @@ func (c *Client) Process(ctx context.Context, link *transport.Link, dialer inter
 		return errors.New("target not specified.")
 	}
 	ob.Name = "http"
-	ob.CanSpliceCopy = 2
+	session.StoreCanSpliceCopy(&ob.CanSpliceCopy, 2)
 	target := ob.Target
 	targetAddr := target.NetAddr()
 
@@ -107,8 +137,13 @@ func (c *Client) Process(ctx context.Context, link *transport.Link, dialer inter
 		return errors.New("failed to fill out header").Base(err)
 	}
 
+	p := c.policyManager.ForLevel(0)
+	if user != nil {
+		p = c.policyManager.ForLevel(user.Level)
+	}
+
 	if err := retry.ExponentialBackoff(5, 100).On(func() error {
-		netConn, err := setUpHTTPTunnel(ctx, dest, targetAddr, user, dialer, header, firstPayload)
+		netConn, err := c.setUpHTTPTunnel(ctx, dest, targetAddr, user, dialer, header, firstPayload, p.Timeouts.Handshake)
 		if netConn != nil {
 			if _, ok := netConn.(*http2Conn); !ok {
 				if _, err := netConn.Write(firstPayload); err != nil {
@@ -129,31 +164,29 @@ func (c *Client) Process(ctx context.Context, link *transport.Link, dialer inter
 		}
 	}()
 
-	p := c.policyManager.ForLevel(0)
-	if user != nil {
-		p = c.policyManager.ForLevel(user.Level)
-	}
-
 	var newCtx context.Context
 	var newCancel context.CancelFunc
 	if session.TimeoutOnlyFromContext(ctx) {
 		newCtx, newCancel = context.WithCancel(context.Background())
+		defer newCancel()
 	}
 
 	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	timer := signal.CancelAfterInactivity(ctx, func() {
 		cancel()
 		if newCancel != nil {
 			newCancel()
 		}
 	}, p.Timeouts.ConnectionIdle)
+	defer timer.SetTimeout(0)
 
 	requestFunc := func() error {
 		defer timer.SetTimeout(p.Timeouts.DownlinkOnly)
 		return buf.Copy(link.Reader, buf.NewWriter(conn), buf.UpdateActivity(timer))
 	}
 	responseFunc := func() error {
-		ob.CanSpliceCopy = 1
+		session.StoreCanSpliceCopy(&ob.CanSpliceCopy, 1)
 		defer timer.SetTimeout(p.Timeouts.UplinkOnly)
 		return buf.Copy(buf.NewReader(conn), link.Writer, buf.UpdateActivity(timer))
 	}
@@ -178,6 +211,9 @@ func fillRequestHeader(ctx context.Context, header []*Header) ([]*Header, error)
 
 	inbound := session.InboundFromContext(ctx)
 	outbounds := session.OutboundsFromContext(ctx)
+	if len(outbounds) == 0 {
+		return nil, errors.New("outbound metadata missing")
+	}
 	ob := outbounds[len(outbounds)-1]
 
 	var src net.Destination
@@ -213,7 +249,7 @@ func fillRequestHeader(ctx context.Context, header []*Header) ([]*Header, error)
 }
 
 // setUpHTTPTunnel will create a socket tunnel via HTTP CONNECT method
-func setUpHTTPTunnel(ctx context.Context, dest net.Destination, target string, user *protocol.MemoryUser, dialer internet.Dialer, header []*Header, firstPayload []byte) (net.Conn, error) {
+func (c *Client) setUpHTTPTunnel(ctx context.Context, dest net.Destination, target string, user *protocol.MemoryUser, dialer internet.Dialer, header []*Header, firstPayload []byte, handshakeTimeout time.Duration) (net.Conn, error) {
 	req := &http.Request{
 		Method: http.MethodConnect,
 		URL:    &url.URL{Host: target},
@@ -234,8 +270,11 @@ func setUpHTTPTunnel(ctx context.Context, dest net.Destination, target string, u
 
 	connectHTTP1 := func(rawConn net.Conn) (net.Conn, error) {
 		req.Header.Set("Proxy-Connection", "Keep-Alive")
+		if handshakeTimeout > 0 {
+			_ = rawConn.SetDeadline(time.Now().Add(handshakeTimeout))
+		}
 
-		err := req.Write(rawConn)
+		err := req.WithContext(ctx).Write(rawConn)
 		if err != nil {
 			rawConn.Close()
 			return nil, err
@@ -253,6 +292,9 @@ func setUpHTTPTunnel(ctx context.Context, dest net.Destination, target string, u
 			rawConn.Close()
 			return nil, errors.New("Proxy responded with non 200 code: " + resp.Status)
 		}
+		if handshakeTimeout > 0 {
+			_ = rawConn.SetDeadline(time.Time{})
+		}
 		// Tunneled bytes (e.g. a server-first greeting) may arrive in the same read as the 200 response.
 		if n := reader.Buffered(); n > 0 {
 			early, _ := reader.Peek(n)
@@ -261,46 +303,86 @@ func setUpHTTPTunnel(ctx context.Context, dest net.Destination, target string, u
 		return rawConn, nil
 	}
 
-	connectHTTP2 := func(rawConn net.Conn, h2clientConn *http2.ClientConn) (net.Conn, error) {
+	connectHTTP2 := func(rawConn net.Conn, h2clientConn *http2.ClientConn, isShared bool) (net.Conn, error) {
+		streamCtx, streamCancel := context.WithCancel(ctx)
 		pr, pw := io.Pipe()
-		req.Body = pr
+		h2Req := req.WithContext(streamCtx)
+		h2Req.Body = pr
+
+		var hsTimer *time.Timer
+		if handshakeTimeout > 0 {
+			hsTimer = time.AfterFunc(handshakeTimeout, streamCancel)
+		}
 
 		var pErr error
 		var wg sync.WaitGroup
 		wg.Add(1)
 
 		go func() {
+			defer wg.Done()
 			_, pErr = pw.Write(firstPayload)
-			wg.Done()
 		}()
 
-		resp, err := h2clientConn.RoundTrip(req)
+		resp, err := h2clientConn.RoundTrip(h2Req)
 		if err != nil {
-			rawConn.Close()
+			if hsTimer != nil {
+				hsTimer.Stop()
+			}
+			_ = pr.Close()
+			_ = pw.Close()
+			streamCancel()
+			wg.Wait()
+			c.cleanupFailedH2(dest, rawConn, h2clientConn, isShared)
 			return nil, err
+		}
+
+		if resp.StatusCode != http.StatusOK {
+			if hsTimer != nil {
+				hsTimer.Stop()
+			}
+			_ = pr.Close()
+			_ = pw.Close()
+			_ = resp.Body.Close()
+			streamCancel()
+			wg.Wait()
+			c.cleanupFailedH2(dest, rawConn, h2clientConn, isShared)
+			return nil, errors.New("Proxy responded with non 200 code: " + resp.Status)
 		}
 
 		wg.Wait()
 		if pErr != nil {
-			rawConn.Close()
+			if hsTimer != nil {
+				hsTimer.Stop()
+			}
+			_ = pw.Close()
+			_ = resp.Body.Close()
+			streamCancel()
+			c.cleanupFailedH2(dest, rawConn, h2clientConn, isShared)
 			return nil, pErr
 		}
-
-		if resp.StatusCode != http.StatusOK {
-			rawConn.Close()
-			return nil, errors.New("Proxy responded with non 200 code: " + resp.Status)
+		if hsTimer != nil && !hsTimer.Stop() {
+			_ = pw.Close()
+			_ = resp.Body.Close()
+			streamCancel()
+			c.cleanupFailedH2(dest, rawConn, h2clientConn, isShared)
+			return nil, context.DeadlineExceeded
 		}
-		return newHTTP2Conn(rawConn, pw, resp.Body), nil
+
+		return newHTTP2Conn(rawConn, pw, resp.Body, streamCancel), nil
 	}
 
-	cachedH2Mutex.Lock()
-	cachedConn, cachedConnFound := cachedH2Conns[dest]
-	cachedH2Mutex.Unlock()
+	c.cachedH2Mutex.Lock()
+	if c.closed {
+		c.cachedH2Mutex.Unlock()
+		return nil, io.ErrClosedPipe
+	}
+	cachedConn, cachedConnFound := c.cachedH2Conns[dest]
+	c.cachedH2Mutex.Unlock()
 
 	if cachedConnFound {
 		rc, cc := cachedConn.rawConn, cachedConn.h2Conn
 		if cc.CanTakeNewRequest() {
-			proxyConn, err := connectHTTP2(rc, cc)
+			proxyConn, err := connectHTTP2(rc, cc, true)
 			if err != nil {
 				return nil, err
 			}
@@ -309,7 +391,14 @@ func setUpHTTPTunnel(ctx context.Context, dest net.Destination, target string, u
 		}
 	}
 
-	rawConn, err := dialer.Dial(ctx, dest)
+	dialCtx := ctx
+	if handshakeTimeout > 0 {
+		var dialCancel context.CancelFunc
+		dialCtx, dialCancel = context.WithTimeout(ctx, handshakeTimeout)
+		defer dialCancel()
+	}
+
+	rawConn, err := dialer.Dial(dialCtx, dest)
 	if err != nil {
 		return nil, err
 	}
@@ -318,13 +407,13 @@ func setUpHTTPTunnel(ctx context.Context, dest net.Destination, target string, u
 
 	nextProto := ""
 	if tlsConn, ok := iConn.(*tls.Conn); ok {
-		if err := tlsConn.HandshakeContext(ctx); err != nil {
+		if err := tlsConn.HandshakeContext(dialCtx); err != nil {
 			rawConn.Close()
 			return nil, err
 		}
 		nextProto = tlsConn.ConnectionState().NegotiatedProtocol
 	} else if tlsConn, ok := iConn.(*tls.UConn); ok {
-		if err := tlsConn.HandshakeContext(ctx); err != nil {
+		if err := tlsConn.HandshakeContext(dialCtx); err != nil {
 			rawConn.Close()
 			return nil, err
 		}
@@ -342,37 +431,46 @@ func setUpHTTPTunnel(ctx context.Context, dest net.Destination, target string, u
 			return nil, err
 		}
 
-		proxyConn, err := connectHTTP2(rawConn, h2clientConn)
+		proxyConn, err := connectHTTP2(rawConn, h2clientConn, false)
 		if err != nil {
-			rawConn.Close()
 			return nil, err
 		}
 
-		cachedH2Mutex.Lock()
-		if cachedH2Conns == nil {
-			cachedH2Conns = make(map[net.Destination]h2Conn)
+		c.cachedH2Mutex.Lock()
+		if c.closed {
+			c.cachedH2Mutex.Unlock()
+			_ = proxyConn.Close()
+			_ = h2clientConn.Close()
+			_ = rawConn.Close()
+			return nil, io.ErrClosedPipe
+		}
+		if c.cachedH2Conns == nil {
+			c.cachedH2Conns = make(map[net.Destination]h2Conn)
 		}
 
-		cachedH2Conns[dest] = h2Conn{
+		c.cachedH2Conns[dest] = h2Conn{
 			rawConn: rawConn,
 			h2Conn:  h2clientConn,
 		}
-		cachedH2Mutex.Unlock()
+		c.cachedH2Mutex.Unlock()
 
-		return proxyConn, err
+		return proxyConn, nil
 	default:
+		_ = rawConn.Close()
 		return nil, errors.New("negotiated unsupported application layer protocol: " + nextProto)
 	}
 }
 
-func newHTTP2Conn(c net.Conn, pipedReqBody *io.PipeWriter, respBody io.ReadCloser) net.Conn {
-	return &http2Conn{Conn: c, in: pipedReqBody, out: respBody}
+func newHTTP2Conn(c net.Conn, pipedReqBody *io.PipeWriter, respBody io.ReadCloser, cancel context.CancelFunc) net.Conn {
+	return &http2Conn{Conn: c, in: pipedReqBody, out: respBody, cancel: cancel}
 }
 
 type http2Conn struct {
 	net.Conn
-	in  *io.PipeWriter
-	out io.ReadCloser
+	in         *io.PipeWriter
+	out        io.ReadCloser
+	cancel     context.CancelFunc
+	cancelOnce sync.Once
 }
 
 func (h *http2Conn) Read(p []byte) (n int, err error) {
@@ -384,6 +482,11 @@ func (h *http2Conn) Write(p []byte) (n int, err error) {
 }
 
 func (h *http2Conn) Close() error {
+	h.cancelOnce.Do(func() {
+		if h.cancel != nil {
+			h.cancel()
+		}
+	})
 	h.in.Close()
 	return h.out.Close()
 }

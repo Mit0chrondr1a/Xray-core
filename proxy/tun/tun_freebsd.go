@@ -58,6 +58,11 @@ type FreeBSDTun struct {
 	escapeRoutes     []escapeRoute
 	routeMonitor     *os.File
 	routeMonitorOnce sync.Once
+	updater          *InterfaceUpdater
+}
+
+func (t *FreeBSDTun) SetUpdater(u *InterfaceUpdater) {
+	t.updater = u
 }
 
 // escapeRoute remembers one route written into the escape FIB, in the exact
@@ -200,8 +205,8 @@ func (t *FreeBSDTun) monitorRouteChanges() {
 			}
 			return
 		}
-		if updater != nil {
-			updater.Update()
+		if t.updater != nil {
+			t.updater.Update()
 		}
 		if err := t.syncEscapeFib(); err != nil {
 			xerrors.LogInfoInner(context.Background(), err, "[tun] failed to refresh escape routes")
@@ -946,8 +951,8 @@ func checkEscapeFib() error {
 // route flap.
 func (t *FreeBSDTun) syncEscapeFib() error {
 	var onlyIndex int
-	if t.options.AutoOutboundsInterface != "" && updater != nil {
-		if iface := updater.Get(); iface != nil {
+	if t.options.AutoOutboundsInterface != "" && t.updater != nil {
+		if iface := t.updater.Get(); iface != nil {
 			onlyIndex = iface.Index
 		}
 	}

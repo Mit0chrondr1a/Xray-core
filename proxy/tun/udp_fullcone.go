@@ -254,9 +254,14 @@ func (q *packetQueue) pop() (*buf.Buffer, bool) {
 
 func (q *packetQueue) close() {
 	q.mu.Lock()
-	defer q.mu.Unlock()
+	for i, b := range q.items {
+		b.Release()
+		q.items[i] = nil
+	}
+	q.items = nil
 	if !q.closed {
 		q.closed = true
 		close(q.notify)
 	}
+	q.mu.Unlock()
 }

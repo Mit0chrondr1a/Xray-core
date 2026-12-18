@@ -2,9 +2,11 @@ package dokodemo
 
 import (
 	"context"
+	"io"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
@@ -203,22 +205,116 @@ func (d *DokodemoDoor) Process(ctx context.Context, network net.Network, conn st
 	return nil // Unlike Dispatch(), DispatchLink() will not return until the outbound finishes Process()
 }
 
+const maxDokodemoUDPConns = 256
+
 func NewPacketWriter(conn net.PacketConn, d *net.Destination, mark int, back *net.UDPAddr) buf.Writer {
 	writer := &PacketWriter{
-		conn:  conn,
-		conns: make(map[net.Destination]net.PacketConn),
-		mark:  mark,
-		back:  back,
+		conn:     conn,
+		conns:    make(map[net.Destination]net.PacketConn),
+		order:    []net.Destination{*d},
+		openConn: FakeUDP,
+		mark:     mark,
+		back:     back,
 	}
 	writer.conns[*d] = conn
 	return writer
 }
 
 type PacketWriter struct {
-	conn  net.PacketConn
-	conns map[net.Destination]net.PacketConn
-	mark  int
-	back  *net.UDPAddr
+	conn     net.PacketConn
+	mu       sync.Mutex
+	closed   bool
+	conns    map[net.Destination]net.PacketConn
+	order    []net.Destination
+	openConn func(addr *net.UDPAddr, mark int) (net.PacketConn, error)
+	mark     int
+	back     *net.UDPAddr
+}
+
+func (w *PacketWriter) getOrCreateConn(dest net.Destination) (net.PacketConn, error) {
+	w.mu.Lock()
+	if w.closed {
+		w.mu.Unlock()
+		return nil, io.ErrClosedPipe
+	}
+	if conn := w.conns[dest]; conn != nil {
+		w.mu.Unlock()
+		return conn, nil
+	}
+	open := w.openConn
+	if open == nil {
+		open = FakeUDP
+	}
+	mark := w.mark
+	w.mu.Unlock()
+
+	newConn, err := open(&net.UDPAddr{
+		IP:   dest.Address.IP(),
+		Port: int(dest.Port),
+	}, mark)
+	if err != nil {
+		return nil, err
+	}
+
+	var evicted net.PacketConn
+	w.mu.Lock()
+	if w.closed {
+		w.mu.Unlock()
+		_ = newConn.Close()
+		return nil, io.ErrClosedPipe
+	}
+	if existing := w.conns[dest]; existing != nil {
+		w.mu.Unlock()
+		_ = newConn.Close()
+		return existing, nil
+	}
+	for len(w.conns) >= maxDokodemoUDPConns {
+		evictedKey := false
+		for i, oldest := range w.order {
+			c, ok := w.conns[oldest]
+			if !ok {
+				continue
+			}
+			if c == w.conn {
+				continue
+			}
+			delete(w.conns, oldest)
+			w.order = append(w.order[:i], w.order[i+1:]...)
+			if c != nil {
+				evicted = c
+			}
+			evictedKey = true
+			break
+		}
+		if !evictedKey {
+			break
+		}
+	}
+	w.conns[dest] = newConn
+	w.order = append(w.order, dest)
+	w.mu.Unlock()
+
+	if evicted != nil {
+		_ = evicted.Close()
+	}
+	return newConn, nil
+}
+
+func (w *PacketWriter) dropConn(dest net.Destination, target net.PacketConn) {
+	w.mu.Lock()
+	if w.conns[dest] == target {
+		delete(w.conns, dest)
+		for i, k := range w.order {
+			if k == dest {
+				w.order = append(w.order[:i], w.order[i+1:]...)
+				break
+			}
+		}
+	}
+	w.mu.Unlock()
+	if target != nil {
+		_ = target.Close()
+	}
 }
 
 func (w *PacketWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
@@ -230,27 +326,16 @@ func (w *PacketWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 		}
 		var err error
 		if b.UDP != nil && b.UDP.Address.Family().IsIP() {
-			conn := w.conns[*b.UDP]
-			if conn == nil {
-				conn, err = FakeUDP(
-					&net.UDPAddr{
-						IP:   b.UDP.Address.IP(),
-						Port: int(b.UDP.Port),
-					},
-					w.mark,
-				)
-				if err != nil {
-					errors.LogInfo(context.Background(), err.Error())
-					b.Release()
-					continue
-				}
-				w.conns[*b.UDP] = conn
+			conn, err := w.getOrCreateConn(*b.UDP)
+			if err != nil {
+				errors.LogInfo(context.Background(), err.Error())
+				b.Release()
+				continue
 			}
 			_, err = conn.WriteTo(b.Bytes(), w.back)
 			if err != nil {
 				errors.LogInfo(context.Background(), err.Error())
-				w.conns[*b.UDP] = nil
-				conn.Close()
+				w.dropConn(*b.UDP, conn)
 			}
 			b.Release()
 		} else {
@@ -266,10 +351,26 @@ func (w *PacketWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 }
 
 func (w *PacketWriter) Close() error {
+	w.mu.Lock()
+	w.closed = true
+	conns := make([]net.PacketConn, 0, len(w.conns)+1)
+	seenPrimary := false
 	for _, conn := range w.conns {
 		if conn != nil {
-			conn.Close()
+			if conn == w.conn {
+				seenPrimary = true
+			}
+			conns = append(conns, conn)
 		}
+	}
+	if w.conn != nil && !seenPrimary {
+		conns = append(conns, w.conn)
+	}
+	clear(w.conns)
+	w.order = nil
+	w.mu.Unlock()
+	for _, conn := range conns {
+		_ = conn.Close()
 	}
 	return nil
 }

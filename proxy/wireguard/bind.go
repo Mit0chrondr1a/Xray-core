@@ -10,7 +10,6 @@ import (
 	"sync"
 	"syscall"
 
-	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/errors"
 	"golang.zx2c4.com/wireguard/conn"
 )
@@ -61,7 +60,9 @@ func (b *bind) Open(port uint16) (fns []conn.ReceiveFunc, actualPort uint16, err
 							errors.LogErrorInner(context.Background(), err, "unexpected closed")
 							if b.downFunc != nil {
 								go func() {
-									common.Must(b.downFunc())
+									if err := b.downFunc(); err != nil {
+										errors.LogErrorInner(context.Background(), err, "bind down failed")
+									}
 								}()
 							}
 						}

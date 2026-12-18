@@ -29,9 +29,14 @@ type LinuxTun struct {
 	systemRoutes       []netlink.Route
 	routeMonitorStop   chan struct{}
 	routeMonitorOnce   sync.Once
+	updater            *InterfaceUpdater
 
 	systemDNSSet   bool
 	systemDNSDirty bool
+}
+
+func (t *LinuxTun) SetUpdater(u *InterfaceUpdater) {
+	t.updater = u
 }
 
 // resolvectlRunner runs a resolvectl command. Overridable for tests.
@@ -364,7 +369,7 @@ func (t *LinuxTun) Start() error {
 		return err
 	}
 
-	if updater != nil {
+	if t.updater != nil {
 		t.routeMonitorStop = make(chan struct{})
 		go t.monitorRouteChanges()
 	}
@@ -492,15 +497,15 @@ func (t *LinuxTun) monitorRouteChanges() {
 			if !ok {
 				return
 			}
-			if updater != nil {
-				updater.Update()
+			if t.updater != nil {
+				t.updater.Update()
 			}
 		case _, ok := <-linkCh:
 			if !ok {
 				return
 			}
-			if updater != nil {
-				updater.Update()
+			if t.updater != nil {
+				t.updater.Update()
 			}
 		case <-t.routeMonitorStop:
 			return

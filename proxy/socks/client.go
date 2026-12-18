@@ -53,7 +53,7 @@ func (c *Client) Process(ctx context.Context, link *transport.Link, dialer inter
 		return errors.New("target not specified.")
 	}
 	ob.Name = "socks"
-	ob.CanSpliceCopy = 2
+	session.StoreCanSpliceCopy(&ob.CanSpliceCopy, 2)
 	// Destination of the inner request.
 	destination := ob.Target
 
@@ -121,15 +121,18 @@ func (c *Client) Process(ctx context.Context, link *transport.Link, dialer inter
 	var newCancel context.CancelFunc
 	if session.TimeoutOnlyFromContext(ctx) {
 		newCtx, newCancel = context.WithCancel(context.Background())
+		defer newCancel()
 	}
 
 	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	timer := signal.CancelAfterInactivity(ctx, func() {
 		cancel()
 		if newCancel != nil {
 			newCancel()
 		}
 	}, p.Timeouts.ConnectionIdle)
+	defer timer.SetTimeout(0)
 
 	var requestFunc func() error
 	var responseFunc func() error
@@ -139,7 +142,7 @@ func (c *Client) Process(ctx context.Context, link *transport.Link, dialer inter
 			return buf.Copy(link.Reader, buf.NewWriter(conn), buf.UpdateActivity(timer))
 		}
 		responseFunc = func() error {
-			ob.CanSpliceCopy = 1
+			session.StoreCanSpliceCopy(&ob.CanSpliceCopy, 1)
 			defer timer.SetTimeout(p.Timeouts.UplinkOnly)
 			return buf.Copy(buf.NewReader(conn), link.Writer, buf.UpdateActivity(timer))
 		}
@@ -155,7 +158,7 @@ func (c *Client) Process(ctx context.Context, link *transport.Link, dialer inter
 			return buf.Copy(link.Reader, writer, buf.UpdateActivity(timer))
 		}
 		responseFunc = func() error {
-			ob.CanSpliceCopy = 1
+			session.StoreCanSpliceCopy(&ob.CanSpliceCopy, 1)
 			defer timer.SetTimeout(p.Timeouts.UplinkOnly)
 			reader := &UDPReader{Reader: udpConn}
 			return buf.Copy(reader, link.Writer, buf.UpdateActivity(timer))

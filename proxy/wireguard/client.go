@@ -34,12 +34,15 @@ import (
 type Handler struct {
 	p policy.Manager
 
-	canup *atomic.Bool
-	tnet  *Net
-	bind  *bind
-	dev   *device.Device
-	ipc   string
-	mu    sync.Mutex
+	canup       *atomic.Bool
+	isUp        *atomic.Bool
+	baseBindCtx context.Context
+	bindCancel  context.CancelFunc
+	tnet        *Net
+	bind        *bind
+	dev         *device.Device
+	ipc         string
+	mu          sync.Mutex
 }
 
 func NewClient(ctx context.Context, conf *DeviceConfig) (*Handler, error) {
@@ -138,7 +141,9 @@ func NewClient(ctx context.Context, conf *DeviceConfig) (*Handler, error) {
 		},
 	}
 	dev := device.NewDevice(blockup, bind, logger)
-	bind.ctx = context.Background()
+	baseBindCtx, bindCancel := context.WithCancel(core.ToBackgroundDetachedContext(ctx))
+	bind.ctx = baseBindCtx
+	isUp := &atomic.Bool{}
 	bind.resolveFunc = MakeResolveLocal(d, streamSettings)
 	bind.listenFunc = func(ctx context.Context) (net.PacketConn, error) {
 		dest, err := net.ParseDestination("udp:" + conf.Peers[0].Endpoint)
@@ -175,7 +180,6 @@ func NewClient(ctx context.Context, conf *DeviceConfig) (*Handler, error) {
 		}
 		return pktConn, nil
 	}
-	bind.downFunc = dev.Down
 	bind.reserved = conf.Reserved
 	var cfg strings.Builder
 	cfg.WriteString("private_key=" + conf.SecretKey + "\n")
@@ -193,15 +197,31 @@ func NewClient(ctx context.Context, conf *DeviceConfig) (*Handler, error) {
 		}
 	}
 
-	return &Handler{
+	h := &Handler{
 		p: p,
 
-		canup: blockup.canup,
-		tnet:  tnet,
-		bind:  bind,
-		dev:   dev,
-		ipc:   cfg.String(),
-	}, nil
+		canup:       blockup.canup,
+		isUp:        isUp,
+		baseBindCtx: baseBindCtx,
+		bindCancel:  bindCancel,
+		tnet:        tnet,
+		bind:        bind,
+		dev:         dev,
+		ipc:         cfg.String(),
+	}
+	bind.downFunc = func() error {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		if h.dev == nil {
+			return nil
+		}
+		err := h.dev.Down()
+		if h.isUp != nil {
+			h.isUp.Store(false)
+		}
+		return err
+	}
+	return h, nil
 }
 
 // Process implements proxy.Outbound.Process.
@@ -212,10 +232,10 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 		return errors.New("target not specified")
 	}
 	ob.Name = "wireguard"
-	ob.CanSpliceCopy = 3
+	session.StoreCanSpliceCopy(&ob.CanSpliceCopy, 3)
 	dialer.SetOutboundGateway(ctx, ob)
 
-	if err := h.up(ctx); err != nil {
+	if err := h.up(ob.Gateway); err != nil {
 		return err
 	}
 
@@ -223,16 +243,19 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 	var newCancel context.CancelFunc
 	if session.TimeoutOnlyFromContext(ctx) {
 		newCtx, newCancel = context.WithCancel(context.Background())
+		defer newCancel()
 	}
 
 	sessionPolicy := h.p.ForLevel(0)
 	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	timer := signal.CancelAfterInactivity(ctx, func() {
 		cancel()
 		if newCancel != nil {
 			newCancel()
 		}
 	}, sessionPolicy.Timeouts.ConnectionIdle)
+	defer timer.SetTimeout(0)
 
 	if newCtx != nil {
 		ctx = newCtx
@@ -250,7 +273,7 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 			conn, err = h.tnet.DialContext(timeoutCtx, "tcp", ob.Target.NetAddr())
 			timeoutCancel()
 		} else {
-			conn, err = h.tnet.Dial("tcp", ob.Target.NetAddr())
+			conn, err = h.tnet.DialContext(ctx, "tcp", ob.Target.NetAddr())
 		}
 		if err != nil {
 			return errors.New("failed to create TCP connection").Base(err)
@@ -259,7 +282,15 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 		reader = buf.NewReader(conn)
 		writer = buf.NewWriter(conn)
 	case net.Network_UDP:
-		conn, err := h.tnet.Dial("udp", ob.Target.NetAddr())
+		var conn net.Conn
+		var err error
+		if sessionPolicy.Timeouts.Handshake != 0 {
+			timeoutCtx, timeoutCancel := context.WithTimeout(ctx, sessionPolicy.Timeouts.Handshake)
+			conn, err = h.tnet.DialContext(timeoutCtx, "udp", ob.Target.NetAddr())
+			timeoutCancel()
+		} else {
+			conn, err = h.tnet.DialContext(ctx, "udp", ob.Target.NetAddr())
+		}
 		if err != nil {
 			return errors.New("failed to create UDP connection").Base(err)
 		}
@@ -295,8 +326,14 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 }
 
 func (h *Handler) Close() (err error) {
+	if h.bindCancel != nil {
+		h.bindCancel()
+	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	if h.isUp != nil {
+		h.isUp.Store(false)
+	}
 	if h.dev != nil {
 		h.dev.Close()
 		h.dev = nil
@@ -304,14 +341,26 @@ func (h *Handler) Close() (err error) {
 	return nil
 }
 
-func (h *Handler) up(ctx context.Context) error {
+func (h *Handler) up(gateway net.Address) error {
+	if h.isUp != nil && h.isUp.Load() {
+		return nil
+	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.dev == nil {
 		return errors.New("closed")
 	}
-	h.bind.SetCtx(ctx)
-	if !h.canup.Load() {
+	if h.isUp != nil && h.isUp.Load() {
+		return nil
+	}
+	if h.baseBindCtx != nil {
+		bCtx := h.baseBindCtx
+		if gateway != nil {
+			bCtx = session.ContextWithOutbounds(bCtx, []*session.Outbound{{Gateway: gateway}})
+		}
+		h.bind.SetCtx(bCtx)
+	}
+	if h.canup != nil && !h.canup.Load() {
 		h.canup.Store(true)
 	}
 	if len(h.ipc) > 0 {
@@ -320,7 +369,13 @@ func (h *Handler) up(ctx context.Context) error {
 		}
 		h.ipc = ""
 	}
-	return h.dev.Up()
+	if err := h.dev.Up(); err != nil {
+		return err
+	}
+	if h.isUp != nil {
+		h.isUp.Store(true)
+	}
+	return nil
 }
 
 func MakeResolveLocal(d dns.Client, streamSettings *internet.MemoryStreamConfig) func(ctx context.Context, host string) (net.IP, error) {
