@@ -295,12 +295,12 @@ func newServiceClient(connCtx context.Context, h1Hosts *sync.Map, streamSettings
 				}
 				qconn, err := tr.Dial(ctx, udpAddr, gotlsConfig, cfg)
 				if err != nil {
-					tr.Close()
 					pktConn.Close()
+					tr.Close()
 					return nil, err
 				}
 				stop := context.AfterFunc(connCtx, func() { qconn.CloseWithError(quic.ApplicationErrorCode(http3.ErrCodeNoError), "") })
-				context.AfterFunc(qconn.Context(), func() { stop(); tr.Close(); pktConn.Close() })
+				context.AfterFunc(qconn.Context(), func() { stop(); pktConn.Close(); tr.Close() })
 				if quicParams.Congestion != "reno" {
 					congestion.UseBBR(qconn, bbr.Profile(quicParams.BbrProfile))
 				}
@@ -365,11 +365,7 @@ type connPool struct {
 }
 
 func newConnPool(config *splithttp.XmuxConfig, newClient func(connCtx context.Context) *http.Client) *connPool {
-	var xmuxConfig splithttp.XmuxConfig
-	if config != nil {
-		xmuxConfig = *config
-	}
-	return &connPool{xmux: splithttp.NewXmuxManager(xmuxConfig, func() splithttp.XmuxConn {
+	return &connPool{xmux: splithttp.NewXmuxManager(config, func() splithttp.XmuxConn {
 		ctx, cancel := context.WithCancel(context.Background())
 		return &poolConn{next: newClient(ctx).Transport, cancel: cancel}
 	})}

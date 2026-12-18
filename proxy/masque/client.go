@@ -93,11 +93,7 @@ func NewClient(ctx context.Context, config *ClientConfig) (*Client, error) {
 		remoteDNS:     remoteDNS,
 		tunnels:       make(map[*tunnel]struct{}),
 	}
-	xmuxConfig := transportConfig.Xmux
-	if xmuxConfig == nil {
-		xmuxConfig = &splithttp.XmuxConfig{}
-	}
-	c.xmux = splithttp.NewXmuxManager(*xmuxConfig, c.newXmuxConn)
+	c.xmux = splithttp.NewXmuxManager(transportConfig.Xmux, c.newXmuxConn)
 	c.ctx, c.cancel = context.WithCancel(context.Background())
 	return c, nil
 }
@@ -109,7 +105,7 @@ func (c *Client) Process(ctx context.Context, link *transport.Link, dialer inter
 		return errors.New("target not specified")
 	}
 	ob.Name = "masque"
-	ob.CanSpliceCopy = 3
+	session.StoreCanSpliceCopy(&ob.CanSpliceCopy, 3)
 
 	xmuxClient, t, err := c.getTunnel(ctx, dialer)
 	if err != nil {
@@ -121,16 +117,19 @@ func (c *Client) Process(ctx context.Context, link *transport.Link, dialer inter
 	var newCancel context.CancelFunc
 	if session.TimeoutOnlyFromContext(ctx) {
 		newCtx, newCancel = context.WithCancel(context.Background())
+		defer newCancel()
 	}
 
 	sessionPolicy := c.policyManager.ForLevel(0)
 	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	timer := signal.CancelAfterInactivity(ctx, func() {
 		cancel()
 		if newCancel != nil {
 			newCancel()
 		}
 	}, sessionPolicy.Timeouts.ConnectionIdle)
+	defer timer.SetTimeout(0)
 
 	if newCtx != nil {
 		ctx = newCtx
@@ -148,7 +147,7 @@ func (c *Client) Process(ctx context.Context, link *transport.Link, dialer inter
 			conn, err = t.tnet.DialContext(timeoutCtx, "tcp", ob.Target.NetAddr())
 			timeoutCancel()
 		} else {
-			conn, err = t.tnet.Dial("tcp", ob.Target.NetAddr())
+			conn, err = t.tnet.DialContext(ctx, "tcp", ob.Target.NetAddr())
 		}
 		if err != nil {
 			return errors.New("failed to create TCP connection").Base(err)
@@ -157,7 +156,15 @@ func (c *Client) Process(ctx context.Context, link *transport.Link, dialer inter
 		reader = buf.NewReader(conn)
 		writer = buf.NewWriter(conn)
 	case net.Network_UDP:
-		conn, err := t.tnet.Dial("udp", ob.Target.NetAddr())
+		var conn net.Conn
+		var err error
+		if sessionPolicy.Timeouts.Handshake != 0 {
+			timeoutCtx, timeoutCancel := context.WithTimeout(ctx, sessionPolicy.Timeouts.Handshake)
+			conn, err = t.tnet.DialContext(timeoutCtx, "udp", ob.Target.NetAddr())
+			timeoutCancel()
+		} else {
+			conn, err = t.tnet.DialContext(ctx, "udp", ob.Target.NetAddr())
+		}
 		if err != nil {
 			return errors.New("failed to create UDP connection").Base(err)
 		}

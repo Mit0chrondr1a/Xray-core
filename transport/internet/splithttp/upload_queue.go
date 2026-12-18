@@ -8,12 +8,15 @@ package splithttp
 
 import (
 	"container/heap"
+	"context"
 	"io"
 	"sync"
 	"time"
 
 	"github.com/xtls/xray-core/common/errors"
 )
+
+const maxUploadQueueBytes = 32 << 20
 
 type Packet struct {
 	Reader  io.ReadCloser
@@ -22,22 +25,29 @@ type Packet struct {
 }
 
 type uploadQueue struct {
-	mu           sync.Mutex
-	readCond     *sync.Cond
-	writeCond    *sync.Cond
-	reader       io.ReadCloser
-	nomore       bool
-	heap         uploadHeap
-	nextSeq      uint64
-	closed       bool
-	maxPackets   int
-	readDeadline time.Time
+	mu            sync.Mutex
+	readCond      *sync.Cond
+	writeCond     *sync.Cond
+	reader        io.ReadCloser
+	nomore        bool
+	heap          uploadHeap
+	nextSeq       uint64
+	closed        bool
+	maxPackets    int
+	maxBytes      int
+	bufferedBytes int
+	readDeadline  time.Time
 }
 
 func NewUploadQueue(maxPackets int) *uploadQueue {
+	maxBytes := maxUploadQueueBytes
+	if maxPackets > 0 && maxPackets < maxUploadQueueBytes/(1<<20) {
+		maxBytes = maxPackets * (1 << 20)
+	}
 	q := &uploadQueue{
 		heap:       uploadHeap{},
 		maxPackets: maxPackets,
+		maxBytes:   maxBytes,
 	}
 	q.readCond = sync.NewCond(&q.mu)
 	q.writeCond = sync.NewCond(&q.mu)
@@ -45,12 +55,28 @@ func NewUploadQueue(maxPackets int) *uploadQueue {
 }
 
 func (h *uploadQueue) Push(p Packet) error {
+	return h.PushContext(context.Background(), p)
+}
+
+func (h *uploadQueue) PushContext(ctx context.Context, p Packet) error {
+	if ctx != nil && ctx.Done() != nil {
+		stop := context.AfterFunc(ctx, func() {
+			h.mu.Lock()
+			h.writeCond.Broadcast()
+			h.mu.Unlock()
+		})
+		defer stop()
+	}
+
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
 	for {
 		if h.closed {
 			return errors.New("packet queue closed")
+		}
+		if ctx != nil && ctx.Err() != nil {
+			return ctx.Err()
 		}
 		if h.nomore {
 			return errors.New("h.reader already exists")
@@ -62,12 +88,13 @@ func (h *uploadQueue) Push(p Packet) error {
 			h.writeCond.Broadcast()
 			return nil
 		}
-		if h.heap.Len() < h.maxPackets {
+		if h.heap.Len() < h.maxPackets && (p.Seq == h.nextSeq || h.bufferedBytes == 0 || h.bufferedBytes+len(p.Payload) <= h.maxBytes) {
+			h.bufferedBytes += len(p.Payload)
 			heap.Push(&h.heap, p)
 			h.readCond.Signal()
 			return nil
 		}
-		// Heap full — block until reader drains or queue closes
+		// Heap full — block until reader drains, queue closes, or ctx cancels
 		h.writeCond.Wait()
 	}
 }
@@ -80,6 +107,8 @@ func (h *uploadQueue) Close() error {
 		return nil
 	}
 	h.closed = true
+	h.heap = nil
+	h.bufferedBytes = 0
 	h.readCond.Broadcast()
 	h.writeCond.Broadcast()
 
@@ -110,22 +139,27 @@ func (h *uploadQueue) Read(b []byte) (int, error) {
 		if h.heap.Len() > 0 && h.heap[0].Seq == h.nextSeq {
 			pkt := heap.Pop(&h.heap).(Packet)
 			n := copy(b, pkt.Payload)
+			h.bufferedBytes -= n
 			if n < len(pkt.Payload) {
 				// Partial read: re-push remainder with same Seq
 				pkt.Payload = pkt.Payload[n:]
 				heap.Push(&h.heap, pkt)
+				if n > 0 {
+					h.writeCond.Broadcast()
+				}
 			} else {
 				// Fully consumed: advance sequence and free a slot
 				h.nextSeq++
-				h.writeCond.Signal()
+				h.writeCond.Broadcast()
 			}
 			return n, nil
 		}
 
 		// Discard stale packets (Seq < nextSeq)
 		if h.heap.Len() > 0 && h.heap[0].Seq < h.nextSeq {
-			heap.Pop(&h.heap)
-			h.writeCond.Signal()
+			stale := heap.Pop(&h.heap).(Packet)
+			h.bufferedBytes -= len(stale.Payload)
+			h.writeCond.Broadcast()
 			continue
 		}
 

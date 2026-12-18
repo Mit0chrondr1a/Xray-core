@@ -211,6 +211,7 @@ func (l *Listener) serveHTTP2Conn(conn net.Conn, config *gotls.Config) {
 		tlsConn.Close()
 		return
 	}
+	tlsConn.ClearKeyCapture()
 	if protocol := tlsConn.NegotiatedProtocol(); protocol != http2.NextProtoTLS {
 		errors.LogDebug(context.Background(), "MASQUE: the client negotiated ", protocol, " instead of h2")
 		tlsConn.Close()

@@ -72,18 +72,20 @@ func paramsFromConfig(c *Config) params {
 // is a slotStore and only to fields the config leaves at 0; wal-based backends
 // keep the defaults above because their concurrency and flush mean other things
 func paramsForStorage(c *Config, storage Storage) params {
+	p := paramsFromConfig(c)
 	if _, ok := storage.(slotStore); ok {
-		cc := *c
-		if cc.Concurrency == 0 {
-			cc.Concurrency = 64
+		if c.Concurrency == 0 {
+			p.concurrency = capped(64, defaultConcurrency, maxConcurrency)
 		}
-		if cc.FlushIntervalMs == 0 {
-			cc.FlushIntervalMs = 10
+		if c.FlushIntervalMs == 0 {
+			p.flushInterval = millis(10, defaultFlushInterval)
 		}
-		if cc.MaxPollIntervalMs == 0 {
-			cc.MaxPollIntervalMs = 200
+		if c.MaxPollIntervalMs == 0 {
+			p.maxPollInterval = millis(200, defaultMaxPollInterval)
 		}
-		c = &cc
+		if p.maxPollInterval < p.minPollInterval {
+			p.maxPollInterval = p.minPollInterval
+		}
 	}
-	return paramsFromConfig(c)
+	return p
 }

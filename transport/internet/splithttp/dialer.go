@@ -23,6 +23,7 @@ import (
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/net/cnc"
 	"github.com/xtls/xray-core/common/signal/done"
+	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/browser_dialer"
 	"github.com/xtls/xray-core/transport/internet/hysteria/congestion"
@@ -39,13 +40,33 @@ type dialerConf struct {
 	*internet.MemoryStreamConfig
 }
 
+type dialerEntry struct {
+	xmux       *XmuxManager
+	instance   *core.Instance
+	wasRunning bool
+}
+
 var (
-	globalDialerMap    map[dialerConf]*XmuxManager
+	globalDialerMap    map[dialerConf]*dialerEntry
 	globalDialerAccess sync.Mutex
 	getHTTPClientFn    = getHTTPClient
 )
 
 const xhttpMaxInFlightPacketPosts = 16
+
+func pruneDialerEntriesLocked() {
+	for k, e := range globalDialerMap {
+		if e.instance == nil {
+			continue
+		}
+		if e.instance.IsRunning() {
+			e.wasRunning = true
+		} else if e.wasRunning {
+			e.xmux.CloseAll()
+			delete(globalDialerMap, k)
+		}
+	}
+}
 
 func getHTTPClient(ctx context.Context, dest net.Destination, streamSettings *internet.MemoryStreamConfig) (DialerClient, *XmuxClient) {
 	realityConfig := reality.ConfigFromStreamSettings(streamSettings)
@@ -58,27 +79,30 @@ func getHTTPClient(ctx context.Context, dest net.Destination, streamSettings *in
 	defer globalDialerAccess.Unlock()
 
 	if globalDialerMap == nil {
-		globalDialerMap = make(map[dialerConf]*XmuxManager)
+		globalDialerMap = make(map[dialerConf]*dialerEntry)
+	} else {
+		pruneDialerEntriesLocked()
 	}
 
 	key := dialerConf{dest, streamSettings}
 
-	xmuxManager, found := globalDialerMap[key]
+	entry, found := globalDialerMap[key]
 
 	if !found {
 		transportConfig := streamSettings.ProtocolSettings.(*Config)
-		var xmuxConfig XmuxConfig
-		if transportConfig.Xmux != nil {
-			xmuxConfig = *transportConfig.Xmux
-		}
-
-		xmuxManager = NewXmuxManager(xmuxConfig, func() XmuxConn {
+		inst := core.FromContext(ctx)
+		xmuxManager := NewXmuxManager(transportConfig.Xmux, func() XmuxConn {
 			return createHTTPClient(dest, streamSettings)
 		})
-		globalDialerMap[key] = xmuxManager
+		entry = &dialerEntry{
+			xmux:       xmuxManager,
+			instance:   inst,
+			wasRunning: inst != nil && inst.IsRunning(),
+		}
+		globalDialerMap[key] = entry
 	}
 
-	xmuxClient := xmuxManager.GetXmuxClient(ctx)
+	xmuxClient := entry.xmux.GetXmuxClient(ctx)
 	return xmuxClient.XmuxConn.(DialerClient), xmuxClient
 }
 
@@ -146,6 +170,7 @@ func createHTTPClient(dest net.Destination, streamSettings *internet.MemoryStrea
 			if fingerprint := tls.GetFingerprint(tlsConfig.Fingerprint); fingerprint != nil {
 				conn = tls.UClient(conn, gotlsConfig, fingerprint)
 				if err := conn.(*tls.UConn).HandshakeContext(ctxInner); err != nil {
+					_ = conn.Close()
 					return nil, err
 				}
 			} else {
@@ -243,16 +268,17 @@ func createHTTPClient(dest net.Destination, streamSettings *internet.MemoryStrea
 					tr.Close()
 					return nil, err
 				}
-				context.AfterFunc(conn.Context(), func() { tr.Close(); pktConn.Close() })
+				context.AfterFunc(conn.Context(), func() { pktConn.Close(); tr.Close() })
 
 				switch quicParams.Congestion {
 				case "reno":
-				case "", "bbr":
+				case "", "bbr", "brutal":
 					congestion.UseBBR(conn, bbr.Profile(quicParams.BbrProfile))
 				case "force-brutal":
 					congestion.UseBrutal(conn, quicParams.BrutalUp, quicParams.BrutalDisableLossCompensation)
 				default:
-					panic(quicParams.Congestion)
+					_ = conn.CloseWithError(quic.ApplicationErrorCode(http3.ErrCodeNoError), "")
+					return nil, errors.New("unknown congestion control: ", quicParams.Congestion)
 				}
 
 				return conn, nil
@@ -293,7 +319,6 @@ func createHTTPClient(dest net.Destination, streamSettings *internet.MemoryStrea
 			Transport: transport,
 		},
 		httpVersion:    httpVersion,
-		uploadRawPool:  &sync.Pool{},
 		dialUploadConn: dialContext,
 	}
 
@@ -341,7 +366,8 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
 	requestURL.Path = transportConfiguration.GetNormalizedPath()
 	requestURL.RawQuery = transportConfiguration.GetNormalizedQuery()
 
-	httpClient, xmuxClient := getHTTPClientFn(ctx, dest, streamSettings)
+	getClient := getHTTPClientFn
+	httpClient, xmuxClient := getClient(ctx, dest, streamSettings)
 
 	mode := transportConfiguration.Mode
 	if mode == "" || mode == "auto" {
@@ -405,7 +431,7 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
 		}
 		requestURL2.Path = config2.GetNormalizedPath()
 		requestURL2.RawQuery = config2.GetNormalizedQuery()
-		httpClient2, xmuxClient2 = getHTTPClientFn(ctx, dest2, memory2)
+		httpClient2, xmuxClient2 = getClient(ctx, dest2, memory2)
 		errors.LogInfo(ctx, fmt.Sprintf("XHTTP is downloading from %s, mode %s, HTTP version %s, host %s", dest2, "stream-down", httpVersion2, requestURL2.Host))
 	}
 
@@ -540,11 +566,6 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
 
 				lastWrite = time.Now()
 
-				if dynamicXmuxClient != nil && (dynamicXmuxClient.LeftRequests.Add(-1) <= 0 ||
-					(dynamicXmuxClient.UnreusableAt != time.Time{} && lastWrite.After(dynamicXmuxClient.UnreusableAt))) {
-					dynamicHTTPClient, dynamicXmuxClient = getHTTPClientFn(chunkCtx, dest, streamSettings)
-				}
-
 				select {
 				case inFlight <- struct{}{}:
 				case <-uploadCtx.Done():
@@ -553,12 +574,26 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
 					return
 				}
 
+				if dynamicXmuxClient != nil && (dynamicXmuxClient.LeftRequests.Add(-1) <= 0 ||
+					(dynamicXmuxClient.UnreusableAt != time.Time{} && lastWrite.After(dynamicXmuxClient.UnreusableAt))) {
+					dynamicHTTPClient, dynamicXmuxClient = getClient(chunkCtx, dest, streamSettings)
+				}
+
 				client := dynamicHTTPClient
+				curXmux := dynamicXmuxClient
+				if curXmux != nil {
+					curXmux.AddRunning()
+				}
 				waitForDispatch := shouldWaitForPacketPostDispatch(client)
 				// requestURL is copied by value so a concurrent Path change cannot race
 				chunkURL := requestURL.String()
-				go func(client DialerClient, chunkCtx context.Context, chunk buf.MultiBuffer, chunkURL, sessionID, seqStr string) {
-					defer func() { <-inFlight }()
+				go func(client DialerClient, curXmux *XmuxClient, chunkCtx context.Context, chunk buf.MultiBuffer, chunkURL, sessionID, seqStr string) {
+					defer func() {
+						if curXmux != nil {
+							curXmux.DoneRunning()
+						}
+						<-inFlight
+					}()
 					err := client.PostPacket(
 						chunkCtx,
 						chunkURL,
@@ -572,7 +607,7 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
 						uploadPipeReader.Interrupt()
 						doSplit.Store(false)
 					}
-				}(client, chunkCtx, chunk, chunkURL, sessionId, seqStr)
+				}(client, curXmux, chunkCtx, chunk, chunkURL, sessionId, seqStr)
 
 				if waitForDispatch {
 					<-wroteRequest.Wait()

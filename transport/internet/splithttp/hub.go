@@ -58,6 +58,7 @@ type httpSession struct {
 	// long as the GET request.
 	isFullyConnected *done.Instance
 	reaperTimer      *time.Timer
+	connected        atomic.Bool
 	released         atomic.Bool
 }
 
@@ -366,7 +367,7 @@ func (h *requestHandler) ServeHTTP(writer http.ResponseWriter, request *http.Req
 			return
 		}
 
-		err = currentSession.uploadQueue.Push(Packet{
+		err = currentSession.uploadQueue.PushContext(request.Context(), Packet{
 			Payload: payload,
 			Seq:     seq,
 		})
@@ -384,6 +385,10 @@ func (h *requestHandler) ServeHTTP(writer http.ResponseWriter, request *http.Req
 		writer.WriteHeader(http.StatusOK)
 	} else if request.Method == "GET" || sessionId == "" { // stream-down, stream-one
 		if sessionId != "" {
+			if !currentSession.connected.CompareAndSwap(false, true) {
+				writer.WriteHeader(http.StatusConflict)
+				return
+			}
 			// after GET is done, the connection is finished. disable automatic
 			// session reaping, and handle it in defer
 			currentSession.isFullyConnected.Close()
@@ -585,8 +590,8 @@ func ListenXH(ctx context.Context, address net.Address, port net.Port, streamSet
 			if err := l.h3server.ServeListener(l.h3listener); err != nil {
 				errors.LogErrorInner(ctx, err, "failed to serve HTTP/3 for XHTTP/3")
 			}
-			_ = tr.Close()
 			_ = pktConn.Close()
+			_ = tr.Close()
 		}()
 	} else {
 		var addr net.Addr
@@ -701,12 +706,13 @@ func (l *QListener) Accept(ctx context.Context) (*quic.Conn, error) {
 	}
 	switch l.quicParams.Congestion {
 	case "reno":
-	case "", "bbr":
+	case "", "bbr", "brutal":
 		congestion.UseBBR(conn, bbr.Profile(l.quicParams.BbrProfile))
 	case "force-brutal":
 		congestion.UseBrutal(conn, l.quicParams.BrutalUp, l.quicParams.BrutalDisableLossCompensation)
 	default:
-		panic(l.quicParams.Congestion)
+		conn.CloseWithError(quic.ApplicationErrorCode(http3.ErrCodeNoError), "")
+		return nil, errors.New("unknown congestion control: ", l.quicParams.Congestion)
 	}
 	return conn, nil
 }

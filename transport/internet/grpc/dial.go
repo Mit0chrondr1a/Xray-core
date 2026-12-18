@@ -12,6 +12,7 @@ import (
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/common/utils"
+	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/grpc/encoding"
 	"github.com/xtls/xray-core/transport/internet/reality"
@@ -43,10 +44,32 @@ type dialerConf struct {
 	*internet.MemoryStreamConfig
 }
 
+type dialerEntry struct {
+	conn       *grpc.ClientConn
+	instance   *core.Instance
+	wasRunning bool
+}
+
 var (
-	globalDialerMap    map[dialerConf]*grpc.ClientConn
+	globalDialerMap    map[dialerConf]*dialerEntry
 	globalDialerAccess sync.Mutex
 )
+
+func pruneDialerEntriesLocked() {
+	for k, e := range globalDialerMap {
+		if e.instance == nil {
+			continue
+		}
+		if e.instance.IsRunning() {
+			e.wasRunning = true
+		} else if e.wasRunning {
+			if e.conn != nil {
+				e.conn.Close()
+			}
+			delete(globalDialerMap, k)
+		}
+	}
+}
 
 func dialgRPC(ctx context.Context, dest net.Destination, streamSettings *internet.MemoryStreamConfig) (net.Conn, error) {
 	grpcSettings := streamSettings.ProtocolSettings.(*Config)
@@ -79,14 +102,17 @@ func getGrpcClient(ctx context.Context, dest net.Destination, streamSettings *in
 	defer globalDialerAccess.Unlock()
 
 	if globalDialerMap == nil {
-		globalDialerMap = make(map[dialerConf]*grpc.ClientConn)
+		globalDialerMap = make(map[dialerConf]*dialerEntry)
+	} else {
+		pruneDialerEntriesLocked()
 	}
 	tlsConfig := tls.ConfigFromStreamSettings(streamSettings)
 	realityConfig := reality.ConfigFromStreamSettings(streamSettings)
 	grpcSettings := streamSettings.ProtocolSettings.(*Config)
 
-	if client, found := globalDialerMap[dialerConf{dest, streamSettings}]; found && client.GetState() != connectivity.Shutdown {
-		return client, nil
+	key := dialerConf{dest, streamSettings}
+	if entry, found := globalDialerMap[key]; found && entry.conn != nil && entry.conn.GetState() != connectivity.Shutdown {
+		return entry.conn, nil
 	}
 
 	dialOptions := []grpc.DialOption{
@@ -198,8 +224,13 @@ func getGrpcClient(ctx context.Context, dest net.Destination, streamSettings *in
 		}
 		setUserAgent(conn, userAgent)
 		conn.Connect()
+		inst := core.FromContext(ctx)
+		globalDialerMap[key] = &dialerEntry{
+			conn:       conn,
+			instance:   inst,
+			wasRunning: inst != nil && inst.IsRunning(),
+		}
 	}
-	globalDialerMap[dialerConf{dest, streamSettings}] = conn
 	return conn, err
 }
 
