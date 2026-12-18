@@ -9,6 +9,7 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unsafe"
 
@@ -121,6 +122,9 @@ type Handler struct {
 	observer               features.Feature
 	ctx                    context.Context
 	fallbacks              map[string]map[string]map[string]*Fallback // or nil
+	rvsMu                  sync.Mutex
+	closed                 bool
+	reverseTags            map[string]struct{}
 	// regexps               map[string]*regexp.Regexp       // or nil
 }
 
@@ -234,13 +238,28 @@ func (h *Handler) GetReverse(a *vless.MemoryAccount) (*reverse.PublicEndpoint, e
 	if a.Reverse == nil || a.Reverse.Tag == "" {
 		return nil, errors.New("reverse: user " + a.ID.String() + " is not allowed to create reverse proxy")
 	}
-	r := h.outboundHandlerManager.GetHandler(a.Reverse.Tag)
-	if r == nil {
-		r = reverse.NewPublicEndpoint(a.Reverse.Tag, h.observer)
-		// Wait for at least one outbound handler to be registered before adding
-		// the reverse handler, preventing it from becoming the default outbound.
-		// Keep the wait short and responsive: this is cold-path startup protection,
-		// not a session hot path, and long stalls hurt operability more than they help.
+	tag := a.Reverse.Tag
+
+	h.rvsMu.Lock()
+	if h.closed {
+		h.rvsMu.Unlock()
+		return nil, errors.New("reverse: inbound handler is closed")
+	}
+	if r := h.outboundHandlerManager.GetHandler(tag); r != nil {
+		if pe, ok := r.(*reverse.PublicEndpoint); ok {
+			if h.reverseTags == nil {
+				h.reverseTags = make(map[string]struct{})
+			}
+			h.reverseTags[tag] = struct{}{}
+			h.rvsMu.Unlock()
+			return pe, nil
+		}
+		h.rvsMu.Unlock()
+		return nil, errors.New("reverse: outbound " + tag + " is not type PublicEndpoint")
+	}
+	h.rvsMu.Unlock()
+
+	if len(h.outboundHandlerManager.ListHandlers(h.ctx)) == 0 {
 		waitTimer := time.NewTimer(reverseOutboundWaitTimeout)
 		defer waitTimer.Stop()
 		pollTicker := time.NewTicker(reverseOutboundPollInterval)
@@ -254,27 +273,61 @@ func (h *Handler) GetReverse(a *vless.MemoryAccount) (*reverse.PublicEndpoint, e
 			case <-pollTicker.C:
 			}
 		}
-		if err := h.outboundHandlerManager.AddHandler(h.ctx, r); err != nil {
-			r.Close()
-			return nil, err
+	}
+
+	h.rvsMu.Lock()
+	defer h.rvsMu.Unlock()
+	if h.closed {
+		return nil, errors.New("reverse: inbound handler is closed")
+	}
+	if r := h.outboundHandlerManager.GetHandler(tag); r != nil {
+		if pe, ok := r.(*reverse.PublicEndpoint); ok {
+			if h.reverseTags == nil {
+				h.reverseTags = make(map[string]struct{})
+			}
+			h.reverseTags[tag] = struct{}{}
+			return pe, nil
 		}
+		return nil, errors.New("reverse: outbound " + tag + " is not type PublicEndpoint")
 	}
-	if r, ok := r.(*reverse.PublicEndpoint); ok {
-		return r, nil
+	pe := reverse.NewPublicEndpoint(tag, h.observer)
+	if err := h.outboundHandlerManager.AddHandler(h.ctx, pe); err != nil {
+		pe.Close()
+		if existing, ok := h.outboundHandlerManager.GetHandler(tag).(*reverse.PublicEndpoint); ok {
+			if h.reverseTags == nil {
+				h.reverseTags = make(map[string]struct{})
+			}
+			h.reverseTags[tag] = struct{}{}
+			return existing, nil
+		}
+		return nil, err
 	}
-	return nil, errors.New("reverse: outbound " + a.Reverse.Tag + " is not type PublicEndpoint")
+	if h.reverseTags == nil {
+		h.reverseTags = make(map[string]struct{})
+	}
+	h.reverseTags[tag] = struct{}{}
+	return pe, nil
+}
+
+func (h *Handler) removeReverseTagLocked(tag string) {
+	if publicEndpoint, ok := h.outboundHandlerManager.GetHandler(tag).(*reverse.PublicEndpoint); ok {
+		publicEndpoint.Close()
+		h.outboundHandlerManager.RemoveHandler(h.ctx, tag)
+	}
+	delete(h.reverseTags, tag)
 }
 
 func (h *Handler) RemoveReverse(u *protocol.MemoryUser) {
-	if u != nil {
-		a := u.Account.(*vless.MemoryAccount)
-		if a.Reverse != nil && a.Reverse.Tag != "" {
-			if publicEndpoint, ok := h.outboundHandlerManager.GetHandler(a.Reverse.Tag).(*reverse.PublicEndpoint); ok {
-				publicEndpoint.Close()
-			}
-			h.outboundHandlerManager.RemoveHandler(h.ctx, a.Reverse.Tag)
-		}
+	if u == nil {
+		return
 	}
+	a := u.Account.(*vless.MemoryAccount)
+	if a.Reverse == nil || a.Reverse.Tag == "" {
+		return
+	}
+	h.rvsMu.Lock()
+	defer h.rvsMu.Unlock()
+	h.removeReverseTagLocked(a.Reverse.Tag)
 }
 
 // Close implements common.Closable.Close().
@@ -282,6 +335,12 @@ func (h *Handler) Close() error {
 	if h.decryption != nil {
 		h.decryption.Close()
 	}
+	h.rvsMu.Lock()
+	h.closed = true
+	for tag := range h.reverseTags {
+		h.removeReverseTagLocked(tag)
+	}
+	h.rvsMu.Unlock()
 	for _, u := range h.validator.GetAll() {
 		h.RemoveReverse(u)
 	}
@@ -468,7 +527,9 @@ func (h *Handler) Process(ctx context.Context, network net.Network, connection s
 			}
 
 			ctx, cancel := context.WithCancel(ctx)
+			defer cancel()
 			timer := signal.CancelAfterInactivity(ctx, cancel, sessionPolicy.Timeouts.ConnectionIdle)
+			defer timer.SetTimeout(0)
 			ctx = policy.ContextWithBufferPolicy(ctx, sessionPolicy.Buffer)
 
 			var conn net.Conn

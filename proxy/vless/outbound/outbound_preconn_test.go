@@ -186,3 +186,34 @@ func TestPreConnPoolDoesNotBusyDialWhenFull(t *testing.T) {
 		t.Fatalf("leaked %d pooled connections after Close()", got)
 	}
 }
+
+type assertOutboundsDialer struct {
+	fakePreDialer
+	sawOutbound atomic.Bool
+}
+
+func (d *assertOutboundsDialer) Dial(ctx context.Context, dest net.Destination) (stat.Connection, error) {
+	if obs := session.OutboundsFromContext(ctx); len(obs) > 0 && obs[len(obs)-1].Target == dest {
+		d.sawOutbound.Store(true)
+	}
+	return d.fakePreDialer.Dial(ctx, dest)
+}
+
+func TestPreConnWorkerAttachesSessionOutbounds(t *testing.T) {
+	h := newTestPreHandler(1)
+	d := &assertOutboundsDialer{}
+	dest := net.TCPDestination(net.LocalHostIP, 443)
+
+	pool, _, ok := h.ensurePreConnPool(d, dest)
+	if !ok || pool == nil {
+		t.Fatal("ensurePreConnPool() failed")
+	}
+	deadline := time.Now().Add(time.Second)
+	for !d.sawOutbound.Load() && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	_ = h.Close()
+	if !d.sawOutbound.Load() {
+		t.Fatal("pre-connect worker dial context missing session.Outbounds")
+	}
+}

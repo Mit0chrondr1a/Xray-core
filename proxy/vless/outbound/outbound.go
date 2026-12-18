@@ -115,6 +115,7 @@ func (h *Handler) runPreConnectWorker(preCtx context.Context, pool chan *ConnExp
 		default:
 		}
 		ctx := xctx.ContextWithID(preCtx, session.NewID())
+		ctx = session.ContextWithOutbounds(ctx, []*session.Outbound{{Target: dest}})
 		conn, err := dialer.Dial(ctx, dest)
 		if err != nil {
 			errors.LogWarningInner(ctx, err, "pre-connect failed")

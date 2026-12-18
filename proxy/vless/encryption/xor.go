@@ -38,6 +38,13 @@ func NewXorConn(conn net.Conn, ctr, peerCTR cipher.Stream, outSkip, inSkip int) 
 	}
 }
 
+func (c *XorConn) CloseWrite() error {
+	if cw, ok := c.Conn.(interface{ CloseWrite() error }); ok {
+		return cw.CloseWrite()
+	}
+	return nil
+}
+
 func (c *XorConn) Write(b []byte) (int, error) {
 	if len(b) == 0 {
 		return 0, nil

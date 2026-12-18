@@ -1,6 +1,13 @@
 package encryption
 
-import "testing"
+import (
+	"bytes"
+	"io"
+	"net"
+	"testing"
+
+	"github.com/xtls/xray-core/common/buf"
+)
 
 func TestStoreSessionUsesEncodedTicketLifetime(t *testing.T) {
 	i := &ServerInstance{
@@ -103,4 +110,119 @@ func TestEvictionUsesExpiryOrderWithMixedTicketLifetimes(t *testing.T) {
 	if i.Sessions[longTicket] != nil {
 		t.Fatal("long-lived ticket should be evicted at its expiry minute")
 	}
+}
+
+func TestServerInstanceCloseClearsKeysAndRejectsStore(t *testing.T) {
+	i := &ServerInstance{
+		Lasts:    make(map[int64][][16]byte),
+		Sessions: make(map[[16]byte]*ServerSession),
+		stopCh:   make(chan struct{}),
+	}
+	pfs := []byte{1, 2, 3, 4, 5, 6, 7, 8}
+	ticket := [16]byte{}
+	copy(ticket[:], EncodeLength(120))
+	if !i.storeSession(ticket, pfs, 1_700_000_000) {
+		t.Fatal("storeSession failed")
+	}
+	_ = i.Close()
+	for idx, b := range pfs {
+		if b != 0 {
+			t.Fatalf("pfs[%d] = %d, want 0 after Close()", idx, b)
+		}
+	}
+	pfs2 := []byte{9, 9, 9, 9}
+	var t2 [16]byte
+	copy(t2[:], EncodeLength(120))
+	t2[15] = 1
+	if i.storeSession(t2, pfs2, 1_700_000_000) {
+		t.Fatal("storeSession should reject writes after Close()")
+	}
+}
+
+func TestCommonConnWriteMultiBufferRoundTrip(t *testing.T) {
+	left, right := net.Pipe()
+	defer left.Close()
+	defer right.Close()
+
+	key := make([]byte, 96)
+	for idx := range key {
+		key[idx] = byte(idx + 1)
+	}
+	writer := NewCommonConn(left, true)
+	writer.UnitedKey = key
+	writer.AEAD = NewAEAD([]byte("w"), key, true)
+	writer.PeerAEAD = NewAEAD([]byte("r"), key, true)
+	reader := NewCommonConn(right, true)
+	reader.UnitedKey = key
+	reader.AEAD = NewAEAD([]byte("r"), key, true)
+	reader.PeerAEAD = NewAEAD([]byte("w"), key, true)
+
+	want := bytes.Repeat([]byte("A"), 9000)
+	var mb buf.MultiBuffer
+	b1 := buf.New()
+	b1.Write(want[:100])
+	b2 := buf.New()
+	b2.Write(want[100:200])
+	b3 := buf.New()
+	b3.Write(want[200:8392])
+	b4 := buf.New()
+	b4.Write(want[8392:])
+	mb = append(mb, b1, b2, b3, b4)
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- writer.WriteMultiBuffer(mb)
+		if err := left.Close(); err != nil {
+			_ = err
+		}
+	}()
+	got := make([]byte, len(want))
+	if _, err := io.ReadFull(reader, got); err != nil {
+		t.Fatalf("ReadFull error = %v", err)
+	}
+	if err := <-errCh; err != nil {
+		t.Fatalf("WriteMultiBuffer error = %v", err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Fatalf("round-trip mismatch")
+	}
+}
+
+type closeWriteRecorderConn struct {
+	net.Conn
+	closeWrites int
+	closes      int
+}
+
+func (c *closeWriteRecorderConn) CloseWrite() error {
+	c.closeWrites++
+	return nil
+}
+
+func (c *closeWriteRecorderConn) Close() error {
+	c.closes++
+	return c.Conn.Close()
+}
+
+func TestCommonConnCloseWritePreservesHalfClose(t *testing.T) {
+	left, right := net.Pipe()
+	defer right.Close()
+
+	rec := &closeWriteRecorderConn{Conn: left}
+	cc := NewCommonConn(rec, true)
+	w := buf.NewWriter(cc)
+	cw, ok := w.(interface{ Close() error })
+	if !ok {
+		t.Fatalf("expected buf.Writer to implement Close, got %T", w)
+	}
+	if err := cw.Close(); err != nil {
+		t.Fatalf("Close error = %v", err)
+	}
+	if rec.closeWrites != 1 {
+		t.Fatalf("closeWrites = %d, want 1", rec.closeWrites)
+	}
+	if rec.closes != 0 {
+		t.Fatalf("closes = %d, want 0 (half-close must not full-close)", rec.closes)
+	}
+	_ = left.Close()
 }

@@ -199,53 +199,56 @@ var XUDPManager = struct {
 // xudpSelectEvictLocked selects the oldest expiring XUDP flow from
 // XUDPManager.Map, falling back to the oldest active (non-starting) flow,
 // without removing it from the map. Must be called with XUDPManager.Mutex held.
-func xudpSelectEvictLocked() ([8]byte, *inboundFlow, bool) {
-	var oldestID [8]byte
-	var oldestFlow *inboundFlow
-	var oldestTime time.Time
+func xudpSelectEvictLocked() ([8]byte, *inboundFlow, bool, bool) {
+	var expID [8]byte
+	var expFlow *inboundFlow
+	var expTime time.Time
+
+	var actID [8]byte
+	var actFlow *inboundFlow
+	var actTime time.Time
 
 	for id, x := range XUDPManager.Map {
 		x.access.Lock()
-		expiring := x.binding == nil && !x.Expire.IsZero()
-		expireAt := x.Expire
-		x.access.Unlock()
-		if expiring && (oldestFlow == nil || expireAt.Before(oldestTime)) {
-			oldestID = id
-			oldestFlow = x
-			oldestTime = expireAt
+		if x.binding == nil {
+			expiring := !x.Expire.IsZero()
+			expireAt := x.Expire
+			x.access.Unlock()
+			if expiring && (expFlow == nil || expireAt.Before(expTime)) {
+				expID = id
+				expFlow = x
+				expTime = expireAt
+			}
+		} else {
+			active := x.binding.phase != outputStarting
+			createdAt := x.CreatedAt
+			x.access.Unlock()
+			if active && (actFlow == nil || createdAt.Before(actTime)) {
+				actID = id
+				actFlow = x
+				actTime = createdAt
+			}
 		}
 	}
-	if oldestFlow != nil {
-		return oldestID, oldestFlow, true
+	if expFlow != nil {
+		return expID, expFlow, true, true
 	}
-
-	for id, x := range XUDPManager.Map {
-		x.access.Lock()
-		active := x.binding != nil && x.binding.phase != outputStarting
-		createdAt := x.CreatedAt
-		x.access.Unlock()
-		if active && (oldestFlow == nil || createdAt.Before(oldestTime)) {
-			oldestID = id
-			oldestFlow = x
-			oldestTime = createdAt
-		}
+	if actFlow != nil {
+		return actID, actFlow, false, true
 	}
-	if oldestFlow != nil {
-		return oldestID, oldestFlow, true
-	}
-	return [8]byte{}, nil, false
+	return [8]byte{}, nil, false, false
 }
 
 // xudpEvictLocked removes the oldest expiring XUDP flow from XUDPManager.Map,
 // falling back to the oldest active (non-starting) flow. Must be called with
 // XUDPManager.Mutex held; caller must expire the returned flow after unlocking.
 func xudpEvictLocked() (*inboundFlow, bool) {
-	id, flow, ok := xudpSelectEvictLocked()
+	id, flow, isExpiring, ok := xudpSelectEvictLocked()
 	if !ok {
 		return nil, false
 	}
 	delete(XUDPManager.Map, id)
-	if flow.binding == nil {
+	if isExpiring {
 		errors.LogDebug(context.Background(), "XUDP evict expiring ", id)
 	} else {
 		errors.LogDebug(context.Background(), "XUDP evict active ", id)

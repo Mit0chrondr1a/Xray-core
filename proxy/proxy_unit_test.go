@@ -17,6 +17,7 @@ import (
 	"reflect"
 	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -1117,4 +1118,231 @@ func TestVisionReaderPaddingOnlySplitHeaderAndNilInputs(t *testing.T) {
 			t.Fatalf("payload = %q, want %q", string(got), "ok")
 		}
 	})
+}
+
+func TestVisionReaderSplitInitialHeader(t *testing.T) {
+	userID := []byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}
+	seed := []uint32{0, 0, 0, 1}
+
+	for _, splitAt := range []int32{5, 18} {
+		t.Run("split_uuid_and_header", func(t *testing.T) {
+			left, right := mustTCPPair(t)
+			defer left.Close()
+			defer right.Close()
+
+			uuidCopy := append([]byte(nil), userID...)
+			payload := buf.New()
+			payload.WriteString("hello-vision-split")
+			padded := XtlsPadding(payload, CommandPaddingDirect, &uuidCopy, false, context.Background(), seed)
+
+			c1 := buf.New()
+			c1.Write(padded.BytesTo(splitAt))
+			padded.Advance(splitAt)
+
+			ts := NewTrafficState(append([]byte(nil), userID...))
+			vr := NewVisionReader(&multiChunkReader{chunks: []buf.MultiBuffer{{c1}, {padded}}}, ts, false, context.Background(), left, nil, nil, nil)
+
+			mb, err := vr.ReadMultiBuffer()
+			if err != nil {
+				t.Fatalf("ReadMultiBuffer(splitAt=%d) err = %v", splitAt, err)
+			}
+			defer buf.ReleaseMulti(mb)
+			got := make([]byte, mb.Len())
+			mb.Copy(got)
+			if string(got) != "hello-vision-split" {
+				t.Fatalf("got %q, want %q", string(got), "hello-vision-split")
+			}
+			if !ts.Outbound.DownlinkReaderDirectCopy {
+				t.Fatal("expected DownlinkReaderDirectCopy to become true")
+			}
+		})
+	}
+
+	t.Run("non_uuid_short_chunk_passthrough", func(t *testing.T) {
+		ts := NewTrafficState(append([]byte(nil), userID...))
+		c1 := buf.New()
+		c1.WriteString("GET /")
+		vr := NewVisionReader(&singleReadReader{mb: buf.MultiBuffer{c1}}, ts, false, context.Background(), testEOFConn{}, nil, nil, nil)
+
+		mb, err := vr.ReadMultiBuffer()
+		if err != nil {
+			t.Fatalf("ReadMultiBuffer err = %v", err)
+		}
+		defer buf.ReleaseMulti(mb)
+		got := make([]byte, mb.Len())
+		mb.Copy(got)
+		if string(got) != "GET /" {
+			t.Fatalf("got %q, want %q", string(got), "GET /")
+		}
+	})
+
+	t.Run("eof_on_partial_uuid_flushes", func(t *testing.T) {
+		ts := NewTrafficState(append([]byte(nil), userID...))
+		c1 := buf.New()
+		c1.Write(userID[:8])
+		vr := NewVisionReader(&singleReadReader{mb: buf.MultiBuffer{c1}}, ts, false, context.Background(), testEOFConn{}, nil, nil, nil)
+
+		mb, err := vr.ReadMultiBuffer()
+		if err != io.EOF {
+			buf.ReleaseMulti(mb)
+			t.Fatalf("ReadMultiBuffer err = %v, want EOF", err)
+		}
+		defer buf.ReleaseMulti(mb)
+		got := make([]byte, mb.Len())
+		mb.Copy(got)
+		if !bytes.Equal(got, userID[:8]) {
+			t.Fatalf("flushed bytes = %x, want %x", got, userID[:8])
+		}
+	})
+}
+
+func TestIsCompleteRecordMultiChunkZeroAlloc(t *testing.T) {
+	p1 := make([]byte, 100)
+	rec := append([]byte{0x17, 0x03, 0x03, 0x00, 100}, p1...)
+	b1 := buf.New()
+	b1.Write(rec[:3])
+	b2 := buf.New()
+	b2.Write(rec[3:20])
+	b3 := buf.New()
+	b3.Write(rec[20:])
+	mb := buf.MultiBuffer{b1, b2, b3}
+	defer buf.ReleaseMulti(mb)
+
+	if !IsCompleteRecord(mb) {
+		t.Fatal("expected split valid record across chunks to be complete")
+	}
+	if allocs := testing.AllocsPerRun(100, func() {
+		if !IsCompleteRecord(mb) {
+			t.Fatal("unexpected false")
+		}
+	}); allocs != 0 {
+		t.Fatalf("IsCompleteRecord allocs = %.1f, want 0", allocs)
+	}
+}
+
+func TestVisionConcurrentTrafficStateAndTLS13Split(t *testing.T) {
+	left, right := mustTCPPair(t)
+	defer left.Close()
+	defer right.Close()
+
+	userID := []byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}
+	ts := NewTrafficState(append([]byte(nil), userID...))
+
+	serverHelloHead := make([]byte, 90)
+	serverHelloHead[0] = 0x16
+	serverHelloHead[1] = 0x03
+	serverHelloHead[2] = 0x03
+	serverHelloHead[3] = 0x00
+	serverHelloHead[4] = 100 // total 105 bytes (split across 2 reads)
+	serverHelloHead[5] = TlsHandshakeTypeServerHello
+	serverHelloHead[43] = 32
+	serverHelloHead[43+32+1] = 0x13
+	serverHelloHead[43+32+2] = 0x01
+	serverHelloTail := append([]byte{0x00, 0x00, 0x00}, Tls13SupportedVersions...)
+	serverHelloTail = append(serverHelloTail, make([]byte, 15-len(serverHelloTail))...)
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+
+	// Simulate downlink writer feeding split ServerHello -> CCS -> pipelined 16406-byte AppData records.
+	vw := NewVisionWriter(buf.Discard, ts, false, context.Background(), left, nil, nil)
+	go func() {
+		defer wg.Done()
+		b1 := buf.New()
+		b1.Write(serverHelloHead)
+		_ = vw.WriteMultiBuffer(buf.MultiBuffer{b1})
+		b2 := buf.New()
+		b2.Write(serverHelloTail)
+		_ = vw.WriteMultiBuffer(buf.MultiBuffer{b2})
+
+		// Pipelined 16406-byte TLS record + 500 bytes of next record in one write.
+		app1 := make([]byte, 16406)
+		app1Len := 16401
+		app1[0], app1[1], app1[2] = 0x17, 0x03, 0x03
+		app1[3], app1[4] = byte(app1Len>>8), byte(app1Len)
+		appTail := make([]byte, 500)
+		appTail[0], appTail[1], appTail[2] = 0x17, 0x03, 0x03
+		appTail[3], appTail[4] = 0x03, 0x00
+		full := append(app1, appTail...)
+		mb := buf.MergeBytes(nil, full)
+		_ = vw.WriteMultiBuffer(mb)
+	}()
+
+	// Simulate concurrent uplink reader receiving non-TLS payload sharing the same TrafficState.
+	chunks := make([]buf.MultiBuffer, 20)
+	for i := range chunks {
+		c := buf.New()
+		c.WriteString("concurrent-uplink-payload")
+		chunks[i] = buf.MultiBuffer{c}
+	}
+	vr := NewVisionReader(&multiChunkReader{chunks: chunks}, ts, true, context.Background(), left, nil, nil, nil)
+	go func() {
+		defer wg.Done()
+		for {
+			mb, err := vr.ReadMultiBuffer()
+			buf.ReleaseMulti(mb)
+			if err != nil {
+				return
+			}
+		}
+	}()
+
+	wg.Wait()
+	if !ts.EnableXtls {
+		t.Fatal("expected EnableXtls=true even with concurrent uplink reads")
+	}
+	if ts.Inbound.IsPadding {
+		t.Fatal("expected VisionWriter IsPadding to finish immediately after complete 16406-byte TLS 1.3 record")
+	}
+	vw.Interrupt()
+	_ = vw.Close()
+}
+
+func TestVisionReaderDoesNotTrapPostPaddingUUIDPrefix(t *testing.T) {
+	userUUID := make([]byte, 16)
+	for i := range userUUID {
+		userUUID[i] = byte(i + 1)
+	}
+	ts := NewTrafficState(userUUID)
+	ts.Inbound.WithinPaddingBuffers = true
+	ts.NumberOfPacketToFilter = 0
+	ts.uplinkPacketsToFilter = 0
+
+	var hdrBuf bytes.Buffer
+	hdrBuf.Write(userUUID)
+	hdrBuf.WriteByte(CommandPaddingEnd)
+	hdrBuf.Write([]byte{0, 4}) // content len = 4
+	hdrBuf.Write([]byte{0, 0}) // padding len = 0
+	hdrBuf.WriteString("abcd")
+
+	b1 := buf.New()
+	b1.Write(hdrBuf.Bytes())
+	// Post-padding chunk in same MultiBuffer starting with userUUID[0] and len < 21
+	b2 := buf.New()
+	b2.Write([]byte{userUUID[0], 'X', 'Y'})
+	b3 := buf.New()
+	b3.WriteString("Z")
+
+	vr := NewVisionReader(&multiChunkReader{chunks: []buf.MultiBuffer{{b1, b2}, {b3}}}, ts, true, context.Background(), nil, nil, nil, nil)
+
+	var out bytes.Buffer
+	for {
+		mb, err := vr.ReadMultiBuffer()
+		for _, b := range mb {
+			if b != nil {
+				out.Write(b.Bytes())
+				b.Release()
+			}
+		}
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+	}
+	want := "abcd" + string([]byte{userUUID[0], 'X', 'Y', 'Z'})
+	if out.String() != want {
+		t.Fatalf("got %q, want %q", out.String(), want)
+	}
 }

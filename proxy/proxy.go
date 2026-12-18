@@ -15,11 +15,13 @@ import (
 	"reflect"
 	"runtime"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/pires/go-proxyproto"
 	"github.com/xtls/xray-core/app/dispatcher"
+	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
@@ -105,8 +107,10 @@ type GetOutbound interface {
 // TrafficState is used to track uplink and downlink of one connection
 // It is used by XTLS to determine if switch to raw copy mode, It is used by Vision to calculate padding
 type TrafficState struct {
+	mu                     sync.Mutex
 	UserUUID               []byte
 	NumberOfPacketToFilter int
+	uplinkPacketsToFilter  int
 	EnableXtls             bool
 	IsTLS12orAbove         bool
 	IsTLS                  bool
@@ -146,6 +150,7 @@ func NewTrafficState(userUUID []byte) *TrafficState {
 	return &TrafficState{
 		UserUUID:               userUUID,
 		NumberOfPacketToFilter: 8,
+		uplinkPacketsToFilter:  8,
 		EnableXtls:             false,
 		IsTLS12orAbove:         false,
 		IsTLS:                  false,
@@ -188,6 +193,8 @@ type VisionReader struct {
 
 	// internal
 	directReadCounter stats.Counter
+	pendingHdr        [21]byte
+	pendingLen        int
 }
 
 func NewVisionReader(reader buf.Reader, trafficState *TrafficState, isUplink bool, ctx context.Context, conn net.Conn, input *bytes.Reader, rawInput **bytes.Buffer, ob *session.Outbound) *VisionReader {
@@ -204,100 +211,167 @@ func NewVisionReader(reader buf.Reader, trafficState *TrafficState, isUplink boo
 }
 
 func (w *VisionReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
-	buffer, err := w.Reader.ReadMultiBuffer()
-	if buffer.IsEmpty() {
-		return buffer, err
-	}
-
-	var withinPaddingBuffers *bool
-	var remainingCommand *int32
-	var remainingContent *int32
-	var remainingPadding *int32
-	var currentCommand *int
-	var switchToDirectCopy *bool
-	if w.isUplink {
-		withinPaddingBuffers = &w.trafficState.Inbound.WithinPaddingBuffers
-		remainingCommand = &w.trafficState.Inbound.RemainingCommand
-		remainingContent = &w.trafficState.Inbound.RemainingContent
-		remainingPadding = &w.trafficState.Inbound.RemainingPadding
-		currentCommand = &w.trafficState.Inbound.CurrentCommand
-		switchToDirectCopy = &w.trafficState.Inbound.UplinkReaderDirectCopy
-	} else {
-		withinPaddingBuffers = &w.trafficState.Outbound.WithinPaddingBuffers
-		remainingCommand = &w.trafficState.Outbound.RemainingCommand
-		remainingContent = &w.trafficState.Outbound.RemainingContent
-		remainingPadding = &w.trafficState.Outbound.RemainingPadding
-		currentCommand = &w.trafficState.Outbound.CurrentCommand
-		switchToDirectCopy = &w.trafficState.Outbound.DownlinkReaderDirectCopy
-	}
-
-	if *switchToDirectCopy {
-		if w.directReadCounter != nil {
-			w.directReadCounter.Add(int64(buffer.Len()))
-		}
-		return buffer, err
-	}
-
-	if *withinPaddingBuffers || w.trafficState.NumberOfPacketToFilter > 0 {
-		mb2 := make(buf.MultiBuffer, 0, len(buffer))
-		for _, b := range buffer {
-			newbuffer := XtlsUnpadding(b, w.trafficState, w.isUplink, w.ctx)
-			if newbuffer.Len() > 0 {
-				mb2 = append(mb2, newbuffer)
-			} else {
-				newbuffer.Release()
+	for {
+		buffer, err := w.Reader.ReadMultiBuffer()
+		if buffer.IsEmpty() {
+			w.trafficState.mu.Lock()
+			if w.pendingLen > 0 && err != nil {
+				hb := buf.New()
+				hb.Write(w.pendingHdr[:w.pendingLen])
+				w.pendingLen = 0
+				w.trafficState.mu.Unlock()
+				buf.ReleaseMulti(buffer)
+				return buf.MultiBuffer{hb}, err
 			}
+			w.trafficState.mu.Unlock()
+			return buffer, err
 		}
-		buffer = mb2
-		if *remainingCommand > 0 || *remainingContent > 0 || *remainingPadding > 0 || *currentCommand == 0 {
-			*withinPaddingBuffers = true
-		} else if *currentCommand == 1 {
-			*withinPaddingBuffers = false
-		} else if *currentCommand == 2 {
-			*withinPaddingBuffers = false
-			*switchToDirectCopy = true
+
+		w.trafficState.mu.Lock()
+		var withinPaddingBuffers *bool
+		var remainingCommand *int32
+		var remainingContent *int32
+		var remainingPadding *int32
+		var currentCommand *int
+		var switchToDirectCopy *bool
+		if w.isUplink {
+			withinPaddingBuffers = &w.trafficState.Inbound.WithinPaddingBuffers
+			remainingCommand = &w.trafficState.Inbound.RemainingCommand
+			remainingContent = &w.trafficState.Inbound.RemainingContent
+			remainingPadding = &w.trafficState.Inbound.RemainingPadding
+			currentCommand = &w.trafficState.Inbound.CurrentCommand
+			switchToDirectCopy = &w.trafficState.Inbound.UplinkReaderDirectCopy
 		} else {
-			errors.LogDebug(w.ctx, "XtlsRead unknown command ", *currentCommand, buffer.Len())
+			withinPaddingBuffers = &w.trafficState.Outbound.WithinPaddingBuffers
+			remainingCommand = &w.trafficState.Outbound.RemainingCommand
+			remainingContent = &w.trafficState.Outbound.RemainingContent
+			remainingPadding = &w.trafficState.Outbound.RemainingPadding
+			currentCommand = &w.trafficState.Outbound.CurrentCommand
+			switchToDirectCopy = &w.trafficState.Outbound.DownlinkReaderDirectCopy
 		}
-	}
-	if w.trafficState.NumberOfPacketToFilter > 0 {
-		XtlsFilterTls(buffer, w.trafficState, w.ctx)
-	}
 
-	if *switchToDirectCopy {
-		// XTLS Vision processes TLS-like conn's input and rawInput
-		if w.input != nil {
-			if inputBuffer, err := buf.ReadFrom(w.input); err == nil && !inputBuffer.IsEmpty() {
-				buffer, _ = buf.MergeMulti(buffer, inputBuffer)
+		if *switchToDirectCopy {
+			w.trafficState.mu.Unlock()
+			if w.directReadCounter != nil {
+				w.directReadCounter.Add(int64(buffer.Len()))
 			}
-			*w.input = bytes.Reader{} // release memory
-			w.input = nil
+			return buffer, err
 		}
 
-		if w.rawInput != nil {
-			if raw := *w.rawInput; raw != nil {
-				if rawInputBuffer, err := buf.ReadFrom(raw); err == nil && !rawInputBuffer.IsEmpty() {
-					buffer, _ = buf.MergeMulti(buffer, rawInputBuffer)
+		filterEnabled := w.trafficState.NumberOfPacketToFilter > 0
+		if w.isUplink {
+			filterEnabled = w.trafficState.uplinkPacketsToFilter > 0
+		}
+		if *withinPaddingBuffers || filterEnabled {
+			mb2 := make(buf.MultiBuffer, 0, len(buffer))
+			for idx, b := range buffer {
+				if b == nil {
+					continue
 				}
-				// *raw = bytes.Buffer{} // may not be suitable for Go 1.27.3+
+				buffer[idx] = nil
+				if *withinPaddingBuffers && *currentCommand == 0 && *remainingCommand == -1 && *remainingContent == -1 && *remainingPadding == -1 {
+					if w.pendingLen > 0 || (b.Len() < 21 && len(w.trafficState.UserUUID) == 16) {
+						need := 21 - w.pendingLen
+						if int(b.Len()) < need {
+							n := copy(w.pendingHdr[w.pendingLen:], b.Bytes())
+							w.pendingLen += n
+							b.Release()
+							cmpLen := min(w.pendingLen, len(w.trafficState.UserUUID))
+							if len(w.trafficState.UserUUID) != 16 || !bytes.Equal(w.trafficState.UserUUID[:cmpLen], w.pendingHdr[:cmpLen]) {
+								hb := buf.New()
+								hb.Write(w.pendingHdr[:w.pendingLen])
+								w.pendingLen = 0
+								mb2 = append(mb2, hb)
+							}
+							continue
+						}
+						copy(w.pendingHdr[w.pendingLen:], b.BytesTo(int32(need)))
+						b.Advance(int32(need))
+						w.pendingLen = 0
+						hb := buf.New()
+						hb.Write(w.pendingHdr[:21])
+						hdrOut := XtlsUnpadding(hb, w.trafficState, w.isUplink, w.ctx)
+						if hdrOut.Len() > 0 {
+							mb2 = append(mb2, hdrOut)
+						} else {
+							hdrOut.Release()
+						}
+						if b.IsEmpty() {
+							b.Release()
+							continue
+						}
+					}
+				}
+				newbuffer := XtlsUnpadding(b, w.trafficState, w.isUplink, w.ctx)
+				if newbuffer.Len() > 0 {
+					mb2 = append(mb2, newbuffer)
+				} else {
+					newbuffer.Release()
+				}
 			}
-			w.rawInput = nil
+			if w.pendingLen > 0 && err != nil {
+				hb := buf.New()
+				hb.Write(w.pendingHdr[:w.pendingLen])
+				w.pendingLen = 0
+				mb2 = append(mb2, hb)
+			}
+			if w.pendingLen > 0 && len(mb2) == 0 && err == nil {
+				w.trafficState.mu.Unlock()
+				continue
+			}
+			buffer = mb2
+			if *remainingCommand > 0 || *remainingContent > 0 || *remainingPadding > 0 || *currentCommand == 0 {
+				*withinPaddingBuffers = true
+			} else if *currentCommand == 1 {
+				*withinPaddingBuffers = false
+			} else if *currentCommand == 2 {
+				*withinPaddingBuffers = false
+				*switchToDirectCopy = true
+			} else {
+				errors.LogDebug(w.ctx, "XtlsRead unknown command ", *currentCommand, buffer.Len())
+			}
 		}
+		if (!w.isUplink && w.trafficState.NumberOfPacketToFilter > 0) || (w.isUplink && w.trafficState.uplinkPacketsToFilter > 0) {
+			xtlsFilterTls(buffer, w.trafficState, w.ctx, !w.isUplink)
+		}
+		directSwitch := *switchToDirectCopy
+		w.trafficState.mu.Unlock()
 
-		if inbound := session.InboundFromContext(w.ctx); inbound != nil && inbound.Conn != nil {
-			// if w.isUplink && inbound.CanSpliceCopy == 2 { // TODO: enable uplink splice
-			// 	inbound.CanSpliceCopy = 1
-			// }
-			if !w.isUplink && w.ob != nil && w.ob.CanSpliceCopy == 2 { // ob need to be passed in due to context can have more than one ob
-				w.ob.CanSpliceCopy = 1
+		if directSwitch {
+			// XTLS Vision processes TLS-like conn's input and rawInput
+			if w.input != nil {
+				if inputBuffer, err := buf.ReadFrom(w.input); err == nil && !inputBuffer.IsEmpty() {
+					buffer, _ = buf.MergeMulti(buffer, inputBuffer)
+				}
+				*w.input = bytes.Reader{} // release memory
+				w.input = nil
 			}
+
+			if w.rawInput != nil {
+				if raw := *w.rawInput; raw != nil {
+					if rawInputBuffer, err := buf.ReadFrom(raw); err == nil && !rawInputBuffer.IsEmpty() {
+						buffer, _ = buf.MergeMulti(buffer, rawInputBuffer)
+					}
+					// *raw = bytes.Buffer{} // may not be suitable for Go 1.27.3+
+				}
+				w.rawInput = nil
+			}
+
+			if inbound := session.InboundFromContext(w.ctx); inbound != nil && inbound.Conn != nil {
+				// if w.isUplink && session.LoadCanSpliceCopy(&inbound.CanSpliceCopy) == 2 { // TODO: enable uplink splice
+				// 	session.StoreCanSpliceCopy(&inbound.CanSpliceCopy, 1)
+				// }
+				if !w.isUplink && w.ob != nil && session.LoadCanSpliceCopy(&w.ob.CanSpliceCopy) == 2 { // ob need to be passed in due to context can have more than one ob
+					session.StoreCanSpliceCopy(&w.ob.CanSpliceCopy, 1)
+				}
+			}
+			SuppressOuterCloseNotify(w.conn)
+			readerConn, readCounter, _ := UnwrapRawConn(w.conn)
+			w.directReadCounter = readCounter
+			w.Reader = buf.NewReader(readerConn)
 		}
-		SuppressOuterCloseNotify(w.conn)
-		readerConn, readCounter, _ := UnwrapRawConn(w.conn)
-		w.directReadCounter = readCounter
-		w.Reader = buf.NewReader(readerConn)
+		return buffer, err
 	}
-	return buffer, err
 }
 
 // VisionWriter is used to write xtls vision protocol
@@ -311,10 +385,115 @@ type VisionWriter struct {
 	ob           *session.Outbound
 
 	// internal
+	writerMu           sync.Mutex
 	writeOnceUserUUID  []byte
 	directWriteCounter stats.Counter
+	tlsRec             tlsRecordTracker
 
 	testseed []uint32
+}
+
+type tlsRecordTracker struct {
+	headerIdx uint8
+	curType   byte
+	rem       int
+	broken    bool
+}
+
+func (t *tlsRecordTracker) feedAndFindAppEnd(mb buf.MultiBuffer) (int32, bool) {
+	if t.broken {
+		return 0, false
+	}
+	var offset int32
+	var lastAppEnd int32
+	for _, chunk := range mb {
+		if chunk == nil {
+			continue
+		}
+		data := chunk.Bytes()
+		i := 0
+		for i < len(data) {
+			switch t.headerIdx {
+			case 0:
+				recType := data[i]
+				if recType != 0x14 && recType != 0x15 && recType != 0x16 && recType != 0x17 {
+					t.broken = true
+					return lastAppEnd, lastAppEnd > 0
+				}
+				t.curType = recType
+				t.headerIdx = 1
+				i++
+			case 1:
+				if data[i] != 0x03 {
+					t.broken = true
+					return lastAppEnd, lastAppEnd > 0
+				}
+				t.headerIdx = 2
+				i++
+			case 2:
+				if (t.curType == 0x17 && data[i] != 0x03) || data[i] > 0x04 {
+					t.broken = true
+					return lastAppEnd, lastAppEnd > 0
+				}
+				t.headerIdx = 3
+				i++
+			case 3:
+				t.rem = int(data[i]) << 8
+				t.headerIdx = 4
+				i++
+			case 4:
+				t.rem |= int(data[i])
+				i++
+				if t.rem == 0 {
+					t.broken = true
+					return lastAppEnd, lastAppEnd > 0
+				}
+				t.headerIdx = 5
+			case 5:
+				avail := len(data) - i
+				if avail < t.rem {
+					t.rem -= avail
+					i = len(data)
+				} else {
+					i += t.rem
+					t.rem = 0
+					t.headerIdx = 0
+					if t.curType == 0x17 {
+						lastAppEnd = offset + int32(i)
+					}
+				}
+			}
+		}
+		offset += int32(len(data))
+	}
+	return lastAppEnd, lastAppEnd > 0
+}
+
+func splitMultiBufferAt(mb buf.MultiBuffer, offset int32) (prefix, suffix buf.MultiBuffer) {
+	rem := offset
+	for i, b := range mb {
+		mb[i] = nil
+		if b == nil {
+			continue
+		}
+		n := b.Len()
+		if rem <= 0 {
+			suffix = append(suffix, b)
+			continue
+		}
+		if n <= rem {
+			prefix = append(prefix, b)
+			rem -= n
+			continue
+		}
+		tail := buf.New()
+		tail.Write(b.BytesFrom(rem))
+		b.Resize(0, rem)
+		prefix = append(prefix, b)
+		suffix = append(suffix, tail)
+		rem = 0
+	}
+	return prefix, suffix
 }
 
 func NewVisionWriter(writer buf.Writer, trafficState *TrafficState, isUplink bool, ctx context.Context, conn net.Conn, ob *session.Outbound, testseed []uint32) *VisionWriter {
@@ -335,10 +514,43 @@ func NewVisionWriter(writer buf.Writer, trafficState *TrafficState, isUplink boo
 	}
 }
 
+func (w *VisionWriter) Close() error {
+	w.writerMu.Lock()
+	wr := w.Writer
+	w.writerMu.Unlock()
+	return common.Close(wr)
+}
+
+func (w *VisionWriter) Interrupt() {
+	w.writerMu.Lock()
+	wr := w.Writer
+	w.writerMu.Unlock()
+	common.Interrupt(wr)
+}
+
+func (w *VisionWriter) switchToRawWriter() *session.Inbound {
+	var spliceReadyInbound *session.Inbound
+	if inbound := session.InboundFromContext(w.ctx); inbound != nil {
+		if !w.isUplink && session.LoadCanSpliceCopy(&inbound.CanSpliceCopy) == 2 {
+			spliceReadyInbound = inbound
+		}
+	}
+	SuppressOuterCloseNotify(w.conn)
+	rawConn, _, writerCounter := UnwrapRawConn(w.conn)
+	newWriter := buf.NewWriter(rawConn)
+	w.writerMu.Lock()
+	w.Writer = newWriter
+	w.writerMu.Unlock()
+	w.directWriteCounter = writerCounter
+	return spliceReadyInbound
+}
+
 func (w *VisionWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
+	var spliceReadyInbound *session.Inbound
+
+	w.trafficState.mu.Lock()
 	var isPadding *bool
 	var switchToDirectCopy *bool
-	var spliceReadyInbound *session.Inbound
 	if w.isUplink {
 		isPadding = &w.trafficState.Outbound.IsPadding
 		switchToDirectCopy = &w.trafficState.Outbound.UplinkWriterDirectCopy
@@ -346,46 +558,62 @@ func (w *VisionWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 		isPadding = &w.trafficState.Inbound.IsPadding
 		switchToDirectCopy = &w.trafficState.Inbound.DownlinkWriterDirectCopy
 	}
-
-	if *switchToDirectCopy {
-		if inbound := session.InboundFromContext(w.ctx); inbound != nil {
-			if !w.isUplink && inbound.CanSpliceCopy == 2 {
-				spliceReadyInbound = inbound
-			}
-			// if w.isUplink && w.ob != nil && w.ob.CanSpliceCopy == 2 { // TODO: enable uplink splice
-			// 	w.ob.CanSpliceCopy = 1
-			// }
-		}
-		SuppressOuterCloseNotify(w.conn)
-		rawConn, _, writerCounter := UnwrapRawConn(w.conn)
-		w.Writer = buf.NewWriter(rawConn)
-		w.directWriteCounter = writerCounter
+	doSwitch := *switchToDirectCopy
+	if doSwitch {
 		*switchToDirectCopy = false
+	}
+	w.trafficState.mu.Unlock()
+
+	if doSwitch {
+		spliceReadyInbound = w.switchToRawWriter()
 	}
 	if !mb.IsEmpty() && w.directWriteCounter != nil {
 		w.directWriteCounter.Add(int64(mb.Len()))
 	}
 
-	if w.trafficState.NumberOfPacketToFilter > 0 {
-		XtlsFilterTls(mb, w.trafficState, w.ctx)
+	var directSuffix buf.MultiBuffer
+	switchAfterPrefix := false
+
+	w.trafficState.mu.Lock()
+	if (!w.isUplink && w.trafficState.NumberOfPacketToFilter > 0) || (w.isUplink && w.trafficState.uplinkPacketsToFilter > 0) {
+		xtlsFilterTls(mb, w.trafficState, w.ctx, !w.isUplink)
 	}
 
 	if *isPadding {
+		enableXtls := w.trafficState.EnableXtls
+		isTLS := w.trafficState.IsTLS
+		isTLS12orAbove := w.trafficState.IsTLS12orAbove
+		numToFilter := w.trafficState.NumberOfPacketToFilter
+		if w.isUplink {
+			numToFilter = min(numToFilter, w.trafficState.uplinkPacketsToFilter)
+		}
+
 		if len(mb) == 1 && mb[0] == nil {
 			mb[0] = XtlsPadding(nil, CommandPaddingContinue, &w.writeOnceUserUUID, true, w.ctx, w.testseed) // we do a long padding to hide vless header
 		} else {
-			isComplete := IsCompleteRecord(mb)
+			var splitEnd int32
+			hasCompleteApp := false
+			if isTLS {
+				splitEnd, hasCompleteApp = w.tlsRec.feedAndFindAppEnd(mb)
+			}
+			totalLen := mb.Len()
+			if hasCompleteApp && splitEnd < totalLen {
+				mb, directSuffix = splitMultiBufferAt(mb, splitEnd)
+				if enableXtls {
+					switchAfterPrefix = true
+				}
+			}
 			mb = ReshapeMultiBuffer(w.ctx, mb)
-			longPadding := w.trafficState.IsTLS
+			longPadding := isTLS
 			for i, b := range mb {
-				if w.trafficState.IsTLS && b.Len() >= 6 && bytes.Equal(TlsApplicationDataStart, b.BytesTo(3)) && isComplete {
-					if w.trafficState.EnableXtls {
+				if hasCompleteApp {
+					if enableXtls && !switchAfterPrefix {
 						*switchToDirectCopy = true
 					}
-					var command byte = CommandPaddingContinue
+					command := CommandPaddingContinue
 					if i == len(mb)-1 {
 						command = CommandPaddingEnd
-						if w.trafficState.EnableXtls {
+						if enableXtls {
 							command = CommandPaddingDirect
 						}
 					}
@@ -393,15 +621,15 @@ func (w *VisionWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 					*isPadding = false // padding going to end
 					longPadding = false
 					continue
-				} else if !w.trafficState.IsTLS12orAbove && w.trafficState.NumberOfPacketToFilter <= 1 { // For compatibility with earlier vision receiver, we finish padding 1 packet early
+				} else if !isTLS12orAbove && numToFilter <= 1 { // For compatibility with earlier vision receiver, we finish padding 1 packet early
 					*isPadding = false
 					mb[i] = XtlsPadding(b, CommandPaddingEnd, &w.writeOnceUserUUID, longPadding, w.ctx, w.testseed)
 					break
 				}
-				var command byte = CommandPaddingContinue
+				command := CommandPaddingContinue
 				if i == len(mb)-1 && !*isPadding {
 					command = CommandPaddingEnd
-					if w.trafficState.EnableXtls {
+					if enableXtls {
 						command = CommandPaddingDirect
 					}
 				}
@@ -409,69 +637,89 @@ func (w *VisionWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 			}
 		}
 	}
-	if err := w.Writer.WriteMultiBuffer(mb); err != nil {
+	w.trafficState.mu.Unlock()
+
+	w.writerMu.Lock()
+	wr := w.Writer
+	w.writerMu.Unlock()
+	if err := wr.WriteMultiBuffer(mb); err != nil {
+		buf.ReleaseMulti(directSuffix)
 		return err
 	}
-	if spliceReadyInbound != nil && spliceReadyInbound.CanSpliceCopy == 2 {
+	if switchAfterPrefix {
+		if sr := w.switchToRawWriter(); sr != nil {
+			spliceReadyInbound = sr
+		}
+	}
+	if !directSuffix.IsEmpty() {
+		if w.directWriteCounter != nil {
+			w.directWriteCounter.Add(int64(directSuffix.Len()))
+		}
+		w.writerMu.Lock()
+		wr = w.Writer
+		w.writerMu.Unlock()
+		if err := wr.WriteMultiBuffer(directSuffix); err != nil {
+			return err
+		}
+	}
+	if spliceReadyInbound != nil && session.LoadCanSpliceCopy(&spliceReadyInbound.CanSpliceCopy) == 2 {
 		// Enable splice only after this write has completed to avoid racing
 		// concurrent direct writes to the same TCP connection.
-		spliceReadyInbound.CanSpliceCopy = 1
+		session.StoreCanSpliceCopy(&spliceReadyInbound.CanSpliceCopy, 1)
 	}
 	return nil
 }
 
 // IsCompleteRecord Is complete tls data record
 func IsCompleteRecord(buffer buf.MultiBuffer) bool {
-	b := make([]byte, buffer.Len())
-	if buffer.Copy(b) != int(buffer.Len()) {
-		panic("impossible bytes allocation")
-	}
-	var headerLen int = 5
-	var recordLen int
+	headerLen := 5
+	recordLen := 0
 
-	totalLen := len(b)
-	i := 0
-	for i < totalLen {
-		// record header: 0x17 0x3 0x3 + 2 bytes length
-		if headerLen > 0 {
-			data := b[i]
-			i++
-			switch headerLen {
-			case 5:
-				if data != 0x17 {
-					return false
+	for _, chunk := range buffer {
+		if chunk == nil {
+			continue
+		}
+		data := chunk.Bytes()
+		i := 0
+		for i < len(data) {
+			// record header: 0x17 0x3 0x3 + 2 bytes length
+			if headerLen > 0 {
+				b := data[i]
+				i++
+				switch headerLen {
+				case 5:
+					if b != 0x17 {
+						return false
+					}
+				case 4:
+					if b != 0x03 {
+						return false
+					}
+				case 3:
+					if b != 0x03 {
+						return false
+					}
+				case 2:
+					recordLen = int(b) << 8
+				case 1:
+					recordLen |= int(b)
 				}
-			case 4:
-				if data != 0x03 {
-					return false
+				headerLen--
+			} else if recordLen > 0 {
+				remaining := len(data) - i
+				if remaining < recordLen {
+					recordLen -= remaining
+					break
 				}
-			case 3:
-				if data != 0x03 {
-					return false
-				}
-			case 2:
-				recordLen = int(data) << 8
-			case 1:
-				recordLen = recordLen | int(data)
-			}
-			headerLen--
-		} else if recordLen > 0 {
-			remaining := totalLen - i
-			if remaining < recordLen {
-				return false
-			} else {
 				i += recordLen
 				recordLen = 0
 				headerLen = 5
+			} else {
+				return false
 			}
-		} else {
-			return false
 		}
 	}
-	if headerLen == 5 && recordLen == 0 {
-		return true
-	}
-	return false
+	return headerLen == 5 && recordLen == 0
 }
 
 // ReshapeMultiBuffer prepare multi buffer for padding structure (max 21 bytes)
@@ -633,12 +881,20 @@ func XtlsUnpadding(b *buf.Buffer, s *TrafficState, isUplink bool, ctx context.Co
 
 // XtlsFilterTls filter and recognize tls 1.3 and other info
 func XtlsFilterTls(buffer buf.MultiBuffer, trafficState *TrafficState, ctx context.Context) {
+	xtlsFilterTls(buffer, trafficState, ctx, true)
+}
+
+func xtlsFilterTls(buffer buf.MultiBuffer, trafficState *TrafficState, ctx context.Context, allowServerHello bool) {
+	packetBudget := &trafficState.NumberOfPacketToFilter
+	if !allowServerHello {
+		packetBudget = &trafficState.uplinkPacketsToFilter
+	}
 	for _, b := range buffer {
 		if b == nil {
 			continue
 		}
-		trafficState.NumberOfPacketToFilter--
-		if b.Len() >= 6 {
+		*packetBudget--
+		if allowServerHello && b.Len() >= 6 {
 			startsBytes := b.BytesTo(6)
 			if bytes.Equal(TlsServerHandShakeStart, startsBytes[:3]) && startsBytes[5] == TlsHandshakeTypeServerHello {
 				trafficState.RemainingServerHello = (int32(startsBytes[3])<<8 | int32(startsBytes[4])) + 5
@@ -659,8 +915,14 @@ func XtlsFilterTls(buffer buf.MultiBuffer, trafficState *TrafficState, ctx conte
 				trafficState.IsTLS = true
 				errors.LogDebug(ctx, "XtlsFilterTls found tls client hello! ", buffer.Len())
 			}
+		} else if b.Len() >= 6 {
+			startsBytes := b.BytesTo(6)
+			if bytes.Equal(TlsClientHandShakeStart, startsBytes[:2]) && startsBytes[5] == TlsHandshakeTypeClientHello {
+				trafficState.IsTLS = true
+				errors.LogDebug(ctx, "XtlsFilterTls found tls client hello! ", buffer.Len())
+			}
 		}
-		if trafficState.RemainingServerHello > 0 {
+		if allowServerHello && trafficState.RemainingServerHello > 0 {
 			end := trafficState.RemainingServerHello
 			if end > b.Len() {
 				end = b.Len()
@@ -683,7 +945,7 @@ func XtlsFilterTls(buffer buf.MultiBuffer, trafficState *TrafficState, ctx conte
 			}
 			errors.LogDebug(ctx, "XtlsFilterTls inconclusive server hello ", b.Len(), " ", trafficState.RemainingServerHello)
 		}
-		if trafficState.NumberOfPacketToFilter <= 0 {
+		if *packetBudget <= 0 {
 			errors.LogDebug(ctx, "XtlsFilterTls stop filtering", buffer.Len())
 		}
 	}
@@ -827,7 +1089,7 @@ func CopyRawConnIfExist(ctx context.Context, readerConn net.Conn, writerConn net
 		return readV(ctx, reader, writer, timer, readCounter)
 	}
 	inbound := session.InboundFromContext(ctx)
-	if inbound == nil || inbound.CanSpliceCopy == 3 {
+	if inbound == nil || session.LoadCanSpliceCopy(&inbound.CanSpliceCopy) == 3 {
 		return readV(ctx, reader, writer, timer, readCounter)
 	}
 	outbounds := session.OutboundsFromContext(ctx)
@@ -835,7 +1097,7 @@ func CopyRawConnIfExist(ctx context.Context, readerConn net.Conn, writerConn net
 		return readV(ctx, reader, writer, timer, readCounter)
 	}
 	for _, ob := range outbounds {
-		if ob.CanSpliceCopy == 3 {
+		if session.LoadCanSpliceCopy(&ob.CanSpliceCopy) == 3 {
 			return readV(ctx, reader, writer, timer, readCounter)
 		}
 	}
@@ -843,9 +1105,9 @@ func CopyRawConnIfExist(ctx context.Context, readerConn net.Conn, writerConn net
 	for {
 		inbound := session.InboundFromContext(ctx)
 		outbounds := session.OutboundsFromContext(ctx)
-		splice := inbound.CanSpliceCopy == 1
+		splice := session.LoadCanSpliceCopy(&inbound.CanSpliceCopy) == 1
 		for _, ob := range outbounds {
-			if ob.CanSpliceCopy != 1 {
+			if session.LoadCanSpliceCopy(&ob.CanSpliceCopy) != 1 {
 				splice = false
 			}
 		}

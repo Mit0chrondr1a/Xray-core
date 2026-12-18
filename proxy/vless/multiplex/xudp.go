@@ -269,7 +269,7 @@ func (w *ServerWorker) bindXUDP(ctx context.Context, meta *FrameMetadata, reader
 		if fresh {
 			if len(XUDPManager.Map) >= maxXUDPSessions {
 				var ok bool
-				evictID, evicted, ok = xudpSelectEvictLocked()
+				evictID, evicted, _, ok = xudpSelectEvictLocked()
 				if !ok {
 					XUDPManager.Unlock()
 					buf.ReleaseMulti(data)

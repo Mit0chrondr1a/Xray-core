@@ -161,3 +161,70 @@ func TestGetReverseRespondsSoonAfterOutboundAppears(t *testing.T) {
 		t.Fatalf("GetReverse waited until timeout budget: %v", elapsed)
 	}
 }
+
+func TestReverseLifecycleConcurrencyEmaillessAndProtection(t *testing.T) {
+	manager := &stubOutboundManager{}
+	_ = manager.AddHandler(context.Background(), &stubOutboundHandler{tag: "direct"})
+
+	id := protocol.NewID(uuid.New())
+	account := &vless.MemoryAccount{
+		ID:      id,
+		Reverse: &vless.Reverse{Tag: "reverse-emailless"},
+	}
+	validator := new(vless.MemoryValidator)
+	if err := validator.Add(&protocol.MemoryUser{Account: account}); err != nil {
+		t.Fatalf("validator.Add() failed: %v", err)
+	}
+	h := &Handler{
+		validator:              validator,
+		outboundHandlerManager: manager,
+		ctx:                    context.Background(),
+	}
+
+	var wg sync.WaitGroup
+	results := make([]outbound.Handler, 8)
+	errs := make([]error, 8)
+	start := make(chan struct{})
+	for i := range 8 {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			results[idx], errs[idx] = h.GetReverse(account)
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	for i, err := range errs {
+		if err != nil {
+			t.Fatalf("concurrent GetReverse[%d] error = %v", i, err)
+		}
+		if results[i] != results[0] {
+			t.Fatalf("concurrent GetReverse[%d] returned distinct handler", i)
+		}
+	}
+
+	// RemoveReverse with tag matching non-PublicEndpoint outbound must not delete "direct".
+	directUser := &protocol.MemoryUser{
+		Account: &vless.MemoryAccount{ID: id, Reverse: &vless.Reverse{Tag: "direct"}},
+	}
+	h.RemoveReverse(directUser)
+	if manager.GetHandler("direct") == nil {
+		t.Fatal("RemoveReverse deleted non-PublicEndpoint outbound 'direct'")
+	}
+
+	// Close() must clean up email-less reverse endpoints and block future GetReverse.
+	if err := h.Close(); err != nil {
+		t.Fatalf("Close() error = %v", err)
+	}
+	if manager.GetHandler("reverse-emailless") != nil {
+		t.Fatal("Close() leaked email-less reverse PublicEndpoint")
+	}
+	if _, err := h.GetReverse(account); err == nil {
+		t.Fatal("GetReverse after Close() should fail")
+	}
+	if manager.GetHandler("reverse-emailless") != nil {
+		t.Fatal("GetReverse after Close() registered orphan handler")
+	}
+}

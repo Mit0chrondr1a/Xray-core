@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"crypto/aes"
 	"crypto/cipher"
-	"crypto/subtle"
 	"io"
 	"net"
 	"strconv"
@@ -13,6 +12,7 @@ import (
 	"time"
 
 	"github.com/xtls/xray-core/common"
+	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/crypto"
 	"github.com/xtls/xray-core/common/errors"
 	"golang.org/x/crypto/chacha20poly1305"
@@ -24,6 +24,22 @@ var OutBytesPool = sync.Pool{
 		return make([]byte, 5+8192+16)
 	},
 }
+
+var outBytesPtrPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 5+8192+16)
+		return &b
+	},
+}
+
+var gatherBytesPtrPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 8192)
+		return &b
+	},
+}
+
+var _ buf.Writer = (*CommonConn)(nil)
 
 type CommonConn struct {
 	net.Conn
@@ -45,37 +61,123 @@ func NewCommonConn(conn net.Conn, useAES bool) *CommonConn {
 	}
 }
 
+func (c *CommonConn) CloseWrite() error {
+	if cw, ok := c.Conn.(interface{ CloseWrite() error }); ok {
+		return cw.CloseWrite()
+	}
+	return nil
+}
+
+func (c *CommonConn) sealAndWriteChunk(chunk []byte, outBytes []byte) error {
+	headerAndData := outBytes[:5+len(chunk)+16]
+	EncodeHeader(headerAndData, len(chunk)+16)
+	max := c.AEAD.Nonce == maxNonceArr
+	c.AEAD.Seal(headerAndData[:5], nil, chunk, headerAndData[:5])
+	if max {
+		c.AEAD = NewAEAD(headerAndData, c.UnitedKey, c.UseAES)
+	}
+	if c.PreWrite != nil {
+		headerAndData = append(c.PreWrite, headerAndData...)
+		c.PreWrite = nil
+	}
+	_, err := c.Conn.Write(headerAndData)
+	return err
+}
+
 func (c *CommonConn) Write(b []byte) (int, error) {
 	if len(b) == 0 {
 		return 0, nil
 	}
-	outBytes := OutBytesPool.Get().([]byte)
-	defer OutBytesPool.Put(outBytes)
+	ptr := outBytesPtrPool.Get().(*[]byte)
+	defer outBytesPtrPool.Put(ptr)
+	outBytes := *ptr
 	for n := 0; n < len(b); {
 		chunk := b[n:]
 		if len(chunk) > 8192 {
 			chunk = chunk[:8192] // for avoiding another copy() in peer's Read()
 		}
 		n += len(chunk)
-		headerAndData := outBytes[:5+len(chunk)+16]
-		EncodeHeader(headerAndData, len(chunk)+16)
-		max := false
-		if subtle.ConstantTimeCompare(c.AEAD.Nonce[:], MaxNonce) == 1 {
-			max = true
-		}
-		c.AEAD.Seal(headerAndData[:5], nil, chunk, headerAndData[:5])
-		if max {
-			c.AEAD = NewAEAD(headerAndData, c.UnitedKey, c.UseAES)
-		}
-		if c.PreWrite != nil {
-			headerAndData = append(c.PreWrite, headerAndData...)
-			c.PreWrite = nil
-		}
-		if _, err := c.Conn.Write(headerAndData); err != nil {
+		if err := c.sealAndWriteChunk(chunk, outBytes); err != nil {
 			return 0, err
 		}
 	}
 	return len(b), nil
+}
+
+func (c *CommonConn) WriteMultiBuffer(mb buf.MultiBuffer) error {
+	defer buf.ReleaseMulti(mb)
+	if mb.IsEmpty() {
+		return nil
+	}
+	ptr := outBytesPtrPool.Get().(*[]byte)
+	defer outBytesPtrPool.Put(ptr)
+	outBytes := *ptr
+
+	var gatherPtr *[]byte
+	var gather []byte
+
+	i := 0
+	for i < len(mb) {
+		b := mb[i]
+		if b == nil || b.IsEmpty() {
+			i++
+			continue
+		}
+		if b.Len() >= 8192 {
+			data := b.Bytes()
+			for n := 0; n < len(data); {
+				chunk := data[n:]
+				if len(chunk) > 8192 {
+					chunk = chunk[:8192]
+				}
+				n += len(chunk)
+				if err := c.sealAndWriteChunk(chunk, outBytes); err != nil {
+					return err
+				}
+			}
+			b.Release()
+			mb[i] = nil
+			i++
+			continue
+		}
+		if i+1 >= len(mb) || mb[i+1] == nil || mb[i+1].IsEmpty() {
+			if err := c.sealAndWriteChunk(b.Bytes(), outBytes); err != nil {
+				return err
+			}
+			b.Release()
+			mb[i] = nil
+			i++
+			continue
+		}
+		if gatherPtr == nil {
+			gatherPtr = gatherBytesPtrPool.Get().(*[]byte)
+			defer gatherBytesPtrPool.Put(gatherPtr)
+			gather = *gatherPtr
+		}
+		filled := 0
+		for i < len(mb) && filled < 8192 {
+			cur := mb[i]
+			if cur == nil || cur.IsEmpty() {
+				i++
+				continue
+			}
+			n := copy(gather[filled:], cur.Bytes())
+			filled += n
+			if int32(n) == cur.Len() {
+				cur.Release()
+				mb[i] = nil
+				i++
+			} else {
+				cur.Advance(int32(n))
+			}
+		}
+		if filled > 0 {
+			if err := c.sealAndWriteChunk(gather[:filled], outBytes); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func (c *CommonConn) Read(b []byte) (int, error) {
@@ -133,7 +235,7 @@ func (c *CommonConn) Read(b []byte) (int, error) {
 		dst = b[:len(dst)] // avoids another copy()
 	}
 	var newAEAD *AEAD
-	if subtle.ConstantTimeCompare(c.PeerAEAD.Nonce[:], MaxNonce) == 1 {
+	if c.PeerAEAD.Nonce == maxNonceArr {
 		newAEAD = NewAEAD(append(peerHeader[:], peerData...), c.UnitedKey, c.UseAES)
 	}
 	_, err = c.PeerAEAD.Open(dst[:0], nil, peerData, peerHeader[:])
@@ -193,6 +295,8 @@ func IncreaseNonce(nonce []byte) []byte {
 }
 
 var MaxNonce = bytes.Repeat([]byte{255}, 12)
+
+var maxNonceArr = [12]byte{255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255}
 
 func EncodeLength(l int) []byte {
 	return []byte{byte(l >> 8), byte(l)}

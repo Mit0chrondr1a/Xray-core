@@ -16,9 +16,15 @@ import (
 	"lukechampine.com/blake3"
 )
 
+const (
+	maxServerSessions = 65536
+	maxSessionNfsKeys = 4096
+)
+
 type ServerSession struct {
 	PfsKey  []byte
-	NfsKeys sync.Map
+	nfsMu   sync.Mutex
+	nfsKeys map[[32]byte]struct{}
 }
 
 type ServerInstance struct {
@@ -34,6 +40,7 @@ type ServerInstance struct {
 
 	RWLock   sync.RWMutex
 	Closed   bool
+	stopCh   chan struct{}
 	Lasts    map[int64][][16]byte
 	Sessions map[[16]byte]*ServerSession
 }
@@ -46,10 +53,48 @@ func (i *ServerInstance) storeSession(ticket [16]byte, pfsKey []byte, nowUnix in
 	}
 
 	i.RWLock.Lock()
+	if i.Closed {
+		i.RWLock.Unlock()
+		clear(pfsKey)
+		return false
+	}
+	if len(i.Sessions) >= maxServerSessions {
+		i.evictExpiredSessionsLocked(nowUnix / 60)
+	}
+	for len(i.Sessions) >= maxServerSessions {
+		var oldestMinute int64
+		hasMinute := false
+		for m := range i.Lasts {
+			if !hasMinute || m < oldestMinute {
+				oldestMinute = m
+				hasMinute = true
+			}
+		}
+		if !hasMinute {
+			break
+		}
+		tickets := i.Lasts[oldestMinute]
+		for len(tickets) > 0 && len(i.Sessions) >= maxServerSessions {
+			evict := tickets[0]
+			tickets = tickets[1:]
+			if s := i.Sessions[evict]; s != nil {
+				clear(s.PfsKey)
+				delete(i.Sessions, evict)
+			}
+		}
+		if len(tickets) == 0 {
+			delete(i.Lasts, oldestMinute)
+		} else {
+			i.Lasts[oldestMinute] = tickets
+		}
+	}
 	// Keep retention aligned with the ticket lifetime encoded for clients.
 	expiryMinute := (nowUnix+ticketSeconds)/60 + 2
 	i.Lasts[expiryMinute] = append(i.Lasts[expiryMinute], ticket)
-	i.Sessions[ticket] = &ServerSession{PfsKey: pfsKey} // ownership transferred
+	i.Sessions[ticket] = &ServerSession{
+		PfsKey:  pfsKey,
+		nfsKeys: make(map[[32]byte]struct{}),
+	} // ownership transferred
 	i.RWLock.Unlock()
 	return true
 }
@@ -60,7 +105,10 @@ func (i *ServerInstance) evictExpiredSessionsLocked(nowMinute int64) {
 			continue
 		}
 		for _, ticket := range tickets {
-			delete(i.Sessions, ticket)
+			if s := i.Sessions[ticket]; s != nil {
+				clear(s.PfsKey)
+				delete(i.Sessions, ticket)
+			}
 		}
 		delete(i.Lasts, expiryMinute)
 	}
@@ -104,16 +152,24 @@ func (i *ServerInstance) Init(nfsSKeysBytes [][]byte, xorMode uint32, secondsFro
 	if i.SecondsFrom > 0 || i.SecondsTo > 0 {
 		i.Lasts = make(map[int64][][16]byte)
 		i.Sessions = make(map[[16]byte]*ServerSession)
+		stopCh := make(chan struct{})
+		i.stopCh = stopCh
 		go func() {
+			ticker := time.NewTicker(time.Minute)
+			defer ticker.Stop()
 			for {
-				time.Sleep(time.Minute)
-				i.RWLock.Lock()
-				if i.Closed {
-					i.RWLock.Unlock()
+				select {
+				case <-stopCh:
 					return
+				case <-ticker.C:
+					i.RWLock.Lock()
+					if i.Closed {
+						i.RWLock.Unlock()
+						return
+					}
+					i.evictExpiredSessionsLocked(time.Now().Unix() / 60)
+					i.RWLock.Unlock()
 				}
-				i.evictExpiredSessionsLocked(time.Now().Unix() / 60)
-				i.RWLock.Unlock()
 			}
 		}()
 	}
@@ -123,6 +179,15 @@ func (i *ServerInstance) Init(nfsSKeysBytes [][]byte, xorMode uint32, secondsFro
 func (i *ServerInstance) Close() (err error) {
 	i.RWLock.Lock()
 	i.Closed = true
+	if i.stopCh != nil {
+		close(i.stopCh)
+		i.stopCh = nil
+	}
+	for _, s := range i.Sessions {
+		clear(s.PfsKey)
+	}
+	clear(i.Sessions)
+	clear(i.Lasts)
 	i.RWLock.Unlock()
 	return
 }
@@ -222,8 +287,8 @@ func (i *ServerInstance) Handshake(conn net.Conn, fallback *[]byte) (*CommonConn
 		}
 		i.RWLock.RLock()
 		s := i.Sessions[[16]byte(ticket)]
-		i.RWLock.RUnlock()
 		if s == nil {
+			i.RWLock.RUnlock()
 			noises := make([]byte, crypto.RandBetween(1279, 2279)) // matches 1-RTT's server hello length for "random", though it is not important, just for example
 			var err error
 			for err == nil {
@@ -233,10 +298,29 @@ func (i *ServerInstance) Handshake(conn net.Conn, fallback *[]byte) (*CommonConn
 			conn.Write(noises) // make client do new handshake
 			return nil, errors.New("expired ticket")
 		}
-		if _, loaded := s.NfsKeys.LoadOrStore([32]byte(nfsKey), true); loaded { // prevents bad client also
+		var nfsArr [32]byte
+		copy(nfsArr[:], nfsKey)
+		s.nfsMu.Lock()
+		if s.nfsKeys == nil {
+			s.nfsKeys = make(map[[32]byte]struct{})
+		}
+		if _, loaded := s.nfsKeys[nfsArr]; loaded {
+			s.nfsMu.Unlock()
+			i.RWLock.RUnlock()
 			return nil, errors.New("replay detected")
 		}
-		c.UnitedKey = append(s.PfsKey, nfsKey...) // the same nfsKey links the upload & download (prevents server -> client's another request)
+		if len(s.nfsKeys) >= maxSessionNfsKeys {
+			s.nfsMu.Unlock()
+			i.RWLock.RUnlock()
+			return nil, errors.New("session nfs key limit reached")
+		}
+		s.nfsKeys[nfsArr] = struct{}{}
+		s.nfsMu.Unlock()
+		unitedKey := make([]byte, len(s.PfsKey)+len(nfsKey))
+		copy(unitedKey, s.PfsKey)
+		copy(unitedKey[len(s.PfsKey):], nfsKey)
+		i.RWLock.RUnlock()
+		c.UnitedKey = unitedKey // the same nfsKey links the upload & download (prevents server -> client's another request)
 		c.PreWrite = make([]byte, 16)
 		rand.Read(c.PreWrite) // always trust yourself, not the client (also prevents being parsed as TLS thus causing false interruption for "native" and "xorpub")
 		c.AEAD = NewAEAD(c.PreWrite, c.UnitedKey, c.UseAES)
