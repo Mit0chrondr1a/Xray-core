@@ -5,7 +5,10 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"io"
+	stdnet "net"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -419,5 +422,71 @@ func TestHeaderReaderErrorPathsDoNotLeakOrPanic(t *testing.T) {
 				t.Fatalf("Read() buffer = %v, want nil on error", gotBuf)
 			}
 		})
+	}
+}
+
+func TestAuthenticator_CloseReleasesUnusedWriters(t *testing.T) {
+	auth, err := NewAuthenticator(context.Background(), &Config{
+		Request: &RequestConfig{
+			Uri: []string{"/ok"},
+		},
+		Response: &ResponseConfig{
+			Status: &Status{Code: "200", Reason: "OK"},
+		},
+	})
+	common.Must(err)
+
+	srvConn, cliConn := stdnet.Pipe()
+	defer cliConn.Close()
+
+	wrapped := auth.Server(srvConn)
+	readDone := make(chan string, 1)
+	go func() {
+		raw, _ := io.ReadAll(cliConn)
+		readDone <- string(raw)
+	}()
+
+	common.Must(wrapped.Close())
+	select {
+	case got := <-readDone:
+		if !strings.Contains(got, "400 Bad Request") {
+			t.Fatalf("expected lazy 400 response on early server close, got %q", got)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out reading error response")
+	}
+}
+
+func TestConnConcurrentReadWriteCloseRace(t *testing.T) {
+	auth, err := NewAuthenticator(context.Background(), &Config{
+		Request: &RequestConfig{
+			Uri: []string{"/race"},
+		},
+		Response: &ResponseConfig{
+			Status: &Status{Code: "200", Reason: "OK"},
+		},
+	})
+	common.Must(err)
+
+	for range 20 {
+		srvConn, cliConn := stdnet.Pipe()
+		wrapped := auth.Server(srvConn)
+		var wg sync.WaitGroup
+		wg.Add(3)
+		go func() {
+			defer wg.Done()
+			var b [64]byte
+			_, _ = wrapped.Read(b[:])
+		}()
+		go func() {
+			defer wg.Done()
+			_, _ = wrapped.Write([]byte("hello"))
+		}()
+		go func() {
+			defer wg.Done()
+			_ = wrapped.Close()
+		}()
+		_ = cliConn.Close()
+		wg.Wait()
 	}
 }

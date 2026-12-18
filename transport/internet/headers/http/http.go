@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/xtls/xray-core/common"
@@ -225,9 +226,32 @@ func (w *HeaderWriter) Write(writer io.Writer) error {
 	return err
 }
 
+func (w *HeaderWriter) Release() {
+	if w != nil && w.header != nil {
+		w.header.Release()
+		w.header = nil
+	}
+}
+
+type lazyResponseWriter struct {
+	config *ResponseConfig
+}
+
+func (w lazyResponseWriter) Write(writer io.Writer) error {
+	if w.config == nil {
+		return nil
+	}
+	return formResponseHeader(w.config).Write(writer)
+}
+
 type Conn struct {
 	net.Conn
 
+	readMu              sync.Mutex
+	readClosed          bool
+	writeMu             sync.Mutex
+	writeClosed         bool
+	closeOnce           sync.Once
 	readBuffer          *buf.Buffer
 	oneTimeReader       Reader
 	oneTimeWriter       Writer
@@ -249,14 +273,36 @@ func NewConn(conn net.Conn, reader Reader, writer Writer, errorWriter Writer, er
 }
 
 func (c *Conn) Read(b []byte) (int, error) {
-	if c.oneTimeReader != nil {
-		buffer, err := c.oneTimeReader.Read(c.Conn)
+	c.readMu.Lock()
+	if c.readClosed {
+		c.readMu.Unlock()
+		return 0, net.ErrClosed
+	}
+	otr := c.oneTimeReader
+	c.readMu.Unlock()
+
+	if otr != nil {
+		buffer, err := otr.Read(c.Conn)
 		if err != nil {
+			c.readMu.Lock()
 			c.errReason = err
+			c.readMu.Unlock()
 			return 0, err
 		}
-		c.readBuffer = buffer
+		c.readMu.Lock()
 		c.oneTimeReader = nil
+		if c.readClosed {
+			c.readMu.Unlock()
+			buffer.Release()
+			return 0, net.ErrClosed
+		}
+		c.readBuffer = buffer
+	} else {
+		c.readMu.Lock()
+		if c.readClosed {
+			c.readMu.Unlock()
+			return 0, net.ErrClosed
+		}
 	}
 
 	if !c.readBuffer.IsEmpty() {
@@ -265,17 +311,27 @@ func (c *Conn) Read(b []byte) (int, error) {
 			c.readBuffer.Release()
 			c.readBuffer = nil
 		}
+		c.readMu.Unlock()
 		return nBytes, nil
 	}
+	c.readMu.Unlock()
 
 	return c.Conn.Read(b)
 }
 
 // Write implements io.Writer.
 func (c *Conn) Write(b []byte) (int, error) {
-	if c.oneTimeWriter != nil {
-		err := c.oneTimeWriter.Write(c.Conn)
-		c.oneTimeWriter = nil
+	c.writeMu.Lock()
+	if c.writeClosed {
+		c.writeMu.Unlock()
+		return 0, net.ErrClosed
+	}
+	otw := c.oneTimeWriter
+	c.oneTimeWriter = nil
+	c.writeMu.Unlock()
+
+	if otw != nil {
+		err := otw.Write(c.Conn)
 		if err != nil {
 			return 0, err
 		}
@@ -286,22 +342,58 @@ func (c *Conn) Write(b []byte) (int, error) {
 
 // Close implements net.Conn.Close().
 func (c *Conn) Close() error {
-	if c.oneTimeWriter != nil && c.errorWriter != nil {
-		// Connection is being closed but header wasn't sent. This means the client request
-		// is probably not valid. Sending back a server error header in this case.
-
-		// Write response based on error reason
-		switch c.errReason {
-		case ErrHeaderMisMatch:
-			c.errorMismatchWriter.Write(c.Conn)
-		case ErrHeaderToLong:
-			c.errorTooLongWriter.Write(c.Conn)
-		default:
-			c.errorWriter.Write(c.Conn)
+	var closeErr error
+	c.closeOnce.Do(func() {
+		c.readMu.Lock()
+		c.readClosed = true
+		rb := c.readBuffer
+		c.readBuffer = nil
+		errReason := c.errReason
+		c.readMu.Unlock()
+		if rb != nil {
+			rb.Release()
 		}
-	}
 
-	return c.Conn.Close()
+		c.writeMu.Lock()
+		c.writeClosed = true
+		otw := c.oneTimeWriter
+		c.oneTimeWriter = nil
+		ew := c.errorWriter
+		emw := c.errorMismatchWriter
+		etw := c.errorTooLongWriter
+		c.errorWriter = nil
+		c.errorMismatchWriter = nil
+		c.errorTooLongWriter = nil
+		c.writeMu.Unlock()
+
+		if otw != nil {
+			if ew != nil {
+				var errW Writer
+				switch errReason {
+				case ErrHeaderMisMatch:
+					errW = emw
+				case ErrHeaderToLong:
+					errW = etw
+				default:
+					errW = ew
+				}
+				if errW != nil {
+					_ = errW.Write(c.Conn)
+				}
+			}
+			if hw, ok := otw.(*HeaderWriter); ok {
+				hw.Release()
+			}
+		}
+		for _, w := range []Writer{ew, emw, etw} {
+			if hw, ok := w.(*HeaderWriter); ok {
+				hw.Release()
+			}
+		}
+
+		closeErr = c.Conn.Close()
+	})
+	return closeErr
 }
 
 func formResponseHeader(config *ResponseConfig) *HeaderWriter {
@@ -371,9 +463,9 @@ func (a Authenticator) Server(conn net.Conn) net.Conn {
 		return conn
 	}
 	return NewConn(conn, new(HeaderReader).ExpectThisRequest(a.config.Request), a.GetServerWriter(),
-		formResponseHeader(resp400),
-		formResponseHeader(resp404),
-		formResponseHeader(resp400))
+		lazyResponseWriter{config: resp400},
+		lazyResponseWriter{config: resp404},
+		lazyResponseWriter{config: resp400})
 }
 
 func NewAuthenticator(ctx context.Context, config *Config) (Authenticator, error) {

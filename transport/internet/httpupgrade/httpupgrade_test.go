@@ -2,6 +2,9 @@ package httpupgrade_test
 
 import (
 	"context"
+	"io"
+	stdnet "net"
+	"net/http"
 	"runtime"
 	"testing"
 	"time"
@@ -213,5 +216,82 @@ func Test_listenHTTPUpgradeAndDial_TLS(t *testing.T) {
 	end := time.Now()
 	if !end.Before(start.Add(time.Second * 5)) {
 		t.Error("end: ", end, " start: ", start)
+	}
+}
+
+func TestConnRF_ReadZeroSlicePreservesEarlyBytes(t *testing.T) {
+	c, s := stdnet.Pipe()
+	defer c.Close()
+	defer s.Close()
+
+	req, err := http.NewRequest(http.MethodGet, "http://example.com/ws", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	go func() {
+		_, _ = s.Write([]byte("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\nearly-payload"))
+	}()
+
+	connRF := &ConnRF{
+		Conn:  c,
+		Req:   req,
+		First: true,
+	}
+
+	n, err := connRF.Read([]byte{})
+	if err != nil || n != 0 {
+		t.Fatalf("first Read([]byte{}) = (%d, %v), want (0, nil)", n, err)
+	}
+
+	got := make([]byte, 32)
+	n, err = connRF.Read(got)
+	if err != nil {
+		t.Fatalf("second Read() error = %v", err)
+	}
+	if string(got[:n]) != "early-payload" {
+		t.Fatalf("got %q, want %q", string(got[:n]), "early-payload")
+	}
+}
+
+func TestUpgrade_PreservesEarlyClientBytes(t *testing.T) {
+	listenPort := tcp.PickPort()
+	gotCh := make(chan string, 1)
+	listen, err := ListenHTTPUpgrade(context.Background(), net.LocalHostIP, listenPort, &internet.MemoryStreamConfig{
+		ProtocolName: "httpupgrade",
+		ProtocolSettings: &Config{
+			Path: "/up",
+		},
+	}, func(conn stat.Connection) {
+		go func(c stat.Connection) {
+			defer c.Close()
+			buf := make([]byte, 64)
+			_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
+			n, err := io.ReadFull(c, buf[:len("early-client")])
+			if err != nil {
+				gotCh <- "ERR:" + err.Error()
+				return
+			}
+			gotCh <- string(buf[:n])
+		}(conn)
+	})
+	common.Must(err)
+	defer listen.Close()
+
+	raw, err := stdnet.Dial("tcp", stdnet.JoinHostPort("127.0.0.1", listenPort.String()))
+	common.Must(err)
+	defer raw.Close()
+
+	reqAndEarly := "GET /up HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\nearly-client"
+	_, err = raw.Write([]byte(reqAndEarly))
+	common.Must(err)
+
+	select {
+	case got := <-gotCh:
+		if got != "early-client" {
+			t.Fatalf("server got %q, want %q", got, "early-client")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for early client payload")
 	}
 }

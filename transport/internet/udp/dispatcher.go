@@ -69,6 +69,14 @@ func (v *Dispatcher) RemoveRay() {
 }
 
 func (v *Dispatcher) getInboundRay(ctx context.Context, dest net.Destination) (*connEntry, error) {
+	v.RLock()
+	if !v.closed && v.conn != nil && !v.conn.closed.Load() {
+		conn := v.conn
+		v.RUnlock()
+		return conn, nil
+	}
+	v.RUnlock()
+
 	v.Lock()
 	defer v.Unlock()
 
@@ -111,16 +119,19 @@ func (v *Dispatcher) Dispatch(ctx context.Context, destination net.Destination, 
 
 	conn, err := v.getInboundRay(ctx, destination)
 	if err != nil {
+		payload.Release()
 		errors.LogInfoInner(ctx, err, "failed to get inbound")
 		return
 	}
 	outputStream := conn.link.Writer
-	if outputStream != nil {
-		if err := outputStream.WriteMultiBuffer(buf.MultiBuffer{payload}); err != nil {
-			errors.LogInfoInner(ctx, err, "failed to write first UDP payload")
-			conn.Close()
-			return
-		}
+	if outputStream == nil {
+		payload.Release()
+		return
+	}
+	if err := outputStream.WriteMultiBuffer(buf.MultiBuffer{payload}); err != nil {
+		errors.LogInfoInner(ctx, err, "failed to write first UDP payload")
+		conn.Close()
+		return
 	}
 }
 
@@ -168,6 +179,7 @@ type dispatcherConn struct {
 	dispatcher *Dispatcher
 	cache      chan *udp.Packet
 	done       *done.Instance
+	closed     atomic.Bool
 	ctx        context.Context
 }
 
@@ -221,8 +233,11 @@ s:
 }
 
 func (c *dispatcherConn) WriteTo(p []byte, addr net.Addr) (int, error) {
+	if c.done.Done() {
+		return 0, io.ErrClosedPipe
+	}
 	buffer := buf.New()
-	raw := buffer.Extend(buf.Size)
+	raw := buffer.ExtendNoClear(buf.Size)
 	n := copy(raw, p)
 	buffer.Resize(0, int32(n))
 
@@ -233,7 +248,11 @@ func (c *dispatcherConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 }
 
 func (c *dispatcherConn) Close() error {
-	return c.done.Close()
+	err := c.done.Close()
+	if c.closed.CompareAndSwap(false, true) && c.dispatcher != nil {
+		c.dispatcher.RemoveRay()
+	}
+	return err
 }
 
 func (c *dispatcherConn) LocalAddr() net.Addr {

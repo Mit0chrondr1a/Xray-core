@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/xtls/xray-core/common"
@@ -20,29 +21,51 @@ import (
 	v2tls "github.com/xtls/xray-core/transport/internet/tls"
 )
 
+const maxHandshakeConcurrency = 256
+
 type server struct {
 	config         *Config
 	addConn        internet.ConnHandler
 	innnerListener net.Listener
 	socketSettings *internet.SocketConfig
+	sem            chan struct{}
+	closed         chan struct{}
+	closeOnce      sync.Once
 }
 
 func (s *server) Close() error {
+	s.closeOnce.Do(func() {
+		if s.closed != nil {
+			close(s.closed)
+		}
+	})
 	return s.innnerListener.Close()
 }
 
 func (s *server) Addr() net.Addr {
+	if s.innnerListener != nil {
+		return s.innnerListener.Addr()
+	}
 	return nil
 }
 
 func (s *server) Handle(conn net.Conn) {
+	released := false
+	releaseSem := func() {
+		if !released && s.sem != nil {
+			released = true
+			<-s.sem
+		}
+	}
 	defer func() {
+		releaseSem()
 		if r := recover(); r != nil {
 			errors.LogError(context.Background(), "panic in httpupgrade handler: ", r)
 			_ = conn.Close()
 		}
 	}()
 	upgradedConn, err := s.upgrade(conn)
+	releaseSem()
 	if err != nil {
 		common.CloseIfExists(conn)
 		errors.LogInfoInner(context.Background(), err, "failed to handle request")
@@ -54,8 +77,8 @@ func (s *server) Handle(conn net.Conn) {
 // upgrade execute a fake websocket upgrade process and return the available connection
 func (s *server) upgrade(conn net.Conn) (stat.Connection, error) {
 	// timeout and header limit are the same as websocket
-	conn.SetReadDeadline(time.Now().Add(time.Second * 4))
-	defer conn.SetReadDeadline(time.Time{})
+	conn.SetDeadline(time.Now().Add(time.Second * 4))
+	defer conn.SetDeadline(time.Time{})
 	connReader := bufio.NewReader(io.LimitReader(conn, 12288))
 
 	req, err := http.ReadRequest(connReader)
@@ -106,7 +129,15 @@ func (s *server) upgrade(conn net.Conn) (stat.Connection, error) {
 	}
 	remoteAddr = http_proto.ApplyTrustedXForwardedFor(req.Header, trustedXFF, remoteAddr)
 
-	return stat.Connection(newConnection(conn, remoteAddr)), nil
+	var leftover []byte
+	if buffered := connReader.Buffered(); buffered > 0 {
+		leftover = make([]byte, buffered)
+		if _, err := io.ReadFull(connReader, leftover); err != nil {
+			return nil, err
+		}
+	}
+
+	return stat.Connection(newConnection(conn, remoteAddr, leftover)), nil
 }
 
 func (s *server) keepAccepting() {
@@ -122,6 +153,14 @@ func (s *server) keepAccepting() {
 				time.Sleep(time.Millisecond * 500)
 			}
 			continue
+		}
+		if s.sem != nil {
+			select {
+			case s.sem <- struct{}{}:
+			case <-s.closed:
+				_ = conn.Close()
+				return
+			}
 		}
 		go s.Handle(conn)
 	}
@@ -168,6 +207,8 @@ func ListenHTTPUpgrade(ctx context.Context, address net.Address, port net.Port, 
 		addConn:        addConn,
 		innnerListener: listener,
 		socketSettings: streamSettings.SocketSettings,
+		sem:            make(chan struct{}, maxHandshakeConcurrency),
+		closed:         make(chan struct{}),
 	}
 	go serverInstance.keepAccepting()
 	return serverInstance, nil

@@ -5,9 +5,11 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/base64"
+	"io"
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/errors"
@@ -20,28 +22,51 @@ import (
 
 type ConnRF struct {
 	net.Conn
-	Req   *http.Request
-	First bool
+	Req      *http.Request
+	First    bool
+	mu       sync.Mutex
+	leftover []byte
 }
 
 func (c *ConnRF) Read(b []byte) (int, error) {
+	c.mu.Lock()
 	if c.First {
 		c.First = false
-		// create reader capped to size of `b`, so it can be fully drained into
-		// `b` later with a single Read call
-		reader := bufio.NewReaderSize(c.Conn, len(b))
+		reader := bufio.NewReaderSize(c.Conn, 4096)
 		resp, err := http.ReadResponse(reader, c.Req) // nolint:bodyclose
 		if err != nil {
+			c.mu.Unlock()
 			return 0, err
 		}
 		if resp.Status != "101 Switching Protocols" ||
 			strings.ToLower(resp.Header.Get("Upgrade")) != "websocket" ||
 			strings.ToLower(resp.Header.Get("Connection")) != "upgrade" {
+			c.mu.Unlock()
 			return 0, errors.New("unrecognized reply")
 		}
-		// drain remaining bufreader
-		return reader.Read(b[:reader.Buffered()])
+		if buffered := reader.Buffered(); buffered > 0 {
+			c.leftover = make([]byte, buffered)
+			if _, err := io.ReadFull(reader, c.leftover); err != nil {
+				c.leftover = nil
+				c.mu.Unlock()
+				return 0, err
+			}
+		}
 	}
+	if len(b) == 0 {
+		c.mu.Unlock()
+		return 0, nil
+	}
+	if len(c.leftover) > 0 {
+		n := copy(b, c.leftover)
+		c.leftover = c.leftover[n:]
+		if len(c.leftover) == 0 {
+			c.leftover = nil
+		}
+		c.mu.Unlock()
+		return n, nil
+	}
+	c.mu.Unlock()
 	return c.Conn.Read(b)
 }
 
@@ -68,6 +93,7 @@ func dialhttpUpgrade(ctx context.Context, dest net.Destination, streamSettings *
 		if fingerprint := tls.GetFingerprint(tConfig.Fingerprint); fingerprint != nil {
 			conn = tls.UClient(pconn, tlsConfig, fingerprint)
 			if err := conn.(*tls.UConn).WebsocketHandshakeContext(ctx); err != nil {
+				_ = pconn.Close()
 				return nil, err
 			}
 		} else {

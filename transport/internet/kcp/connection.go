@@ -179,8 +179,8 @@ type ConnMetadata struct {
 type Connection struct {
 	meta       ConnMetadata
 	closer     io.Closer
-	rd         time.Time
-	wd         time.Time // write deadline
+	rd         atomic.Int64
+	wd         atomic.Int64 // write deadline
 	since      int64
 	dataInput  *signal.Notifier
 	dataOutput *signal.Notifier
@@ -199,8 +199,29 @@ type Connection struct {
 
 	output SegmentWriter
 
-	dataUpdater *Updater
-	pingUpdater *Updater
+	dataUpdater   *Updater
+	pingUpdater   *Updater
+	terminateOnce sync.Once
+}
+
+func storeDeadline(dst *atomic.Int64, t time.Time) {
+	if t.IsZero() {
+		dst.Store(0)
+		return
+	}
+	ns := t.UnixNano()
+	if ns == 0 {
+		ns = 1
+	}
+	dst.Store(ns)
+}
+
+func loadDeadline(src *atomic.Int64) (time.Time, bool) {
+	ns := src.Load()
+	if ns == 0 {
+		return time.Time{}, false
+	}
+	return time.Unix(0, ns), true
 }
 
 // NewConnection create a new KCP connection between local and remote.
@@ -291,9 +312,9 @@ func (c *Connection) waitForDataInput() error {
 	}
 
 	duration := time.Second * 16
-	if !c.rd.IsZero() {
-		duration = time.Until(c.rd)
-		if duration < 0 {
+	if rd, ok := loadDeadline(&c.rd); ok {
+		duration = time.Until(rd)
+		if duration <= 0 {
 			return ErrIOTimeout
 		}
 	}
@@ -304,7 +325,7 @@ func (c *Connection) waitForDataInput() error {
 	select {
 	case <-c.dataInput.Wait():
 	case <-timeout.C:
-		if !c.rd.IsZero() && c.rd.Before(time.Now()) {
+		if rd, ok := loadDeadline(&c.rd); ok && !time.Now().Before(rd) {
 			return ErrIOTimeout
 		}
 	}
@@ -345,9 +366,9 @@ func (c *Connection) waitForDataOutput() error {
 	}
 
 	duration := time.Second * 16
-	if !c.wd.IsZero() {
-		duration = time.Until(c.wd)
-		if duration < 0 {
+	if wd, ok := loadDeadline(&c.wd); ok {
+		duration = time.Until(wd)
+		if duration <= 0 {
 			return ErrIOTimeout
 		}
 	}
@@ -358,7 +379,7 @@ func (c *Connection) waitForDataOutput() error {
 	select {
 	case <-c.dataOutput.Wait():
 	case <-timeout.C:
-		if !c.wd.IsZero() && c.wd.Before(time.Now()) {
+		if wd, ok := loadDeadline(&c.wd); ok && !time.Now().Before(wd) {
 			return ErrIOTimeout
 		}
 	}
@@ -394,7 +415,9 @@ func (c *Connection) writeMultiBufferInternal(reader io.Reader) error {
 	}()
 
 	var b *buf.Buffer
-	defer b.Release()
+	defer func() {
+		b.Release()
+	}()
 
 	for {
 		for {
@@ -510,7 +533,8 @@ func (c *Connection) SetReadDeadline(t time.Time) error {
 	if c == nil || c.State() != StateActive {
 		return ErrClosedConnection
 	}
-	c.rd = t
+	storeDeadline(&c.rd, t)
+	c.dataInput.Signal()
 	return nil
 }
 
@@ -519,7 +543,8 @@ func (c *Connection) SetWriteDeadline(t time.Time) error {
 	if c == nil || c.State() != StateActive {
 		return ErrClosedConnection
 	}
-	c.wd = t
+	storeDeadline(&c.wd, t)
+	c.dataOutput.Signal()
 	return nil
 }
 
@@ -532,15 +557,22 @@ func (c *Connection) Terminate() {
 	if c == nil {
 		return
 	}
-	errors.LogInfo(context.Background(), "#", c.meta.Conversation, " terminating connection to ", c.RemoteAddr())
+	atomic.StoreInt32((*int32)(&c.state), int32(StateTerminated))
+	c.terminateOnce.Do(func() {
+		errors.LogInfo(context.Background(), "#", c.meta.Conversation, " terminating connection to ", c.RemoteAddr())
 
-	// v.SetState(StateTerminated)
-	c.dataInput.Signal()
-	c.dataOutput.Signal()
+		c.dataInput.Signal()
+		c.dataOutput.Signal()
+		c.dataUpdater.WakeUp()
+		c.pingUpdater.WakeUp()
 
-	c.closer.Close()
-	c.sendingWorker.Release()
-	c.receivingWorker.Release()
+		c.closer.Close()
+		if closer, ok := c.output.(io.Closer); ok {
+			_ = closer.Close()
+		}
+		c.sendingWorker.Release()
+		c.receivingWorker.Release()
+	})
 }
 
 func (c *Connection) HandleOption(opt SegmentOption) {
@@ -563,8 +595,11 @@ func (c *Connection) Input(segments []Segment) {
 	current := c.Elapsed()
 	atomic.StoreUint32(&c.lastIncomingTime, current)
 
-	for _, seg := range segments {
+	for i, seg := range segments {
 		if seg.Conversation() != c.meta.Conversation {
+			for _, rem := range segments[i:] {
+				rem.Release()
+			}
 			break
 		}
 

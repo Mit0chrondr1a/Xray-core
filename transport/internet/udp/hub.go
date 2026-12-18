@@ -2,6 +2,8 @@ package udp
 
 import (
 	"context"
+	"net/netip"
+	"runtime"
 
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/errors"
@@ -58,10 +60,10 @@ func ListenUDP(ctx context.Context, address net.Address, port net.Port, streamSe
 	}
 
 	var err error
-	if streamSettings.FinalMask != nil {
+	if streamSettings != nil && streamSettings.FinalMask != nil {
 		hub.conn, err = streamSettings.FinalMask.ListenPacket(ctx, &net.UDPAddr{IP: address.IP(), Port: int(port)})
 	} else {
-		hub.conn, err = internet.ListenSystemPacket(ctx, &net.UDPAddr{IP: address.IP(), Port: int(port)}, streamSettings.SocketSettings)
+		hub.conn, err = internet.ListenSystemPacket(ctx, &net.UDPAddr{IP: address.IP(), Port: int(port)}, sockopt)
 	}
 	if err != nil {
 		return nil, err
@@ -97,18 +99,36 @@ func (h *Hub) start() {
 	for {
 		buffer := buf.New()
 		var noob int
-		var udpAddr *net.UDPAddr
-		rawBytes := buffer.Extend(buf.Size)
+		var source net.Destination
+		rawBytes := buffer.ExtendNoClear(buf.Size)
 
 		var n int
 		var err error
 		if h.udpConn != nil {
-			n, noob, _, udpAddr, err = ReadUDPMsg(h.udpConn, rawBytes, oobBytes)
+			if !h.recvOrigDest {
+				var ap netip.AddrPort
+				n, ap, err = h.udpConn.ReadFromUDPAddrPort(rawBytes)
+				if err == nil {
+					source = destinationFromAddrPort(ap)
+				}
+			} else if runtime.GOOS == "linux" || runtime.GOOS == "openbsd" {
+				var ap netip.AddrPort
+				n, noob, _, ap, err = h.udpConn.ReadMsgUDPAddrPort(rawBytes, oobBytes)
+				if err == nil {
+					source = destinationFromAddrPort(ap)
+				}
+			} else {
+				var udpAddr *net.UDPAddr
+				n, noob, _, udpAddr, err = ReadUDPMsg(h.udpConn, rawBytes, oobBytes)
+				if err == nil {
+					source = net.UDPDestination(net.IPAddress(udpAddr.IP), net.Port(udpAddr.Port))
+				}
+			}
 		} else {
 			var addr net.Addr
 			n, addr, err = h.conn.ReadFrom(rawBytes)
 			if err == nil {
-				udpAddr = addr.(*net.UDPAddr)
+				source = net.DestinationFromAddr(addr)
 			}
 		}
 
@@ -126,7 +146,7 @@ func (h *Hub) start() {
 
 		payload := &udp.Packet{
 			Payload: buffer,
-			Source:  net.UDPDestination(net.IPAddress(udpAddr.IP), net.Port(udpAddr.Port)),
+			Source:  source,
 		}
 		if h.recvOrigDest && noob > 0 {
 			payload.Target = RetrieveOriginalDest(oobBytes[:noob])
@@ -144,6 +164,16 @@ func (h *Hub) start() {
 			payload.Payload = nil
 		}
 	}
+}
+
+func destinationFromAddrPort(ap netip.AddrPort) net.Destination {
+	addr := ap.Addr()
+	if addr.Is4() {
+		a4 := addr.As4()
+		return net.UDPDestination(net.IPAddress(a4[:]), net.Port(ap.Port()))
+	}
+	a16 := addr.As16()
+	return net.UDPDestination(net.IPAddress(a16[:]), net.Port(ap.Port()))
 }
 
 // Addr implements net.Listener.

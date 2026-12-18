@@ -2,6 +2,7 @@ package udp_test
 
 import (
 	"context"
+	"io"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -86,5 +87,39 @@ func TestSameDestinationDispatching(t *testing.T) {
 	}
 	if v := atomic.LoadUint32(&msgCount); v != 6 {
 		t.Error("msgCount: ", v)
+	}
+}
+
+func TestListenUDP_NilStreamSettingsAndDispatcherConnClose(t *testing.T) {
+	hub, err := ListenUDP(context.Background(), net.LocalHostIP, 0, nil)
+	if err != nil {
+		t.Fatalf("ListenUDP with nil streamSettings error = %v", err)
+	}
+	_ = hub.Close()
+
+	dispatched := false
+	td := &TestDispatcher{
+		OnDispatch: func(ctx context.Context, dest net.Destination) (*transport.Link, error) {
+			dispatched = true
+			r, _ := pipe.New()
+			_, w := pipe.New()
+			return &transport.Link{Reader: r, Writer: w}, nil
+		},
+	}
+	pc, err := DialDispatcher(context.Background(), td)
+	if err != nil {
+		t.Fatalf("DialDispatcher error = %v", err)
+	}
+	if _, err := pc.WriteTo([]byte("hi"), &net.UDPAddr{IP: net.LocalHostIP.IP(), Port: 53}); err != nil {
+		t.Fatalf("WriteTo error = %v", err)
+	}
+	if !dispatched {
+		t.Fatal("expected dispatch on first WriteTo")
+	}
+	if err := pc.Close(); err != nil {
+		t.Fatalf("Close error = %v", err)
+	}
+	if _, err := pc.WriteTo([]byte("after-close"), &net.UDPAddr{IP: net.LocalHostIP.IP(), Port: 53}); err != io.ErrClosedPipe {
+		t.Fatalf("WriteTo after Close error = %v, want io.ErrClosedPipe", err)
 	}
 }

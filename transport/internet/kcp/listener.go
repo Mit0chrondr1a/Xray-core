@@ -125,6 +125,9 @@ func (l *Listener) OnReceive(payload *buf.Buffer, src net.Destination) {
 	}()
 
 	if conn == nil {
+		for _, seg := range segments {
+			seg.Release()
+		}
 		return
 	}
 
@@ -149,10 +152,14 @@ func (l *Listener) Close() error {
 	l.hub.Close()
 
 	l.Lock()
-	defer l.Unlock()
-
+	conns := make([]*Connection, 0, len(l.sessions))
 	for _, conn := range l.sessions {
-		go conn.Terminate()
+		conns = append(conns, conn)
+	}
+	l.Unlock()
+
+	for _, conn := range conns {
+		conn.SetState(StateTerminated)
 	}
 
 	return nil
