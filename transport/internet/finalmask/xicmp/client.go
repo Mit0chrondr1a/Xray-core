@@ -36,18 +36,19 @@ type packet struct {
 }
 
 type xicmpConnClient struct {
-	icmp4    *icmp.PacketConn
-	icmp6    *icmp.PacketConn
-	udp      bool
-	ips      []netip.Addr
-	ip       net.IP
-	clientID [8]byte
-	id       int
-	seq      int
-	readCh   chan packet
-	closeCh  chan struct{}
-	wg       sync.WaitGroup
-	mu       sync.Mutex
+	icmp4     *icmp.PacketConn
+	icmp6     *icmp.PacketConn
+	udp       bool
+	ips       []netip.Addr
+	ip        net.IP
+	clientID  [8]byte
+	id        int
+	seq       int
+	readCh    chan packet
+	closeCh   chan struct{}
+	closeOnce sync.Once
+	wg        sync.WaitGroup
+	mu        sync.Mutex
 }
 
 func NewConnClient(c *Config, dest *net.Destination) (net.PacketConn, error) {
@@ -61,6 +62,12 @@ func NewConnClient(c *Config, dest *net.Destination) (net.PacketConn, error) {
 		icmp6, err6 = icmp.ListenPacket("ip6:ipv6-icmp", "::")
 	}
 	if err4 != nil || err6 != nil {
+		if icmp4 != nil {
+			_ = icmp4.Close()
+		}
+		if icmp6 != nil {
+			_ = icmp6.Close()
+		}
 		return nil, errors.Combine(err4, err6)
 	}
 
@@ -170,7 +177,7 @@ func (c *xicmpConnClient) recv4() {
 			addr: addr,
 		}:
 		case <-c.closeCh:
-			pool.Put(p)
+			pool.Put(p[:cap(p)])
 			return
 		}
 	}
@@ -238,7 +245,7 @@ func (c *xicmpConnClient) recv6() {
 			addr: addr,
 		}:
 		case <-c.closeCh:
-			pool.Put(p)
+			pool.Put(p[:cap(p)])
 			return
 		}
 	}
@@ -249,7 +256,7 @@ func (c *xicmpConnClient) ReadFrom(p []byte) (n int, addr net.Addr, err error) {
 	if ok {
 		if packet.p != nil {
 			n = copy(p, packet.p)
-			pool.Put(packet.p)
+			pool.Put(packet.p[:cap(packet.p)])
 		}
 		return n, packet.addr, packet.err
 	}
@@ -280,7 +287,7 @@ func (c *xicmpConnClient) WriteTo(p []byte, addr net.Addr) (n int, err error) {
 	}
 
 	b := pool.Get().([]byte)[:finalmask.UDPSize]
-	defer pool.Put(b)
+	defer pool.Put(b[:cap(b)])
 
 	copy(b[8:], c.clientID[:])
 	copy(b[16:], p)
@@ -301,16 +308,15 @@ func (c *xicmpConnClient) WriteTo(p []byte, addr net.Addr) (n int, err error) {
 }
 
 func (c *xicmpConnClient) Close() error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.closed() {
-		return nil
-	}
-	close(c.closeCh)
-	_ = c.icmp4.Close()
-	_ = c.icmp6.Close()
-	c.wg.Wait()
-	close(c.readCh)
+	c.closeOnce.Do(func() {
+		c.mu.Lock()
+		close(c.closeCh)
+		c.mu.Unlock()
+		_ = c.icmp4.Close()
+		_ = c.icmp6.Close()
+		c.wg.Wait()
+		close(c.readCh)
+	})
 	return nil
 }
 

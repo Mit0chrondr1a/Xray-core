@@ -13,7 +13,6 @@ import (
 
 	"github.com/apernet/quic-go"
 	"github.com/apernet/quic-go/http3"
-	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/transport/internet"
@@ -84,17 +83,20 @@ func NewDOHResolver(config *ResolverProto, dialer *finalmask.Dialer) (Resolver, 
 				}
 				qc, err := tr.Dial(ctx, conn.RemoteAddr(), tlsCfg, cfg)
 				if err != nil {
+					_ = conn.Close()
+					_ = tr.Close()
 					return nil, err
 				}
-				context.AfterFunc(qc.Context(), func() { tr.Close(); conn.Close() })
+				context.AfterFunc(qc.Context(), func() { conn.Close(); tr.Close() })
 				switch quicParams.Congestion {
 				case "", "reno":
-				case "bbr":
+				case "bbr", "brutal":
 					congestion.UseBBR(qc, bbr.Profile(quicParams.BbrProfile))
 				case "force-brutal":
 					congestion.UseBrutal(qc, quicParams.BrutalUp, quicParams.BrutalDisableLossCompensation)
 				default:
-					panic(quicParams.Congestion)
+					_ = qc.CloseWithError(quic.ApplicationErrorCode(http3.ErrCodeNoError), "")
+					return nil, errors.New("unknown congestion control: ", quicParams.Congestion)
 				}
 				return qc, nil
 			},
@@ -143,11 +145,11 @@ func NewDOHResolver(config *ResolverProto, dialer *finalmask.Dialer) (Resolver, 
 		sendCh:  make(chan []byte),
 		closeCh: make(chan struct{}),
 	}
+	setaddr = r.setaddr
 	for range config.Worker {
 		r.wg.Add(1)
 		go r.worker()
 	}
-	setaddr = r.setaddr
 	return r, nil
 }
 
@@ -163,13 +165,25 @@ func (r *DOHResolver) closed() bool {
 func (r *DOHResolver) setaddr(addr net.Addr) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if addr == nil {
+		r.udpAddr = &net.UDPAddr{}
+		return
+	}
 	switch v := addr.(type) {
 	case *net.TCPAddr:
 		r.udpAddr = &net.UDPAddr{IP: v.IP, Port: v.Port}
 	case *net.UDPAddr:
 		r.udpAddr = v
 	default:
-		panic(v)
+		if host, portStr, err := net.SplitHostPort(addr.String()); err == nil {
+			if ip := net.ParseIP(host); ip != nil {
+				if port, err := strconv.Atoi(portStr); err == nil {
+					r.udpAddr = &net.UDPAddr{IP: ip, Port: port}
+					return
+				}
+			}
+		}
+		r.udpAddr = &net.UDPAddr{}
 	}
 }
 
@@ -186,7 +200,10 @@ func (r *DOHResolver) cooldown(t time.Time) bool {
 }
 
 func (r *DOHResolver) do(p []byte) error {
-	req := common.Must2(http.NewRequestWithContext(r.ctx, "POST", r.url, bytes.NewReader(p)))
+	req, err := http.NewRequestWithContext(r.ctx, "POST", r.url, bytes.NewReader(p))
+	if err != nil {
+		return err
+	}
 	req.Header.Set("Accept", "application/dns-message")
 	req.Header.Set("Content-Type", "application/dns-message")
 	req.Header.Set("User-Agent", "")
@@ -295,6 +312,9 @@ func (r *DOHResolver) Close() {
 	r.mu.Unlock()
 	r.cancel()
 	r.wg.Wait()
+	if h3, ok := r.client.Transport.(*http3.Transport); ok {
+		_ = h3.Close()
+	}
 	r.client.CloseIdleConnections()
 	close(r.readCh)
 	// close(r.sendCh)

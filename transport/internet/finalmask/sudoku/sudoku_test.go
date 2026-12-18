@@ -1394,3 +1394,55 @@ func init() {
 		os.Exit(130)
 	}()
 }
+
+type benchPacketConn struct {
+	buf  []byte
+	addr stdnet.Addr
+}
+
+func (c *benchPacketConn) ReadFrom(p []byte) (int, stdnet.Addr, error) {
+	n := copy(p, c.buf)
+	return n, c.addr, nil
+}
+
+func (c *benchPacketConn) WriteTo(p []byte, addr stdnet.Addr) (int, error) {
+	c.buf = append(c.buf[:0], p...)
+	c.addr = addr
+	return len(p), nil
+}
+
+func (c *benchPacketConn) Close() error                       { return nil }
+func (c *benchPacketConn) LocalAddr() stdnet.Addr             { return c.addr }
+func (c *benchPacketConn) SetDeadline(t time.Time) error      { return nil }
+func (c *benchPacketConn) SetReadDeadline(t time.Time) error  { return nil }
+func (c *benchPacketConn) SetWriteDeadline(t time.Time) error { return nil }
+
+func BenchmarkUDPConnRoundTrip(b *testing.B) {
+	raw := &benchPacketConn{
+		buf:  make([]byte, 0, 8192),
+		addr: &stdnet.UDPAddr{IP: stdnet.IPv4(127, 0, 0, 1), Port: 1234},
+	}
+	uc, err := NewUDPConn(raw, &Config{
+		Password: "bench-password",
+		Ascii:    "prefer_ascii",
+	})
+	if err != nil {
+		b.Fatal(err)
+	}
+	payload := make([]byte, 1200)
+	for i := range payload {
+		payload[i] = byte(i)
+	}
+	recv := make([]byte, 2048)
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := uc.WriteTo(payload, raw.addr); err != nil {
+			b.Fatal(err)
+		}
+		if n, _, err := uc.ReadFrom(recv); err != nil || n != len(payload) {
+			b.Fatalf("ReadFrom = (%d, %v), want %d", n, err, len(payload))
+		}
+	}
+}

@@ -515,6 +515,34 @@ func (c *serverConn) SetWriteDeadline(t time.Time) error {
 	return c.deadlines.setWriteDeadline(t)
 }
 
+var (
+	rsaKeyCacheMu sync.Mutex
+	rsaKeyCache   = make(map[string]*rsa.PrivateKey)
+)
+
+func parseCachedRSAPrivateKey(der []byte) (*rsa.PrivateKey, error) {
+	keyStr := string(der)
+	rsaKeyCacheMu.Lock()
+	if cached, ok := rsaKeyCache[keyStr]; ok {
+		rsaKeyCacheMu.Unlock()
+		return cached, nil
+	}
+	rsaKeyCacheMu.Unlock()
+
+	parsed, err := x509.ParsePKCS1PrivateKey(der)
+	if err != nil {
+		return nil, err
+	}
+
+	rsaKeyCacheMu.Lock()
+	if len(rsaKeyCache) >= 64 {
+		clear(rsaKeyCache)
+	}
+	rsaKeyCache[keyStr] = parsed
+	rsaKeyCacheMu.Unlock()
+	return parsed, nil
+}
+
 func wrapConnServer(c net.Conn, profiles []loginProfile, password string, rsaPrivateKeyDER []byte, rsaPublicKey []byte, paddingSchedule []paddingTurn, yggdrasil *yggdrasilVerifier, dataChannel, paddingChannel string) (*serverConn, error) {
 	if len(profiles) == 0 && yggdrasil == nil {
 		return nil, fmt.Errorf("empty profiles")
@@ -525,7 +553,7 @@ func wrapConnServer(c net.Conn, profiles []loginProfile, password string, rsaPri
 	if len(rsaPublicKey) == 0 {
 		return nil, fmt.Errorf("empty rsa public key")
 	}
-	rsaPrivateKey, err := x509.ParsePKCS1PrivateKey(rsaPrivateKeyDER)
+	rsaPrivateKey, err := parseCachedRSAPrivateKey(rsaPrivateKeyDER)
 	if err != nil {
 		return nil, fmt.Errorf("parse rsa private key: %w", err)
 	}

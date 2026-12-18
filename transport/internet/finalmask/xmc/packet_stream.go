@@ -25,7 +25,10 @@ const (
 	// tickPaddingSize keeps every tick non-empty in both directions, like the
 	// small per-tick packets a real client and server keep sending while idle.
 	tickPaddingSize = 1
+	maxRetainedBuf  = 256 * 1024
 )
+
+var tickPadding [tickPaddingSize]byte
 
 // tickStream carries the raw proxy byte stream in Minecraft configuration
 // custom payload packets. The configuration state provides bidirectional
@@ -55,10 +58,12 @@ type tickStream struct {
 	pending []byte
 
 	writeMu sync.Mutex
+	batch   bytes.Buffer
 
 	queueMu   sync.Mutex
 	queueCond *sync.Cond
 	queue     []byte
+	flushBuf  []byte
 	closed    bool
 
 	keepAliveID atomic.Int64
@@ -111,15 +116,19 @@ func (s *tickStream) flushTick() error {
 
 	data := s.takeQueue()
 
-	var batch bytes.Buffer
-	if err := s.writeDataPackets(&batch, data); err != nil {
+	s.batch.Reset()
+	if err := s.writeDataPackets(&s.batch, data); err != nil {
 		return err
 	}
-	if err := writeCustomPayload(&batch, s.localCustomPayloadID(), s.paddingChannel, make([]byte, tickPaddingSize)); err != nil {
+	if err := writeCustomPayload(&s.batch, s.localCustomPayloadID(), s.paddingChannel, tickPadding[:]); err != nil {
 		return err
 	}
 
-	if _, err := s.writer.Write(batch.Bytes()); err != nil {
+	_, err := s.writer.Write(s.batch.Bytes())
+	if cap(s.batch.Bytes()) > maxRetainedBuf {
+		s.batch = bytes.Buffer{}
+	}
+	if err != nil {
 		return fmt.Errorf("write minecraft tick: %w", err)
 	}
 	return nil
@@ -136,11 +145,14 @@ func (s *tickStream) Flush() error {
 		return nil
 	}
 
-	var batch bytes.Buffer
-	if err := s.writeDataPackets(&batch, data); err != nil {
+	s.batch.Reset()
+	if err := s.writeDataPackets(&s.batch, data); err != nil {
 		return err
 	}
-	_, err := s.writer.Write(batch.Bytes())
+	_, err := s.writer.Write(s.batch.Bytes())
+	if cap(s.batch.Bytes()) > maxRetainedBuf {
+		s.batch = bytes.Buffer{}
+	}
 	return err
 }
 
@@ -148,7 +160,11 @@ func (s *tickStream) takeQueue() []byte {
 	s.queueMu.Lock()
 	defer s.queueMu.Unlock()
 	data := s.queue
-	s.queue = nil
+	s.queue = s.flushBuf[:0]
+	if cap(s.queue) > maxRetainedBuf {
+		s.queue = nil
+	}
+	s.flushBuf = data
 	s.queueCond.Broadcast()
 	return data
 }
@@ -301,11 +317,7 @@ func parseCustomPayload(packet *mcPacket, dataChannel string) ([]byte, bool, err
 	if string(channel) != dataChannel {
 		return nil, false, nil
 	}
-	payload := make([]byte, r.Len())
-	if _, err := io.ReadFull(r, payload); err != nil {
-		return nil, false, fmt.Errorf("read minecraft custom payload data: %w", err)
-	}
-	return payload, true, nil
+	return packet.data[len(packet.data)-r.Len():], true, nil
 }
 
 func (s *tickStream) writeKeepAlive(packetID int, id Long) error {

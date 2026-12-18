@@ -10,8 +10,15 @@ import (
 )
 
 const (
-	sendTTL = 4 * time.Second
+	sendTTL               = 4 * time.Second
+	maxSendManagerClients = 4096
 )
+
+var closedSendCh = func() chan []byte {
+	ch := make(chan []byte)
+	close(ch)
+	return ch
+}()
 
 type Resp struct {
 	msg    dnsmessage.Message
@@ -328,15 +335,53 @@ func (m *SendManager) gc() {
 	}
 }
 
+func (m *SendManager) pruneOrEvictLocked(now time.Time, evictOldest bool) bool {
+	for key, info := range m.m {
+		if now.After(info.deadline) {
+			close(info.stash)
+			close(info.ch)
+			delete(m.m, key)
+		}
+	}
+	if len(m.m) < maxSendManagerClients {
+		return true
+	}
+	if !evictOldest {
+		return false
+	}
+	var oldestKey ClientID
+	var oldestInfo *SendInfo
+	for key, info := range m.m {
+		if oldestInfo == nil || info.deadline.Before(oldestInfo.deadline) {
+			oldestKey = key
+			oldestInfo = info
+		}
+	}
+	if oldestInfo != nil {
+		close(oldestInfo.stash)
+		close(oldestInfo.ch)
+		delete(m.m, oldestKey)
+		return true
+	}
+	return false
+}
+
 func (m *SendManager) Push(clientID ClientID, p []byte) {
+	now := time.Now()
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.closed() {
+		return
+	}
 	info := m.m[clientID]
 	if info == nil {
+		if len(m.m) >= maxSendManagerClients && !m.pruneOrEvictLocked(now, false) {
+			return
+		}
 		info = &SendInfo{
 			stash:    make(chan []byte, 1),
 			ch:       make(chan []byte, 128),
-			deadline: time.Now().Add(sendTTL),
+			deadline: now.Add(sendTTL),
 		}
 		m.m[clientID] = info
 	}
@@ -351,6 +396,9 @@ func (m *SendManager) Push(clientID ClientID, p []byte) {
 func (m *SendManager) Stash(clientID ClientID, p []byte) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.closed() {
+		return
+	}
 	info := m.m[clientID]
 	if info == nil {
 		return
@@ -363,17 +411,24 @@ func (m *SendManager) Stash(clientID ClientID, p []byte) {
 }
 
 func (m *SendManager) Pop(clientID ClientID) (chan []byte, chan []byte) {
+	now := time.Now()
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.closed() {
+		return closedSendCh, closedSendCh
+	}
 	info := m.m[clientID]
 	if info == nil {
+		if len(m.m) >= maxSendManagerClients {
+			m.pruneOrEvictLocked(now, true)
+		}
 		info = &SendInfo{
 			stash: make(chan []byte, 1),
 			ch:    make(chan []byte, 128),
 		}
 		m.m[clientID] = info
 	}
-	info.deadline = time.Now().Add(sendTTL)
+	info.deadline = now.Add(sendTTL)
 	return info.ch, info.stash
 }
 

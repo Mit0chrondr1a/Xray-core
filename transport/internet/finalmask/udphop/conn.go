@@ -8,7 +8,9 @@ import (
 	mrand "math/rand"
 	stdnet "net"
 	"net/netip"
+	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/xtls/xray-core/common"
@@ -28,6 +30,7 @@ type packet struct {
 	p    []byte
 	addr net.Addr
 	err  error
+	ver  uint64
 }
 
 type udpHopConn struct {
@@ -40,17 +43,19 @@ type udpHopConn struct {
 	remoteIPs   []netip.Prefix
 	remotePorts []uint32
 
-	deadline      time.Time
 	readDeadline  time.Time
 	writeDeadline time.Time
+	deadlineVer   atomic.Uint64
+	deadlineCh    chan struct{}
 
-	pre     net.PacketConn
-	cur     net.PacketConn
-	addr    *net.UDPAddr
-	readCh  chan packet
-	closeCh chan struct{}
-	wg      sync.WaitGroup
-	mu      sync.RWMutex
+	pre       net.PacketConn
+	cur       net.PacketConn
+	addr      *net.UDPAddr
+	readCh    chan packet
+	closeCh   chan struct{}
+	closeOnce sync.Once
+	wg        sync.WaitGroup
+	mu        sync.RWMutex
 }
 
 func NewUDPHopConn(c *Config, dest *net.Destination, dialer *finalmask.Dialer) (net.PacketConn, error) {
@@ -86,10 +91,11 @@ func NewUDPHopConn(c *Config, dest *net.Destination, dialer *finalmask.Dialer) (
 		remoteIPs:   remoteIPs,
 		remotePorts: remotePorts,
 
-		cur:     cur,
-		addr:    addr,
-		readCh:  make(chan packet),
-		closeCh: make(chan struct{}),
+		cur:        cur,
+		addr:       addr,
+		deadlineCh: make(chan struct{}),
+		readCh:     make(chan packet),
+		closeCh:    make(chan struct{}),
 	}
 	go client.run()
 	client.wg.Add(1)
@@ -144,9 +150,12 @@ func (c *udpHopConn) hop() {
 			errors.LogErrorInner(context.Background(), err, "hop err")
 			return
 		}
-		conn.SetDeadline(c.deadline)
-		conn.SetReadDeadline(c.readDeadline)
-		conn.SetWriteDeadline(c.writeDeadline)
+		if !c.readDeadline.IsZero() {
+			_ = conn.SetReadDeadline(c.readDeadline)
+		}
+		if !c.writeDeadline.IsZero() {
+			_ = conn.SetWriteDeadline(c.writeDeadline)
+		}
 		if c.pre != nil {
 			_ = c.pre.Close()
 		}
@@ -162,6 +171,10 @@ func (c *udpHopConn) recv(conn net.PacketConn) {
 
 	for {
 		p := pool.Get().([]byte)
+		c.mu.RLock()
+		ver := c.deadlineVer.Load()
+		dCh := c.deadlineCh
+		c.mu.RUnlock()
 		n, addr, err := conn.ReadFrom(p)
 		if err != nil {
 			pool.Put(p[:cap(p)])
@@ -170,10 +183,20 @@ func (c *udpHopConn) recv(conn net.PacketConn) {
 			}
 			var netErr net.Error
 			if goerrors.As(err, &netErr) && netErr.Timeout() {
+				if c.deadlineVer.Load() != ver {
+					continue
+				}
 				select {
-				case c.readCh <- packet{err: err}:
+				case c.readCh <- packet{err: err, ver: ver}:
 				case <-c.closeCh:
 					return
+				}
+				if c.deadlineVer.Load() == ver {
+					select {
+					case <-dCh:
+					case <-c.closeCh:
+						return
+					}
 				}
 				continue
 			}
@@ -190,15 +213,44 @@ func (c *udpHopConn) recv(conn net.PacketConn) {
 }
 
 func (c *udpHopConn) ReadFrom(p []byte) (n int, addr net.Addr, err error) {
-	packet, ok := <-c.readCh
-	if ok {
+	for {
+		c.mu.RLock()
+		rd := c.readDeadline
+		c.mu.RUnlock()
+		if !rd.IsZero() && !time.Now().Before(rd) {
+			select {
+			case pkt, ok := <-c.readCh:
+				if !ok {
+					return 0, nil, io.ErrClosedPipe
+				}
+				if pkt.p != nil {
+					n = copy(p, pkt.p)
+					pool.Put(pkt.p[:cap(pkt.p)])
+					return n, pkt.addr, pkt.err
+				}
+				if pkt.ver != 0 && pkt.ver != c.deadlineVer.Load() {
+					continue
+				}
+				return 0, pkt.addr, pkt.err
+			default:
+				return 0, nil, os.ErrDeadlineExceeded
+			}
+		}
+
+		packet, ok := <-c.readCh
+		if !ok {
+			return 0, nil, io.ErrClosedPipe
+		}
 		if packet.p != nil {
 			n = copy(p, packet.p)
 			pool.Put(packet.p[:cap(packet.p)])
+			return n, packet.addr, packet.err
 		}
-		return n, packet.addr, packet.err
+		if packet.ver != 0 && packet.ver != c.deadlineVer.Load() {
+			continue
+		}
+		return 0, packet.addr, packet.err
 	}
-	return 0, nil, io.ErrClosedPipe
 }
 
 func (c *udpHopConn) WriteTo(p []byte, addr net.Addr) (n int, err error) {
@@ -213,18 +265,22 @@ func (c *udpHopConn) WriteTo(p []byte, addr net.Addr) (n int, err error) {
 }
 
 func (c *udpHopConn) Close() error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.closed() {
-		return nil
-	}
-	close(c.closeCh)
-	if c.pre != nil {
-		_ = c.pre.Close()
-	}
-	_ = c.cur.Close()
-	c.wg.Wait()
-	close(c.readCh)
+	c.closeOnce.Do(func() {
+		c.mu.Lock()
+		close(c.closeCh)
+		pre := c.pre
+		cur := c.cur
+		c.mu.Unlock()
+
+		if pre != nil {
+			_ = pre.Close()
+		}
+		if cur != nil {
+			_ = cur.Close()
+		}
+		c.wg.Wait()
+		close(c.readCh)
+	})
 	return nil
 }
 
@@ -234,10 +290,18 @@ func (c *udpHopConn) LocalAddr() net.Addr {
 	return c.cur.LocalAddr()
 }
 
+func (c *udpHopConn) bumpReadDeadlineLocked(t time.Time) {
+	c.readDeadline = t
+	c.deadlineVer.Add(1)
+	close(c.deadlineCh)
+	c.deadlineCh = make(chan struct{})
+}
+
 func (c *udpHopConn) SetDeadline(t time.Time) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.deadline = t
+	c.bumpReadDeadlineLocked(t)
+	c.writeDeadline = t
 	if c.pre != nil {
 		_ = c.pre.SetDeadline(t)
 	}
@@ -247,7 +311,7 @@ func (c *udpHopConn) SetDeadline(t time.Time) error {
 func (c *udpHopConn) SetReadDeadline(t time.Time) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.readDeadline = t
+	c.bumpReadDeadlineLocked(t)
 	if c.pre != nil {
 		_ = c.pre.SetReadDeadline(t)
 	}

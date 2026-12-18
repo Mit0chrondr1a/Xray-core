@@ -10,10 +10,11 @@ import (
 )
 
 type cryptoStream struct {
-	stream cipher.Stream
-	r      io.Reader
-	w      io.Writer
-	mu     sync.Mutex
+	stream   cipher.Stream
+	r        io.Reader
+	w        io.Writer
+	writeBuf []byte
+	mu       sync.Mutex
 }
 
 func newCryptoReader(r io.Reader, sharedSecret []byte) (*cryptoStream, error) {
@@ -89,10 +90,14 @@ func (c *cryptoStream) Write(b []byte) (int, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	encrypted := make([]byte, len(b))
-	c.stream.XORKeyStream(encrypted, b)
+	if cap(c.writeBuf) < len(b) || cap(c.writeBuf) > 256*1024 {
+		c.writeBuf = make([]byte, len(b))
+	} else {
+		c.writeBuf = c.writeBuf[:len(b)]
+	}
+	c.stream.XORKeyStream(c.writeBuf, b)
 
-	if err := writeFull(c.w, encrypted); err != nil {
+	if err := writeFull(c.w, c.writeBuf); err != nil {
 		return 0, fmt.Errorf("crypto writer: write: %w", err)
 	}
 

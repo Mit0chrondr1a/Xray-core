@@ -93,11 +93,18 @@ func (c *codec) randomPadding(t *table) byte {
 }
 
 func (c *codec) encode(in []byte) ([]byte, error) {
+	return c.encodeInto(in, make([]byte, 0, len(in)*6+8))
+}
+
+func (c *codec) encodeInto(in, dst []byte) ([]byte, error) {
 	if len(in) == 0 {
-		return nil, nil
+		return dst[:0], nil
 	}
 
-	out := make([]byte, 0, len(in)*6+8)
+	out := dst[:0]
+	if cap(out) < len(in)*6+8 {
+		out = make([]byte, 0, len(in)*6+8)
+	}
 	for _, b := range in {
 		t := c.currentTable()
 		if t == nil {

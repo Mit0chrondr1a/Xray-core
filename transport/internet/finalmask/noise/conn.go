@@ -14,16 +14,19 @@ import (
 	"github.com/xtls/xray-core/common/errors"
 )
 
-const asciiLetters = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+const (
+	asciiLetters  = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+	maxNoisePeers = 4096
+)
 
 type noiseConn struct {
 	net.PacketConn
-	config  *Config
-	script  *scriptEngine
-	noise   []scriptPacket
-	m       map[string]time.Time
-	mu      sync.Mutex
-	counter atomic.Uint32
+	config    *Config
+	script    *scriptEngine
+	m         map[string]time.Time
+	mu        sync.Mutex
+	closeOnce sync.Once
+	counter   atomic.Uint32
 }
 
 func NewConnClient(c *Config, raw net.PacketConn) (net.PacketConn, error) {
@@ -103,28 +106,57 @@ func (c *noiseConn) buildSegment(seg *Segment) []byte {
 }
 
 func (c *noiseConn) WriteTo(p []byte, addr net.Addr) (n int, err error) {
+	now := time.Now()
+	key := addr.String()
+
 	c.mu.Lock()
-	defer c.mu.Unlock()
+	t, exists := c.m[key]
+	needNoise := !exists || t.IsZero() || (c.config.ResetMax > 0 && now.After(t))
+	if !exists && len(c.m) >= maxNoisePeers {
+		if c.config.ResetMax > 0 {
+			for k, exp := range c.m {
+				if !exp.IsZero() && now.After(exp) {
+					delete(c.m, k)
+				}
+			}
+		}
+		if len(c.m) >= maxNoisePeers {
+			for k := range c.m {
+				delete(c.m, k)
+				break
+			}
+		}
+	}
+	c.m[key] = now.Add(time.Duration(crypto.RandBetween(c.config.ResetMin, c.config.ResetMax)) * time.Second)
+	c.mu.Unlock()
 
-	t := c.m[addr.String()]
-
-	if t.IsZero() || (c.config.ResetMax > 0 && time.Now().After(t)) {
+	if needNoise {
 		c.sendNoise(addr)
 	}
-
-	c.m[addr.String()] = time.Now().Add(time.Duration(crypto.RandBetween(c.config.ResetMin, c.config.ResetMax)) * time.Second)
 
 	return c.PacketConn.WriteTo(p, addr)
 }
 
+func (c *noiseConn) Close() error {
+	var err error
+	c.closeOnce.Do(func() {
+		if c.config != nil && c.script != nil {
+			c.config.releaseEngine(c.script)
+		}
+		if c.PacketConn != nil {
+			err = c.PacketConn.Close()
+		}
+	})
+	return err
+}
+
 func (c *noiseConn) sendNoise(addr net.Addr) {
 	if c.script != nil {
-		packets, err := c.script.packets(addr.String(), c.noise[:0])
+		packets, err := c.script.packets(addr.String(), nil)
 		if err != nil {
 			errors.LogWarningInner(context.Background(), err, "the noise script produced no packets")
 			return
 		}
-		c.noise = packets
 		for _, packet := range packets {
 			c.PacketConn.WriteTo(packet.packet, addr)
 			time.Sleep(packet.delay)

@@ -2,8 +2,12 @@ package xdns
 
 import (
 	"context"
+	goerrors "errors"
 	"io"
+	stdnet "net"
+	"strconv"
 	"sync"
+	"time"
 
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
@@ -15,6 +19,7 @@ type TCPResolver struct {
 	dialer *finalmask.Dialer
 
 	udpAddr *net.UDPAddr
+	conns   map[net.Conn]struct{}
 	readCh  chan []byte
 	sendCh  chan []byte
 	closeCh chan struct{}
@@ -30,6 +35,7 @@ func NewTCPResolver(config *ResolverProto, dialer *finalmask.Dialer) (Resolver, 
 	r := &TCPResolver{
 		dest:    dest,
 		dialer:  dialer,
+		conns:   make(map[net.Conn]struct{}),
 		readCh:  make(chan []byte),
 		sendCh:  make(chan []byte),
 		closeCh: make(chan struct{}),
@@ -50,13 +56,25 @@ func (r *TCPResolver) closed() bool {
 func (r *TCPResolver) setaddr(addr net.Addr) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if addr == nil {
+		r.udpAddr = &net.UDPAddr{}
+		return
+	}
 	switch v := addr.(type) {
 	case *net.TCPAddr:
 		r.udpAddr = &net.UDPAddr{IP: v.IP, Port: v.Port}
 	case *net.UDPAddr:
 		r.udpAddr = v
 	default:
-		panic(v)
+		if host, portStr, err := stdnet.SplitHostPort(addr.String()); err == nil {
+			if ip := net.ParseIP(host); ip != nil {
+				if port, err := strconv.Atoi(portStr); err == nil {
+					r.udpAddr = &net.UDPAddr{IP: ip, Port: port}
+					return
+				}
+			}
+		}
+		r.udpAddr = &net.UDPAddr{}
 	}
 }
 
@@ -74,24 +92,48 @@ func (r *TCPResolver) read(reader io.Reader, p []byte) (l int, err error) {
 	return l, nil
 }
 
+func (r *TCPResolver) registerConn(c net.Conn) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closed() || r.conns == nil {
+		return false
+	}
+	r.conns[c] = struct{}{}
+	return true
+}
+
+func (r *TCPResolver) unregisterConn(c net.Conn) {
+	r.mu.Lock()
+	if r.conns != nil {
+		delete(r.conns, c)
+	}
+	r.mu.Unlock()
+}
+
 func (r *TCPResolver) do(conn *net.Conn, buf *[4096 + 2]byte, p []byte) error {
 	var err error
 	if *conn == nil {
-		*conn, err = r.dialer.DialTCP(r.dest)
+		dialed, err := r.dialer.DialTCP(r.dest)
 		if err != nil {
-			*conn = nil
 			return err
 		}
-		r.setaddr((*conn).RemoteAddr())
+		if !r.registerConn(dialed) {
+			_ = dialed.Close()
+			return io.ErrClosedPipe
+		}
+		*conn = dialed
+		r.setaddr(dialed.RemoteAddr())
 	}
 
 	c := *conn
+	_ = c.SetDeadline(time.Now().Add(10 * time.Second))
 	l := len(p)
 	buf[0] = byte(l >> 8)
 	buf[1] = byte(l)
 	copy(buf[2:], p)
 	_, err = c.Write(buf[:2+len(p)])
 	if err != nil {
+		r.unregisterConn(c)
 		c.Close()
 		*conn = nil
 		return err
@@ -99,7 +141,9 @@ func (r *TCPResolver) do(conn *net.Conn, buf *[4096 + 2]byte, p []byte) error {
 
 	b := pool4K.Get().([]byte)
 	l, err = r.read(c, b)
+	_ = c.SetDeadline(time.Time{})
 	if err != nil {
+		r.unregisterConn(c)
 		c.Close()
 		*conn = nil
 		pool4K.Put(b[:cap(b)])
@@ -119,6 +163,7 @@ func (r *TCPResolver) worker() {
 	var conn net.Conn
 	defer func() {
 		if conn != nil {
+			r.unregisterConn(conn)
 			_ = conn.Close()
 		}
 	}()
@@ -136,7 +181,9 @@ func (r *TCPResolver) worker() {
 			}
 		}
 		if err := r.do(&conn, &buf, p); err != nil {
-			errors.LogErrorInner(context.Background(), err, "do err")
+			if !r.closed() && !goerrors.Is(err, io.EOF) {
+				errors.LogErrorInner(context.Background(), err, "do err")
+			}
 		}
 	}
 }
@@ -184,9 +231,16 @@ func (r *TCPResolver) Send(p []byte) {
 
 func (r *TCPResolver) Close() {
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	if r.closed() {
+		r.mu.Unlock()
 		return
 	}
 	close(r.closeCh)
+	conns := r.conns
+	r.conns = nil
+	r.mu.Unlock()
+
+	for c := range conns {
+		_ = c.Close()
+	}
 }

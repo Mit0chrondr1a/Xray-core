@@ -20,6 +20,7 @@ type udpCustomClient struct {
 	merged []byte
 	read   int
 	state  *stateStore
+	varsMu sync.Mutex
 	vars   map[string][]byte
 }
 
@@ -39,7 +40,9 @@ func (h *udpCustomClient) Match(b []byte, addr net.Addr) bool {
 	}
 	vars, ok := matchUDPItems(h.server, b, h.read, initial)
 	if ok {
+		h.varsMu.Lock()
 		h.vars = vars
+		h.varsMu.Unlock()
 		if h.state != nil {
 			h.state.set(udpStateKey(addr), vars)
 		}
@@ -110,15 +113,19 @@ func (c *udpCustomClientConn) WriteTo(p []byte, addr net.Addr) (n int, err error
 	ctx := newEvalContextWithAddrs(c.PacketConn.LocalAddr(), addr)
 	if vars, ok := c.header.state.get(udpStateKey(addr)); ok {
 		ctx.vars = cloneVars(vars)
-	} else if len(c.header.vars) > 0 {
-		ctx.vars = cloneVars(c.header.vars)
+	} else {
+		c.header.varsMu.Lock()
+		if len(c.header.vars) > 0 {
+			ctx.vars = cloneVars(c.header.vars)
+		}
+		c.header.varsMu.Unlock()
 	}
 	evaluated, err := evaluateUDPItemsWithContext(c.header.client, ctx)
 	if err != nil {
 		errors.LogErrorInner(context.Background(), err, "[mask] drop packet to ", addr, " with size ", len(p))
 		return 0, nil
 	}
-	if len(evaluated) != len(c.header.merged) {
+	if len(evaluated) != len(c.header.merged) || len(evaluated)+len(p) > len(b) {
 		errors.LogError(context.Background(), "[mask] drop packet to ", addr, " with size ", len(p), " > header size mismatch")
 		return 0, nil
 	}
@@ -140,6 +147,7 @@ type udpCustomServer struct {
 	merged []byte
 	read   int
 	state  *stateStore
+	varsMu sync.Mutex
 	vars   map[string][]byte
 }
 
@@ -159,7 +167,9 @@ func (h *udpCustomServer) Match(b []byte, addr net.Addr) bool {
 	}
 	vars, ok := matchUDPItems(h.client, b, h.read, initial)
 	if ok {
+		h.varsMu.Lock()
 		h.vars = vars
+		h.varsMu.Unlock()
 		if h.state != nil {
 			h.state.set(udpStateKey(addr), vars)
 		}
@@ -230,15 +240,19 @@ func (c *udpCustomServerConn) WriteTo(p []byte, addr net.Addr) (n int, err error
 	ctx := newEvalContextWithAddrs(c.PacketConn.LocalAddr(), addr)
 	if vars, ok := c.header.state.get(udpStateKey(addr)); ok {
 		ctx.vars = cloneVars(vars)
-	} else if len(c.header.vars) > 0 {
-		ctx.vars = cloneVars(c.header.vars)
+	} else {
+		c.header.varsMu.Lock()
+		if len(c.header.vars) > 0 {
+			ctx.vars = cloneVars(c.header.vars)
+		}
+		c.header.varsMu.Unlock()
 	}
 	evaluated, err := evaluateUDPItemsWithContext(c.header.server, ctx)
 	if err != nil {
 		errors.LogErrorInner(context.Background(), err, "[mask] drop packet to ", addr, " with size ", len(p))
 		return 0, nil
 	}
-	if len(evaluated) != len(c.header.merged) {
+	if len(evaluated) != len(c.header.merged) || len(evaluated)+len(p) > len(b) {
 		errors.LogError(context.Background(), "[mask] drop packet to ", addr, " with size ", len(p), " > header size mismatch")
 		return 0, nil
 	}
@@ -310,14 +324,16 @@ func udpStateKey(addr net.Addr) string {
 
 type udpCustomStandaloneClientConn struct {
 	net.PacketConn
-	client []*UDPItem
-	server []*UDPItem
-	state  *stateStore
-	read   int
-	mu     sync.Mutex
-	once   sync.Once
-	queue  chan udpStandalonePacket
-	wait   map[string]*udpStandaloneWaiter
+	client    []*UDPItem
+	server    []*UDPItem
+	state     *stateStore
+	read      int
+	mu        sync.Mutex
+	once      sync.Once
+	closeOnce sync.Once
+	closeCh   chan struct{}
+	queue     chan udpStandalonePacket
+	wait      map[string][]*udpStandaloneWaiter
 }
 
 type udpStandalonePacket struct {
@@ -344,8 +360,9 @@ func NewConnClientUDPStandalone(c *UDPStandaloneConfig, raw net.PacketConn) (net
 		server:     c.Server,
 		state:      newStateStore(5 * time.Second),
 		read:       read,
+		closeCh:    make(chan struct{}),
 		queue:      make(chan udpStandalonePacket, 16),
-		wait:       make(map[string]*udpStandaloneWaiter),
+		wait:       make(map[string][]*udpStandaloneWaiter),
 	}, nil
 }
 
@@ -385,12 +402,35 @@ func (c *udpCustomStandaloneClientConn) WriteTo(p []byte, addr net.Addr) (n int,
 			c.unregisterWaiter(key, waiter)
 			return 0, err
 		}
-		if err := <-waiter.done; err != nil {
-			return 0, err
+		timer := time.NewTimer(5 * time.Second)
+		defer timer.Stop()
+		select {
+		case err := <-waiter.done:
+			if err != nil {
+				return 0, err
+			}
+		case <-c.closeCh:
+			c.unregisterWaiter(key, waiter)
+			return 0, net.ErrClosed
+		case <-timer.C:
+			c.unregisterWaiter(key, waiter)
+			return 0, context.DeadlineExceeded
 		}
 	}
 
 	return c.PacketConn.WriteTo(p, addr)
+}
+
+func (c *udpCustomStandaloneClientConn) Close() error {
+	var err error
+	c.closeOnce.Do(func() {
+		close(c.closeCh)
+		c.failWaiters(net.ErrClosed)
+		if c.PacketConn != nil {
+			err = c.PacketConn.Close()
+		}
+	})
+	return err
 }
 
 func (c *udpCustomStandaloneClientConn) ensureReader() {
@@ -405,15 +445,24 @@ func (c *udpCustomStandaloneClientConn) registerWaiter(key string, vars map[stri
 		done: make(chan error, 1),
 	}
 	c.mu.Lock()
-	c.wait[key] = waiter
+	c.wait[key] = append(c.wait[key], waiter)
 	c.mu.Unlock()
 	return waiter
 }
 
 func (c *udpCustomStandaloneClientConn) unregisterWaiter(key string, waiter *udpStandaloneWaiter) {
 	c.mu.Lock()
-	if c.wait[key] == waiter {
+	list := c.wait[key]
+	for i, w := range list {
+		if w == waiter {
+			list = append(list[:i], list[i+1:]...)
+			break
+		}
+	}
+	if len(list) == 0 {
 		delete(c.wait, key)
+	} else {
+		c.wait[key] = list
 	}
 	c.mu.Unlock()
 }
@@ -424,7 +473,10 @@ func (c *udpCustomStandaloneClientConn) readerLoop(queue chan udpStandalonePacke
 		n, addr, err := c.PacketConn.ReadFrom(buf)
 		if err != nil {
 			c.failWaiters(err)
-			queue <- udpStandalonePacket{addr: addr, err: err}
+			select {
+			case queue <- udpStandalonePacket{addr: addr, err: err}:
+			case <-c.closeCh:
+			}
 			close(queue)
 			return
 		}
@@ -432,41 +484,66 @@ func (c *udpCustomStandaloneClientConn) readerLoop(queue chan udpStandalonePacke
 		if c.tryCompleteHandshake(addr, data) {
 			continue
 		}
-		queue <- udpStandalonePacket{data: data, addr: addr}
+		select {
+		case queue <- udpStandalonePacket{data: data, addr: addr}:
+		case <-c.closeCh:
+			close(queue)
+			return
+		}
 	}
 }
 
 func (c *udpCustomStandaloneClientConn) tryCompleteHandshake(addr net.Addr, data []byte) bool {
+	if len(data) != c.read {
+		return false
+	}
 	key := udpStateKey(addr)
 	c.mu.Lock()
-	waiter, ok := c.wait[key]
+	waiters := append([]*udpStandaloneWaiter(nil), c.wait[key]...)
 	c.mu.Unlock()
-	if !ok || len(data) != c.read {
+	if len(waiters) == 0 {
 		return false
 	}
 
-	vars, matched := matchUDPItems(c.server, data, c.read, waiter.vars)
+	var matchedVars map[string][]byte
+	matched := false
+	for _, waiter := range waiters {
+		if vars, ok := matchUDPItems(c.server, data, c.read, waiter.vars); ok {
+			matchedVars = vars
+			matched = true
+			break
+		}
+	}
 	if !matched {
 		return false
 	}
 
-	c.state.set(key, vars)
+	c.state.set(key, matchedVars)
 	c.mu.Lock()
-	if c.wait[key] == waiter {
-		delete(c.wait, key)
-	}
+	allWaiters := c.wait[key]
+	delete(c.wait, key)
 	c.mu.Unlock()
-	waiter.done <- nil
+	for _, w := range allWaiters {
+		select {
+		case w.done <- nil:
+		default:
+		}
+	}
 	return true
 }
 
 func (c *udpCustomStandaloneClientConn) failWaiters(err error) {
 	c.mu.Lock()
 	waiters := c.wait
-	c.wait = make(map[string]*udpStandaloneWaiter)
+	c.wait = make(map[string][]*udpStandaloneWaiter)
 	c.mu.Unlock()
-	for _, waiter := range waiters {
-		waiter.done <- err
+	for _, list := range waiters {
+		for _, waiter := range list {
+			select {
+			case waiter.done <- err:
+			default:
+			}
+		}
 	}
 }
 

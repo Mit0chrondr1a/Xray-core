@@ -29,6 +29,8 @@ func clientIDToAddr(clientID [8]byte) *net.UDPAddr {
 	return &net.UDPAddr{IP: ip}
 }
 
+const maxXICMPRecords = 8192
+
 type record struct {
 	id   int
 	seq  int
@@ -37,14 +39,33 @@ type record struct {
 }
 
 type xicmpConnServer struct {
-	icmp4   *icmp.PacketConn
-	icmp6   *icmp.PacketConn
-	ips     map[netip.Addr]struct{}
-	rec     map[string]record
-	readCh  chan packet
-	closeCh chan struct{}
-	wg      sync.WaitGroup
-	mu      sync.Mutex
+	icmp4     *icmp.PacketConn
+	icmp6     *icmp.PacketConn
+	ips       map[netip.Addr]struct{}
+	rec       map[string]record
+	readCh    chan packet
+	closeCh   chan struct{}
+	closeOnce sync.Once
+	wg        sync.WaitGroup
+	mu        sync.Mutex
+}
+
+func (c *xicmpConnServer) upsertRecord(key string, rec record) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if _, exists := c.rec[key]; !exists && len(c.rec) >= maxXICMPRecords {
+		now := time.Now()
+		for k, r := range c.rec {
+			if now.Sub(r.last) > time.Minute {
+				delete(c.rec, k)
+			}
+		}
+		if len(c.rec) >= maxXICMPRecords {
+			return false
+		}
+	}
+	c.rec[key] = rec
+	return true
 }
 
 func NewConnServer(c *Config) (net.PacketConn, error) {
@@ -54,6 +75,7 @@ func NewConnServer(c *Config) (net.PacketConn, error) {
 	}
 	icmp6, err := icmp.ListenPacket("ip6:ipv6-icmp", "::")
 	if err != nil {
+		_ = icmp4.Close()
 		return nil, err
 	}
 
@@ -164,14 +186,14 @@ func (c *xicmpConnServer) recv4() {
 
 		cAddr := clientIDToAddr([8]byte(echo.Data[:8]))
 
-		c.mu.Lock()
-		c.rec[cAddr.String()] = record{
+		if !c.upsertRecord(cAddr.String(), record{
 			id:   echo.ID,
 			seq:  echo.Seq,
 			addr: addr,
 			last: time.Now(),
+		}) {
+			continue
 		}
-		c.mu.Unlock()
 
 		p := pool.Get().([]byte)[:len(echo.Data[8:])]
 		copy(p, echo.Data[8:])
@@ -182,7 +204,7 @@ func (c *xicmpConnServer) recv4() {
 			addr: cAddr,
 		}:
 		case <-c.closeCh:
-			pool.Put(p)
+			pool.Put(p[:cap(p)])
 			return
 		}
 	}
@@ -244,14 +266,14 @@ func (c *xicmpConnServer) recv6() {
 
 		cAddr := clientIDToAddr([8]byte(echo.Data[:8]))
 
-		c.mu.Lock()
-		c.rec[cAddr.String()] = record{
+		if !c.upsertRecord(cAddr.String(), record{
 			id:   echo.ID,
 			seq:  echo.Seq,
 			addr: addr,
 			last: time.Now(),
+		}) {
+			continue
 		}
-		c.mu.Unlock()
 
 		p := pool.Get().([]byte)[:len(echo.Data[8:])]
 		copy(p, echo.Data[8:])
@@ -262,7 +284,7 @@ func (c *xicmpConnServer) recv6() {
 			addr: cAddr,
 		}:
 		case <-c.closeCh:
-			pool.Put(p)
+			pool.Put(p[:cap(p)])
 			return
 		}
 	}
@@ -273,7 +295,7 @@ func (c *xicmpConnServer) ReadFrom(p []byte) (n int, addr net.Addr, err error) {
 	if ok {
 		if packet.p != nil {
 			n = copy(p, packet.p)
-			pool.Put(packet.p)
+			pool.Put(packet.p[:cap(packet.p)])
 		}
 		return n, packet.addr, packet.err
 	}
@@ -300,7 +322,7 @@ func (c *xicmpConnServer) WriteTo(p []byte, addr net.Addr) (n int, err error) {
 	// errors.LogDebug(context.Background(), "id ", r.id, " seq ", r.seq, " addr ", r.addr)
 
 	b := pool.Get().([]byte)[:finalmask.UDPSize]
-	defer pool.Put(b)
+	defer pool.Put(b[:cap(b)])
 
 	copy(b[8:], p)
 
@@ -320,16 +342,15 @@ func (c *xicmpConnServer) WriteTo(p []byte, addr net.Addr) (n int, err error) {
 }
 
 func (c *xicmpConnServer) Close() error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.closed() {
-		return nil
-	}
-	close(c.closeCh)
-	_ = c.icmp4.Close()
-	_ = c.icmp6.Close()
-	c.wg.Wait()
-	close(c.readCh)
+	c.closeOnce.Do(func() {
+		c.mu.Lock()
+		close(c.closeCh)
+		c.mu.Unlock()
+		_ = c.icmp4.Close()
+		_ = c.icmp6.Close()
+		c.wg.Wait()
+		close(c.readCh)
+	})
 	return nil
 }
 

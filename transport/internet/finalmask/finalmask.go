@@ -75,12 +75,13 @@ func (fm *FinalMask) DialTCP(ctx context.Context, dest net.Destination) (net.Con
 			return nil, err
 		}
 	}
+	dialCtx := context.WithoutCancel(ctx)
 	dialer := &Dialer{
 		DialTCP: func(dest net.Destination) (net.Conn, error) {
-			return fm.dialTCP(ctx, dest)
+			return fm.dialTCP(dialCtx, dest)
 		},
 		DialUDP: func(dest net.Destination) (net.Conn, error) {
-			conn, addr, err := fm.dialUDP(ctx, dest)
+			conn, addr, err := fm.dialUDP(dialCtx, dest)
 			if err != nil {
 				return nil, err
 			}
@@ -167,12 +168,13 @@ func (fm *FinalMask) DialUDP(ctx context.Context, dest net.Destination) (net.Con
 			return nil, err
 		}
 	}
+	dialCtx := context.WithoutCancel(ctx)
 	dialer := &Dialer{
 		DialTCP: func(dest net.Destination) (net.Conn, error) {
-			return fm.dialTCP(ctx, dest)
+			return fm.dialTCP(dialCtx, dest)
 		},
 		DialUDP: func(dest net.Destination) (net.Conn, error) {
-			conn, addr, err := fm.dialUDP(ctx, dest)
+			conn, addr, err := fm.dialUDP(dialCtx, dest)
 			if err != nil {
 				return nil, err
 			}

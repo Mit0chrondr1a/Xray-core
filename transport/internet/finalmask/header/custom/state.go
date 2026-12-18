@@ -5,6 +5,8 @@ import (
 	"time"
 )
 
+const maxStateStoreEntries = 4096
+
 type stateEntry struct {
 	vars      map[string][]byte
 	expiresAt time.Time
@@ -39,12 +41,36 @@ func (s *stateStore) get(key string) (map[string][]byte, bool) {
 }
 
 func (s *stateStore) set(key string, vars map[string][]byte) {
+	now := time.Now()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	if _, exists := s.entries[key]; !exists && len(s.entries) >= maxStateStoreEntries {
+		for k, e := range s.entries {
+			if !e.expiresAt.IsZero() && now.After(e.expiresAt) {
+				delete(s.entries, k)
+			}
+		}
+		if len(s.entries) >= maxStateStoreEntries {
+			var oldestKey string
+			var oldestTime time.Time
+			var hasOldest bool
+			for k, e := range s.entries {
+				if !hasOldest || e.expiresAt.Before(oldestTime) {
+					oldestKey = k
+					oldestTime = e.expiresAt
+					hasOldest = true
+				}
+			}
+			if hasOldest {
+				delete(s.entries, oldestKey)
+			}
+		}
+	}
+
 	s.entries[key] = stateEntry{
 		vars:      cloneVars(vars),
-		expiresAt: time.Now().Add(s.ttl),
+		expiresAt: now.Add(s.ttl),
 	}
 }
 

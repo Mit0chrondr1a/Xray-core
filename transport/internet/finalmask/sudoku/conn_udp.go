@@ -15,7 +15,12 @@ type udpConn struct {
 	pMin   int
 	pMax   int
 
-	readBuf []byte
+	readBuf   []byte
+	decodeBuf []byte
+	hintsBuf  []byte
+
+	writeCodec *codec
+	encodeBuf  []byte
 
 	readMu  sync.Mutex
 	writeMu sync.Mutex
@@ -29,11 +34,15 @@ func NewUDPConn(raw net.PacketConn, config *Config) (net.PacketConn, error) {
 
 	pMin, pMax := normalizedPadding(config)
 	return &udpConn{
-		conn:    raw,
-		tables:  tables,
-		pMin:    pMin,
-		pMax:    pMax,
-		readBuf: make([]byte, 65535),
+		conn:       raw,
+		tables:     tables,
+		pMin:       pMin,
+		pMax:       pMax,
+		readBuf:    make([]byte, 65535),
+		decodeBuf:  make([]byte, 0, 2048),
+		hintsBuf:   make([]byte, 0, 4),
+		writeCodec: newCodec(tables, pMin, pMax),
+		encodeBuf:  make([]byte, 0, 12*1024),
 	}, nil
 }
 
@@ -47,10 +56,11 @@ func (c *udpConn) ReadFrom(p []byte) (n int, addr net.Addr, err error) {
 			return n, addr, err
 		}
 
-		decoded := make([]byte, 0, n/4+1)
-		hints := make([]byte, 0, 4)
 		tableIndex := 0
-		hints, decoded, err = decodeBytes(c.tables, &tableIndex, c.readBuf[:n], hints, decoded)
+		var hints, decoded []byte
+		hints, decoded, err = decodeBytes(c.tables, &tableIndex, c.readBuf[:n], c.hintsBuf[:0], c.decodeBuf[:0])
+		c.hintsBuf = hints[:0]
+		c.decodeBuf = decoded[:0]
 		if err != nil {
 			errors.LogErrorInner(context.Background(), err, "drop packet from ", addr, " with size ", n)
 			continue
@@ -73,11 +83,16 @@ func (c *udpConn) WriteTo(p []byte, addr net.Addr) (n int, err error) {
 	defer c.writeMu.Unlock()
 
 	// UDP decoding restarts at table 0 for every datagram, so encoding must do the same.
-	encoded, err := newCodec(c.tables, c.pMin, c.pMax).encode(p)
+	c.writeCodec.tableIndex = 0
+	if c.pMin != c.pMax {
+		c.writeCodec.paddingChance = pickPaddingChance(c.writeCodec.rng, c.pMin, c.pMax)
+	}
+	encoded, err := c.writeCodec.encodeInto(p, c.encodeBuf)
 	if err != nil {
 		errors.LogErrorInner(context.Background(), err, "drop packet to ", addr, " with size ", len(p))
 		return 0, nil
 	}
+	c.encodeBuf = encoded[:0]
 
 	_, err = c.conn.WriteTo(encoded, addr)
 	if err != nil {

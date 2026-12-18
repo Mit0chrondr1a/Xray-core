@@ -18,6 +18,7 @@ const (
 
 type scriptEngine struct {
 	pool *xlua.Pool
+	refs int
 }
 
 type scriptPacket struct {
@@ -25,7 +26,6 @@ type scriptPacket struct {
 	delay  time.Duration
 }
 
-// TODO: close the pool of a mask whose inbound or outbound the API removed.
 var (
 	scriptsMu sync.Mutex
 	scripts   = make(map[*Config]*scriptEngine)
@@ -36,6 +36,7 @@ func (c *Config) engine() (*scriptEngine, error) {
 	defer scriptsMu.Unlock()
 
 	if engine := scripts[c]; engine != nil {
+		engine.refs++
 		return engine, nil
 	}
 
@@ -43,8 +44,30 @@ func (c *Config) engine() (*scriptEngine, error) {
 	if err != nil {
 		return nil, err
 	}
+	engine.refs = 1
 	scripts[c] = engine
 	return engine, nil
+}
+
+func (c *Config) releaseEngine(engine *scriptEngine) {
+	if c == nil || engine == nil {
+		return
+	}
+	scriptsMu.Lock()
+	if cur := scripts[c]; cur != engine {
+		scriptsMu.Unlock()
+		return
+	}
+	engine.refs--
+	shouldClose := engine.refs <= 0
+	if shouldClose {
+		delete(scripts, c)
+	}
+	scriptsMu.Unlock()
+
+	if shouldClose && engine.pool != nil {
+		engine.pool.Close()
+	}
 }
 
 func newScriptEngine(script string) (*scriptEngine, error) {
