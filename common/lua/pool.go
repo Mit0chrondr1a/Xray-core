@@ -9,11 +9,14 @@ import (
 	glua "github.com/yuin/gopher-lua"
 )
 
-const maxIdleStates = 16
+const (
+	maxIdleStates   = 16
+	maxActiveStates = 64
+)
 
-// Pool lends each state to one caller at a time. It grows on contention and
-// keeps up to maxIdleStates idle states until Close. Acquire/Release callers
-// decide reusability; WithState uses its callback's error.
+// Pool lends each state to one caller at a time. It waits on a bounded active
+// semaphore when maxActiveStates are in use and keeps up to maxIdleStates idle
+// states until Close.
 type Pool struct {
 	ctx     context.Context
 	cancel  context.CancelFunc
@@ -22,6 +25,7 @@ type Pool struct {
 	factory LStateFactory
 	idle    []*glua.LState
 	top     int
+	sem     chan struct{}
 
 	mu     sync.Mutex
 	active sync.WaitGroup
@@ -42,10 +46,18 @@ func NewPool(ctx context.Context, timeout time.Duration, factory LStateFactory) 
 		return nil, err
 	}
 
-	return &Pool{ctx: poolCtx, cancel: cancel, timeout: timeout, factory: factory, idle: []*glua.LState{state}, top: state.GetTop()}, nil
+	return &Pool{
+		ctx:     poolCtx,
+		cancel:  cancel,
+		timeout: timeout,
+		factory: factory,
+		idle:    []*glua.LState{state},
+		top:     state.GetTop(),
+		sem:     make(chan struct{}, maxActiveStates),
+	}, nil
 }
 
-// Acquire returns an initialized exclusive state, growing the pool if necessary.
+// Acquire returns an initialized exclusive state, bounded by maxActiveStates.
 // ctx is passed to the factory for state creation; nil uses the pool context.
 func (p *Pool) Acquire(ctx context.Context) (*glua.LState, error) {
 	p.mu.Lock()
@@ -63,6 +75,41 @@ func (p *Pool) Acquire(ctx context.Context) (*glua.LState, error) {
 		p.mu.Unlock()
 		return nil, err
 	}
+	sem := p.sem
+	p.mu.Unlock()
+
+	if sem != nil {
+		select {
+		case sem <- struct{}{}:
+		case <-p.ctx.Done():
+			return nil, p.ctx.Err()
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+
+	releaseSem := func() {
+		if sem != nil {
+			<-sem
+		}
+	}
+
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		releaseSem()
+		return nil, errors.New("Lua pool is closed")
+	}
+	if err := p.ctx.Err(); err != nil {
+		p.mu.Unlock()
+		releaseSem()
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		p.mu.Unlock()
+		releaseSem()
+		return nil, err
+	}
 
 	p.active.Add(1)
 
@@ -76,11 +123,9 @@ func (p *Pool) Acquire(ctx context.Context) (*glua.LState, error) {
 	}
 	p.mu.Unlock()
 
-	// TODO: Limit the total number of states. When the limit is reached, wait
-	// for a Release instead of creating another state; allow the wait to be
-	// cancelled by the caller or by Close.
 	state, err := p.factory(ctx)
 	if err != nil {
+		releaseSem()
 		p.active.Done()
 		return nil, err
 	}
@@ -131,6 +176,9 @@ func (p *Pool) Release(state *glua.LState, reusable bool) {
 		state.Close()
 	}
 
+	if p.sem != nil {
+		<-p.sem
+	}
 	p.active.Done()
 }
 

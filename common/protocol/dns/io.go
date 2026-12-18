@@ -13,11 +13,15 @@ import (
 
 func PackMessage(msg *dnsmessage.Message) (*buf.Buffer, error) {
 	buffer := buf.New()
-	rawBytes := buffer.Extend(buf.Size)
+	rawBytes := buffer.ExtendNoClear(buf.Size)
 	packed, err := msg.AppendPack(rawBytes[:0])
 	if err != nil {
 		buffer.Release()
 		return nil, err
+	}
+	if len(packed) > buf.Size {
+		buffer.Release()
+		return buf.FromBytes(packed), nil
 	}
 	buffer.Resize(0, int32(len(packed)))
 	return buffer, nil
@@ -101,6 +105,7 @@ func (r *TCPReader) ReadMessage() (*buf.Buffer, error) {
 	}
 	b := buf.New()
 	if _, err := b.ReadFullFrom(r.reader, int32(size)); err != nil {
+		b.Release()
 		return nil, err
 	}
 	return b, nil
@@ -120,9 +125,12 @@ type MessageWriter interface {
 
 type UDPWriter struct {
 	buf.Writer
+	sync.Mutex
 }
 
 func (w *UDPWriter) WriteMessage(b *buf.Buffer) error {
+	w.Lock()
+	defer w.Unlock()
 	return w.WriteMultiBuffer(buf.MultiBuffer{b})
 }
 
@@ -133,6 +141,7 @@ type TCPWriter struct {
 
 func (w *TCPWriter) WriteMessage(b *buf.Buffer) error {
 	if b.IsEmpty() {
+		b.Release()
 		return nil
 	}
 

@@ -5,6 +5,7 @@ import (
 	go_errors "errors"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/xtls/xray-core/common"
@@ -34,7 +35,9 @@ type CacheController struct {
 	dirtyips map[string]*record
 
 	sync.RWMutex
+	closed        atomic.Bool
 	pub           *pubsub.Service
+	staleInflight sync.Map
 	cacheCleanup  *task.Periodic
 	highWatermark int
 	requestGroup  singleflight.Group
@@ -59,14 +62,26 @@ func NewCacheController(name string, disableCache bool, serveStale bool, serveEx
 
 // Close implements common.Closable.
 func (c *CacheController) Close() error {
+	c.closed.Store(true)
+	var errs []error
 	if c.cacheCleanup != nil {
-		return c.cacheCleanup.Close()
+		if err := c.cacheCleanup.Close(); err != nil {
+			errs = append(errs, err)
+		}
 	}
-	return nil
+	if c.pub != nil {
+		if err := c.pub.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Combine(errs...)
 }
 
 // CacheCleanup clears expired items from cache
 func (c *CacheController) CacheCleanup() error {
+	if c.closed.Load() {
+		return errors.New("closed")
+	}
 	expiredKeys, err := c.collectExpiredKeys()
 	if err != nil {
 		return err
@@ -314,7 +329,7 @@ func (c *CacheController) updateRecord(req *dnsRequest, rep *IPRecord) {
 
 	errors.LogInfo(context.Background(), c.name, " got answer: ", req.domain, " ", req.reqType, " -> ", rep.IP, ", rtt: ", rtt, ", lock: ", lockWait)
 
-	if !c.serveStale || c.serveExpiredTTL != 0 {
+	if (!c.serveStale || c.serveExpiredTTL != 0) && !c.closed.Load() {
 		common.Must(c.cacheCleanup.Start())
 	}
 }

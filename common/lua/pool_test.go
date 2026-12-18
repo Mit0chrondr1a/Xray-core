@@ -464,3 +464,33 @@ func BenchmarkPoolAcquireRelease(b *testing.B) {
 		pool.Release(state, true)
 	}
 }
+
+func TestPoolBoundsActiveStatesAndCancelsWaiters(t *testing.T) {
+	pool := newTestPool(t, context.Background(), time.Second, func(context.Context) (*glua.LState, error) {
+		return glua.NewState(), nil
+	})
+	pool.sem = make(chan struct{}, 2)
+
+	s1, err := pool.Acquire(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	s2, err := pool.Acquire(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	waitCtx, cancel := context.WithTimeout(context.Background(), 25*time.Millisecond)
+	defer cancel()
+	if _, err := pool.Acquire(waitCtx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Acquire while full = %v, want DeadlineExceeded", err)
+	}
+
+	pool.Release(s1, true)
+	s3, err := pool.Acquire(context.Background())
+	if err != nil {
+		t.Fatalf("Acquire after Release error = %v", err)
+	}
+	pool.Release(s2, true)
+	pool.Release(s3, true)
+}

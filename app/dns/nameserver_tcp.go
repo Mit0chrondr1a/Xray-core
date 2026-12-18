@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
@@ -45,10 +46,17 @@ func NewTCPNameServer(
 		if err != nil {
 			return nil, err
 		}
-
+		cc := common.ChainedClosable{}
+		if cw, ok := link.Writer.(common.Closable); ok {
+			cc = append(cc, cw)
+		}
+		if cr, ok := link.Reader.(common.Closable); ok {
+			cc = append(cc, cr)
+		}
 		return cnc.NewConnection(
 			cnc.ConnectionInputMulti(link.Writer),
 			cnc.ConnectionOutputMulti(link.Reader),
+			cnc.ConnectionOnClose(cc),
 		), nil
 	}
 
@@ -162,6 +170,7 @@ func (s *TCPNameServer) sendQuery(ctx context.Context, noResponseErrCh chan<- er
 
 			conn, err := s.dial(dnsCtx)
 			if err != nil {
+				b.Release()
 				errors.LogErrorInner(ctx, err, "failed to dial namesever")
 				if noResponseErrCh != nil {
 					noResponseErrCh <- err
@@ -169,9 +178,12 @@ func (s *TCPNameServer) sendQuery(ctx context.Context, noResponseErrCh chan<- er
 				return
 			}
 			defer conn.Close()
+			_ = conn.SetDeadline(deadline)
 			dnsReqBuf := buf.New()
+			defer dnsReqBuf.Release()
 			err = binary.Write(dnsReqBuf, binary.BigEndian, uint16(b.Len()))
 			if err != nil {
+				b.Release()
 				errors.LogErrorInner(ctx, err, "binary write failed")
 				if noResponseErrCh != nil {
 					noResponseErrCh <- err
@@ -179,6 +191,7 @@ func (s *TCPNameServer) sendQuery(ctx context.Context, noResponseErrCh chan<- er
 				return
 			}
 			_, err = dnsReqBuf.Write(b.Bytes())
+			b.Release()
 			if err != nil {
 				errors.LogErrorInner(ctx, err, "buffer write failed")
 				if noResponseErrCh != nil {
@@ -186,7 +199,6 @@ func (s *TCPNameServer) sendQuery(ctx context.Context, noResponseErrCh chan<- er
 				}
 				return
 			}
-			b.Release()
 
 			_, err = conn.Write(dnsReqBuf.Bytes())
 			if err != nil {
@@ -196,12 +208,10 @@ func (s *TCPNameServer) sendQuery(ctx context.Context, noResponseErrCh chan<- er
 				}
 				return
 			}
-			dnsReqBuf.Release()
 
 			respBuf := buf.New()
-			defer respBuf.Release()
-			n, err := respBuf.ReadFullFrom(conn, 2)
-			if err != nil && n == 0 {
+			defer func() { respBuf.Release() }()
+			if _, err := respBuf.ReadFullFrom(conn, 2); err != nil {
 				errors.LogErrorInner(ctx, err, "failed to read response length")
 				if noResponseErrCh != nil {
 					noResponseErrCh <- err
@@ -217,10 +227,14 @@ func (s *TCPNameServer) sendQuery(ctx context.Context, noResponseErrCh chan<- er
 				}
 				return
 			}
-			respBuf.Clear()
-			n, err = respBuf.ReadFullFrom(conn, int32(length))
-			if err != nil && n == 0 {
-				errors.LogErrorInner(ctx, err, "failed to read response length")
+			if int32(length) > respBuf.Cap() {
+				respBuf.Release()
+				respBuf = buf.NewWithSize(int32(length))
+			} else {
+				respBuf.Clear()
+			}
+			if _, err := respBuf.ReadFullFrom(conn, int32(length)); err != nil {
+				errors.LogErrorInner(ctx, err, "failed to read response payload")
 				if noResponseErrCh != nil {
 					noResponseErrCh <- err
 				}

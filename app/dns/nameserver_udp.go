@@ -34,6 +34,7 @@ type ClassicNameServer struct {
 	requestsCleanup *task.Periodic
 	reqID           uint32
 	clientIP        net.IP
+	closed          bool
 }
 
 type udpDnsRequest struct {
@@ -120,7 +121,7 @@ func (s *ClassicNameServer) RequestsCleanup() error {
 	s.Lock()
 	defer s.Unlock()
 
-	if len(s.requests) == 0 {
+	if s.closed || len(s.requests) == 0 {
 		return errors.New(s.Name(), " nothing to do. stopping...")
 	}
 
@@ -190,6 +191,10 @@ func (s *ClassicNameServer) newReqID() uint16 {
 
 func (s *ClassicNameServer) addPendingRequest(req *udpDnsRequest) {
 	s.Lock()
+	if s.closed {
+		s.Unlock()
+		return
+	}
 	id := req.msg.ID
 	req.expire = time.Now().Add(time.Second * 8)
 	s.requests[id] = req
@@ -245,6 +250,9 @@ func (s *ClassicNameServer) QueryIP(ctx context.Context, domain string, option d
 
 // Close implements common.Closable.
 func (s *ClassicNameServer) Close() error {
+	s.Lock()
+	s.closed = true
+	s.Unlock()
 	var errs []error
 	if s.udpServer != nil {
 		s.udpServer.RemoveRay()

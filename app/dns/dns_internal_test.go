@@ -2,6 +2,7 @@ package dns
 
 import (
 	"context"
+	"errors"
 	"net/url"
 	"sync/atomic"
 	"testing"
@@ -10,6 +11,7 @@ import (
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/net"
 	feature_dns "github.com/xtls/xray-core/features/dns"
+	"golang.org/x/net/dns/dnsmessage"
 )
 
 // fakeServer stands in for any name server that is not the system resolver.
@@ -116,5 +118,54 @@ func TestDNSCloseClosesClosableServers(t *testing.T) {
 	time.Sleep(10 * time.Millisecond)
 	if err := udpSrv.Close(); err != nil {
 		t.Fatalf("second udpSrv.Close() error = %v", err)
+	}
+}
+
+type mockCachedNameserver struct {
+	cc      *CacheController
+	onQuery func(ctx context.Context, errCh chan<- error, fqdn string, opt feature_dns.IPOption)
+}
+
+func (m *mockCachedNameserver) getCacheController() *CacheController { return m.cc }
+func (m *mockCachedNameserver) sendQuery(ctx context.Context, errCh chan<- error, fqdn string, opt feature_dns.IPOption) {
+	m.onQuery(ctx, errCh, fqdn, opt)
+}
+
+func TestMergeAndDoFetchPartialFamilySuccess(t *testing.T) {
+	opt := feature_dns.IPOption{IPv4Enable: true, IPv6Enable: true}
+
+	if _, _, err := merge(opt, nil, nil); !errors.Is(err, errRecordNotFound) {
+		t.Fatalf("merge(nil, nil) err = %v, want errRecordNotFound", err)
+	}
+
+	rec4 := &IPRecord{
+		IP:     []net.IP{{1, 2, 3, 4}},
+		Expire: time.Now().Add(time.Minute),
+		RCode:  dnsmessage.RCodeSuccess,
+	}
+	ips, ttl, err := merge(opt, rec4, nil)
+	if err != nil || len(ips) != 1 || ttl <= 0 {
+		t.Fatalf("merge(rec4, nil) = (%v, %d, %v), want [1.2.3.4]", ips, ttl, err)
+	}
+
+	cc := NewCacheController("mock", false, false, 0)
+	defer cc.Close()
+	srv := &mockCachedNameserver{
+		cc: cc,
+		onQuery: func(ctx context.Context, errCh chan<- error, fqdn string, o feature_dns.IPOption) {
+			// AAAA fails immediately while A publishes shortly after.
+			errCh <- errors.New("ipv6 unreachable")
+			go func() {
+				time.Sleep(15 * time.Millisecond)
+				cc.updateRecord(&dnsRequest{reqType: dnsmessage.TypeA, domain: fqdn, start: time.Now()}, rec4)
+			}()
+		},
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	gotIPs, _, qerr := queryIP(ctx, srv, "example.com", opt)
+	if qerr != nil || len(gotIPs) != 1 || !gotIPs[0].Equal(net.IP{1, 2, 3, 4}) {
+		t.Fatalf("queryIP = (%v, %v), want [1.2.3.4]", gotIPs, qerr)
 	}
 }

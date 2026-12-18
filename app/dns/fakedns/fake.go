@@ -2,8 +2,9 @@ package fakedns
 
 import (
 	"context"
+	"encoding/binary"
 	"math"
-	"math/big"
+	"net/netip"
 	"sync"
 	"time"
 
@@ -17,6 +18,7 @@ import (
 type Holder struct {
 	domainToIP cache.Lru
 	ipRange    *net.IPNet
+	basePrefix netip.Prefix
 	mu         sync.Mutex
 
 	config *FakeDnsPool
@@ -82,7 +84,15 @@ func (fkdns *Holder) initialize(ipPoolCidr string, lruSize int) error {
 	if _, ipRange, err = net.ParseCIDR(ipPoolCidr); err != nil {
 		return errors.New("Unable to parse CIDR for Fake DNS IP assignment").Base(err)
 	}
+	basePrefix, err := netip.ParsePrefix(ipPoolCidr)
+	if err != nil {
+		return errors.New("Unable to parse CIDR for Fake DNS IP assignment").Base(err)
+	}
+	basePrefix = basePrefix.Masked()
 
+	if lruSize <= 0 {
+		return errors.New("LRU size must be positive")
+	}
 	ones, bits := ipRange.Mask.Size()
 	rooms := bits - ones
 	if math.Log2(float64(lruSize)) >= float64(rooms) {
@@ -90,6 +100,7 @@ func (fkdns *Holder) initialize(ipPoolCidr string, lruSize int) error {
 	}
 	fkdns.domainToIP = cache.NewLru(lruSize)
 	fkdns.ipRange = ipRange
+	fkdns.basePrefix = basePrefix
 	return nil
 }
 
@@ -100,26 +111,52 @@ func (fkdns *Holder) GetFakeIPForDomain(domain string) []net.Address {
 	if v, ok := fkdns.domainToIP.Get(domain); ok {
 		return []net.Address{v.(net.Address)}
 	}
-	currentTimeMillis := uint64(time.Now().UnixMilli())
-	ones, bits := fkdns.ipRange.Mask.Size()
-	rooms := bits - ones
+	offset := uint64(time.Now().UnixMilli())
+	baseAddr := fkdns.basePrefix.Addr()
+	rooms := baseAddr.BitLen() - fkdns.basePrefix.Bits()
 	if rooms < 64 {
-		currentTimeMillis %= (uint64(1) << rooms)
+		offset %= (uint64(1) << rooms)
 	}
-	bigIntIP := big.NewInt(0).SetBytes(fkdns.ipRange.IP)
-	bigIntIP = bigIntIP.Add(bigIntIP, new(big.Int).SetUint64(currentTimeMillis))
+
 	var ip net.Address
-	for {
-		ip = net.IPAddress(bigIntIP.Bytes())
-
-		// if we run for a long time, we may go back to beginning and start seeing the IP in use
-		if _, ok := fkdns.domainToIP.PeekKeyFromValue(ip); !ok {
-			break
+	if baseAddr.Is4() {
+		a4 := baseAddr.As4()
+		base := binary.BigEndian.Uint32(a4[:])
+		var cur [4]byte
+		for {
+			binary.BigEndian.PutUint32(cur[:], base+uint32(offset))
+			if !fkdns.basePrefix.Contains(netip.AddrFrom4(cur)) {
+				offset = 0
+				binary.BigEndian.PutUint32(cur[:], base)
+			}
+			ip = net.IPAddress(cur[:])
+			if _, ok := fkdns.domainToIP.PeekKeyFromValue(ip); !ok {
+				break
+			}
+			offset++
 		}
-
-		bigIntIP = bigIntIP.Add(bigIntIP, big.NewInt(1))
-		if !fkdns.ipRange.Contains(bigIntIP.Bytes()) {
-			bigIntIP = big.NewInt(0).SetBytes(fkdns.ipRange.IP)
+	} else {
+		a16 := baseAddr.As16()
+		baseHi := binary.BigEndian.Uint64(a16[:8])
+		baseLo := binary.BigEndian.Uint64(a16[8:])
+		var cur [16]byte
+		for {
+			lo := baseLo + offset
+			hi := baseHi
+			if lo < baseLo {
+				hi++
+			}
+			binary.BigEndian.PutUint64(cur[:8], hi)
+			binary.BigEndian.PutUint64(cur[8:], lo)
+			if !fkdns.basePrefix.Contains(netip.AddrFrom16(cur)) {
+				offset = 0
+				cur = a16
+			}
+			ip = net.IPAddress(cur[:])
+			if _, ok := fkdns.domainToIP.PeekKeyFromValue(ip); !ok {
+				break
+			}
+			offset++
 		}
 	}
 	fkdns.domainToIP.Put(domain, ip)

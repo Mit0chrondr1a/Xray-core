@@ -94,7 +94,7 @@ end
 			}
 			defer engine.close()
 
-			ips, ttl, err := engine.query("good.example", option)
+			ips, ttl, err := engine.query(context.Background(), "good.example", option)
 			switch {
 			case tc.wantErr != nil:
 				if err != tc.wantErr {
@@ -116,7 +116,7 @@ end
 				}
 			}
 
-			ips, calls, err := engine.query("count.example", option)
+			ips, calls, err := engine.query(context.Background(), "count.example", option)
 			if err != nil || calls != tc.wantCalls || len(ips) != 1 || !ips[0].Equal(wantIP) {
 				t.Fatalf("next query = %v, calls %d, %v; want %v, calls %d", ips, calls, err, wantIP, tc.wantCalls)
 			}
@@ -265,7 +265,7 @@ func TestDNSScriptProgramSnapshot(t *testing.T) {
 	if err := engine.start(&DNS{ctx: context.Background()}); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := engine.query("example.com", featureDNS.IPOption{}); err == nil || !strings.Contains(err.Error(), "compiled") {
+	if _, _, err := engine.query(context.Background(), "example.com", featureDNS.IPOption{}); err == nil || !strings.Contains(err.Error(), "compiled") {
 		t.Fatalf("query error = %v, want compiled", err)
 	}
 }

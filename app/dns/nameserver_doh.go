@@ -69,13 +69,15 @@ func NewDoHNameServer(url *url.URL, dispatcher routing.Dispatcher, h2c bool, dis
 						dnsCtx = session.ContextWithMitmServerName(dnsCtx, url.Hostname())
 					}
 					link, err := dispatcher.Dispatch(dnsCtx, dest)
-					select {
-					case <-ctx.Done():
-						return nil, ctx.Err()
-					default:
-					}
 					if err != nil {
 						return nil, err
+					}
+					select {
+					case <-ctx.Done():
+						common.Close(link.Writer)
+						common.Interrupt(link.Reader)
+						return nil, ctx.Err()
+					default:
 					}
 					cc := common.ChainedClosable{}
 					if cw, ok := link.Writer.(common.Closable); ok {
@@ -102,10 +104,12 @@ func NewDoHNameServer(url *url.URL, dispatcher routing.Dispatcher, h2c bool, dis
 					}
 				}
 				if !h2c {
-					conn = utls.UClient(conn, &utls.Config{ServerName: url.Hostname()}, utls.HelloChrome_Auto)
-					if err := conn.(*utls.UConn).HandshakeContext(ctx); err != nil {
+					uconn := utls.UClient(conn, &utls.Config{ServerName: url.Hostname()}, utls.HelloChrome_Auto)
+					if err := uconn.HandshakeContext(ctx); err != nil {
+						_ = conn.Close()
 						return nil, err
 					}
+					conn = uconn
 				}
 				return conn, nil
 			},
@@ -206,6 +210,7 @@ func (s *DoHNameServer) sendQuery(ctx context.Context, noResponseErrCh chan<- er
 				return
 			}
 			resp, err := s.dohHTTPSContext(dnsCtx, b.Bytes())
+			b.Release()
 			if err != nil {
 				errors.LogErrorInner(ctx, err, "failed to retrieve response for ", fqdn)
 				if noResponseErrCh != nil {
@@ -247,7 +252,7 @@ func (s *DoHNameServer) dohHTTPSContext(ctx context.Context, b []byte) ([]byte, 
 
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		io.Copy(io.Discard, resp.Body) // flush resp.Body so that the conn is reusable
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64*1024)) // flush resp.Body so that the conn is reusable
 		return nil, fmt.Errorf("DOH server returned code %d", resp.StatusCode)
 	}
 

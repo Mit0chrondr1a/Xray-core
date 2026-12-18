@@ -8,7 +8,6 @@ import (
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/log"
 	"github.com/xtls/xray-core/common/net"
-	"github.com/xtls/xray-core/common/signal/pubsub"
 	"github.com/xtls/xray-core/features/dns"
 )
 
@@ -25,18 +24,28 @@ func queryIP(ctx context.Context, s CachedNameserver, domain string, option dns.
 	cache := s.getCacheController()
 	if !cache.disableCache {
 		if rec := cache.findRecords(fqdn); rec != nil {
-			ips, ttl, err := merge(option, rec.A, rec.AAAA)
-			if !go_errors.Is(err, errRecordNotFound) {
-				if ttl > 0 {
-					errors.LogDebugInner(ctx, err, cache.name, " cache HIT ", fqdn, " -> ", ips)
-					log.Record(&log.DNSLog{Server: cache.name, Domain: fqdn, Result: ips, Status: log.DNSCacheHit, Elapsed: 0, Error: err})
-					return ips, uint32(ttl), err
-				}
-				if cache.serveStale && (cache.serveExpiredTTL == 0 || cache.serveExpiredTTL < ttl) {
-					errors.LogDebugInner(ctx, err, cache.name, " cache OPTIMISTE ", fqdn, " -> ", ips)
-					log.Record(&log.DNSLog{Server: cache.name, Domain: fqdn, Result: ips, Status: log.DNSCacheOptimiste, Elapsed: 0, Error: err})
-					go pull(ctx, s, fqdn, option)
-					return ips, 1, err
+			need4 := option.IPv4Enable && rec.A == nil
+			need6 := option.IPv6Enable && rec.AAAA == nil
+			if !need4 && !need6 {
+				ips, ttl, err := merge(option, rec.A, rec.AAAA)
+				if !go_errors.Is(err, errRecordNotFound) {
+					if ttl > 0 {
+						errors.LogDebugInner(ctx, err, cache.name, " cache HIT ", fqdn, " -> ", ips)
+						log.Record(&log.DNSLog{Server: cache.name, Domain: fqdn, Result: ips, Status: log.DNSCacheHit, Elapsed: 0, Error: err})
+						return ips, uint32(ttl), err
+					}
+					if cache.serveStale && (cache.serveExpiredTTL == 0 || cache.serveExpiredTTL < ttl) {
+						errors.LogDebugInner(ctx, err, cache.name, " cache OPTIMISTE ", fqdn, " -> ", ips)
+						log.Record(&log.DNSLog{Server: cache.name, Domain: fqdn, Result: ips, Status: log.DNSCacheOptimiste, Elapsed: 0, Error: err})
+						inflightKey := cacheFamilyKey(fqdn, option)
+						if _, loaded := cache.staleInflight.LoadOrStore(inflightKey, struct{}{}); !loaded {
+							go func() {
+								defer cache.staleInflight.Delete(inflightKey)
+								pull(ctx, s, fqdn, option)
+							}()
+						}
+						return ips, 1, err
+					}
 				}
 			}
 		}
@@ -54,16 +63,21 @@ func pull(ctx context.Context, s CachedNameserver, fqdn string, option dns.IPOpt
 	fetch(nctx, s, fqdn, option)
 }
 
-func fetch(ctx context.Context, s CachedNameserver, fqdn string, option dns.IPOption) ([]net.IP, uint32, error) {
-	key := fqdn
+func cacheFamilyKey(fqdn string, option dns.IPOption) string {
 	switch {
 	case option.IPv4Enable && option.IPv6Enable:
-		key = key + "46"
+		return fqdn + "46"
 	case option.IPv4Enable:
-		key = key + "4"
+		return fqdn + "4"
 	case option.IPv6Enable:
-		key = key + "6"
+		return fqdn + "6"
+	default:
+		return fqdn
 	}
+}
+
+func fetch(ctx context.Context, s CachedNameserver, fqdn string, option dns.IPOption) ([]net.IP, uint32, error) {
+	key := cacheFamilyKey(fqdn, option)
 
 	v, _, _ := s.getCacheController().requestGroup.Do(key, func() (any, error) {
 		return doFetch(ctx, s, fqdn, option), nil
@@ -84,33 +98,41 @@ func doFetch(ctx context.Context, s CachedNameserver, fqdn string, option dns.IP
 	defer closeSubscribers(sub4, sub6)
 
 	noResponseErrCh := make(chan error, 2)
-	onEvent := func(sub *pubsub.Subscriber) (*IPRecord, error) {
-		if sub == nil {
-			return nil, nil
-		}
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case err := <-noResponseErrCh:
-			return nil, err
-		case msg := <-sub.Wait():
-			sub.Close()
-			return msg.(*IPRecord), nil // should panic
-		}
+	var waitCh4, waitCh6 <-chan interface{}
+	remaining := 0
+	if sub4 != nil {
+		waitCh4 = sub4.Wait()
+		remaining++
+	}
+	if sub6 != nil {
+		waitCh6 = sub6.Wait()
+		remaining++
 	}
 
 	start := time.Now()
 	s.sendQuery(ctx, noResponseErrCh, fqdn, option)
 
-	rec4, err4 := onEvent(sub4)
-	rec6, err6 := onEvent(sub6)
-
+	var rec4, rec6 *IPRecord
 	var errs []error
-	if err4 != nil {
-		errs = append(errs, err4)
-	}
-	if err6 != nil {
-		errs = append(errs, err6)
+	for remaining > 0 {
+		select {
+		case <-ctx.Done():
+			errs = append(errs, ctx.Err())
+			remaining = 0
+		case err := <-noResponseErrCh:
+			errs = append(errs, err)
+			remaining--
+		case msg := <-waitCh4:
+			rec4 = msg.(*IPRecord)
+			sub4.Close()
+			waitCh4 = nil
+			remaining--
+		case msg := <-waitCh6:
+			rec6 = msg.(*IPRecord)
+			sub6.Close()
+			waitCh6 = nil
+			remaining--
+		}
 	}
 
 	ips, ttl, err := merge(option, rec4, rec6, errs...)
@@ -130,41 +152,58 @@ func doFetch(ctx context.Context, s CachedNameserver, fqdn string, option dns.IP
 func merge(option dns.IPOption, rec4 *IPRecord, rec6 *IPRecord, errs ...error) ([]net.IP, int32, error) {
 	var allIPs []net.IP
 	var rTTL int32 = dns.DefaultTTL
+	hasTTL := false
 
 	mergeReq := option.IPv4Enable && option.IPv6Enable
 
 	if option.IPv4Enable {
 		ips, ttl, err := rec4.getIPs() // it's safe
-		if !mergeReq || go_errors.Is(err, errRecordNotFound) {
+		if !mergeReq {
 			return ips, ttl, err
 		}
-		if ttl < rTTL {
-			rTTL = ttl
-		}
 		if len(ips) > 0 {
+			hasTTL = true
+			if ttl < rTTL {
+				rTTL = ttl
+			}
 			allIPs = append(allIPs, ips...)
-		} else {
+		} else if !go_errors.Is(err, errRecordNotFound) {
+			hasTTL = true
+			if ttl < rTTL {
+				rTTL = ttl
+			}
 			errs = append(errs, err)
 		}
 	}
 
 	if option.IPv6Enable {
 		ips, ttl, err := rec6.getIPs() // it's safe
-		if !mergeReq || go_errors.Is(err, errRecordNotFound) {
+		if !mergeReq {
 			return ips, ttl, err
 		}
-		if ttl < rTTL {
-			rTTL = ttl
-		}
 		if len(ips) > 0 {
+			hasTTL = true
+			if ttl < rTTL {
+				rTTL = ttl
+			}
 			allIPs = append(allIPs, ips...)
-		} else {
+		} else if !go_errors.Is(err, errRecordNotFound) {
+			hasTTL = true
+			if ttl < rTTL {
+				rTTL = ttl
+			}
 			errs = append(errs, err)
 		}
 	}
 
 	if len(allIPs) > 0 {
 		return allIPs, rTTL, nil
+	}
+	if len(errs) == 0 {
+		return nil, 0, errRecordNotFound
+	}
+	if !hasTTL {
+		rTTL = 0
 	}
 	if len(errs) == 2 && go_errors.Is(errs[0], errs[1]) {
 		return nil, rTTL, errs[0]

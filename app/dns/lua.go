@@ -116,11 +116,23 @@ func newLuaClientQuery(L *lua.LState, client featureDNS.Client, pushIPs func(*lu
 			IPv6Enable: L.CheckBool(3),
 			FakeEnable: L.CheckBool(4),
 		}
-		if L.Context() == nil {
+		ctx := L.Context()
+		if ctx == nil {
 			L.RaiseError("dns.Query requires an active DNS query")
 			return 0
 		}
-		ips, ttl, err := client.LookupIP(string(domain), option)
+		var (
+			ips []net.IP
+			ttl uint32
+			err error
+		)
+		if err = ctx.Err(); err == nil {
+			if dnsClient, ok := client.(*DNS); ok {
+				ips, ttl, err = dnsClient.lookupIPContext(ctx, string(domain), option)
+			} else {
+				ips, ttl, err = client.LookupIP(string(domain), option)
+			}
+		}
 		pushIPs(L, ips)
 		xlua.PushNumber(L, ttl)
 		xlua.PushError(L, err)
