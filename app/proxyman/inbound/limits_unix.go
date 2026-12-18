@@ -52,8 +52,8 @@ func getMaxConnections() int {
 		}
 	}
 	var rlim syscall.Rlimit
-	if err := syscall.Getrlimit(syscall.RLIMIT_NOFILE, &rlim); err == nil {
-		return autoTuneMaxConnections(rlim.Cur)
+	if err := syscall.Getrlimit(syscall.RLIMIT_NOFILE, &rlim); err == nil && rlim.Cur > 0 {
+		return autoTuneMaxConnections(uint64(rlim.Cur))
 	}
 	return 65536
 }

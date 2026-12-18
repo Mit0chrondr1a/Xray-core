@@ -311,6 +311,7 @@ type udpWorker struct {
 
 	checker          *task.Periodic
 	activeConn       map[connID]*udpConn
+	closed           bool
 	sessionSemaphore chan struct{}
 
 	ctx context.Context
@@ -328,14 +329,18 @@ func (w *udpWorker) getConnection(id connID) (*udpConn, bool) {
 	return nil, false
 }
 
-func (w *udpWorker) createConnection(id connID) (*udpConn, bool) {
+func (w *udpWorker) createConnection(id connID) (*udpConn, bool, bool) {
 	w.Lock()
 	defer w.Unlock()
+
+	if w.closed {
+		return nil, false, true
+	}
 
 	// Re-check after acquiring write lock to avoid duplicate session creation.
 	if conn, found := w.activeConn[id]; found && !conn.done.Done() {
 		conn.updateActivity()
-		return conn, true
+		return conn, true, false
 	}
 
 	pReader, pWriter := pipe.New(pipe.DiscardOverflow(), pipe.WithSizeLimit(16*1024))
@@ -367,7 +372,7 @@ func (w *udpWorker) createConnection(id connID) (*udpConn, bool) {
 	w.activeConn[id] = conn
 
 	conn.updateActivity()
-	return conn, false
+	return conn, false, false
 }
 
 func (w *udpWorker) acquireSessionSlot(source net.Destination) bool {
@@ -411,7 +416,12 @@ func (w *udpWorker) callback(b *buf.Buffer, source net.Destination, originalDest
 		return
 	}
 
-	conn, existing := w.createConnection(id)
+	conn, existing, isClosed := w.createConnection(id)
+	if isClosed {
+		w.releaseSessionSlot()
+		b.Release()
+		return
+	}
 	if existing {
 		w.releaseSessionSlot()
 		_ = conn.writer.WriteMultiBuffer(buf.MultiBuffer{b})
@@ -535,7 +545,10 @@ func (w *udpWorker) Start() error {
 
 func (w *udpWorker) Close() error {
 	w.Lock()
-	defer w.Unlock()
+	w.closed = true
+	conns := w.activeConn
+	w.activeConn = make(map[connID]*udpConn)
+	w.Unlock()
 
 	var errs []interface{}
 
@@ -547,6 +560,12 @@ func (w *udpWorker) Close() error {
 
 	if w.checker != nil {
 		if err := w.checker.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+
+	for _, conn := range conns {
+		if err := conn.Close(); err != nil {
 			errs = append(errs, err)
 		}
 	}

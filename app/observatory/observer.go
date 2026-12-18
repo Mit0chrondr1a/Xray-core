@@ -39,7 +39,10 @@ type Observer struct {
 }
 
 func (o *Observer) GetObservation(ctx context.Context) (proto.Message, error) {
-	return &ObservationResult{Status: o.status}, nil
+	o.statusLock.Lock()
+	snapshot := slices.Clone(o.status)
+	o.statusLock.Unlock()
+	return &ObservationResult{Status: snapshot}, nil
 }
 
 func (o *Observer) Type() interface{} {
@@ -61,6 +64,20 @@ func (o *Observer) Close() error {
 	return nil
 }
 
+func (o *Observer) sleepWithDone(d time.Duration) bool {
+	if d <= 0 {
+		return !o.finished.Done()
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-o.finished.Wait():
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
 func (o *Observer) background() {
 	for !o.finished.Done() {
 		hs, ok := o.ohm.(outbound.HandlerSelector)
@@ -80,7 +97,9 @@ func (o *Observer) background() {
 
 		if len(outbounds) == 0 {
 			errors.LogWarning(o.ctx, "no outbound matches subjectSelector ", o.config.SubjectSelector)
-			time.Sleep(sleepTime)
+			if !o.sleepWithDone(sleepTime) {
+				return
+			}
 			continue
 		}
 
@@ -89,10 +108,9 @@ func (o *Observer) background() {
 			for _, v := range outbounds {
 				result := o.probe(v)
 				o.updateStatusForResult(v, &result)
-				if o.finished.Done() {
+				if !o.sleepWithDone(sleepTime) {
 					return
 				}
-				time.Sleep(sleepTime)
 			}
 			continue
 		}
@@ -114,7 +132,9 @@ func (o *Observer) background() {
 				return
 			}
 		}
-		time.Sleep(sleepTime)
+		if !o.sleepWithDone(sleepTime) {
+			return
+		}
 	}
 }
 
@@ -137,6 +157,7 @@ func (o *Observer) probe(outbound string) ProbeResult {
 	errorCollectorForRequest := newErrorCollector()
 
 	httpTransport := http.Transport{
+		DisableKeepAlives: true,
 		Proxy: func(*http.Request) (*url.URL, error) {
 			return nil, nil
 		},
@@ -163,6 +184,7 @@ func (o *Observer) probe(outbound string) ProbeResult {
 		},
 		TLSHandshakeTimeout: time.Second * 5,
 	}
+	defer httpTransport.CloseIdleConnections()
 	httpClient := &http.Client{
 		Transport: &httpTransport,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
@@ -178,7 +200,10 @@ func (o *Observer) probe(outbound string) ProbeResult {
 		if o.config.ProbeUrl != "" {
 			probeURL = o.config.ProbeUrl
 		}
-		req, _ := http.NewRequest(http.MethodGet, probeURL, nil)
+		req, err := http.NewRequestWithContext(o.ctx, http.MethodGet, probeURL, nil)
+		if err != nil {
+			return err
+		}
 		utils.TryDefaultHeadersWith(req.Header, "nav")
 		response, err := httpClient.Do(req)
 		if err != nil {
@@ -201,26 +226,28 @@ func (o *Observer) probe(outbound string) ProbeResult {
 }
 
 func (o *Observer) updateStatusForResult(outbound string, result *ProbeResult) {
-	o.statusLock.Lock()
-	defer o.statusLock.Unlock()
-	var status *OutboundStatus
-	if location := o.findStatusLocationLockHolderOnly(outbound); location != -1 {
-		status = o.status[location]
-	} else {
-		status = &OutboundStatus{}
-		o.status = append(o.status, status)
+	status := &OutboundStatus{
+		LastTryTime: time.Now().Unix(),
+		OutboundTag: outbound,
+		Alive:       result.Alive,
 	}
-
-	status.LastTryTime = time.Now().Unix()
-	status.OutboundTag = outbound
-	status.Alive = result.Alive
 	if result.Alive {
 		status.Delay = result.Delay
 		status.LastSeenTime = status.LastTryTime
-		status.LastErrorReason = ""
 	} else {
 		status.LastErrorReason = result.LastErrorReason
 		status.Delay = 99999999
+	}
+
+	o.statusLock.Lock()
+	defer o.statusLock.Unlock()
+	if location := o.findStatusLocationLockHolderOnly(outbound); location != -1 {
+		if !result.Alive {
+			status.LastSeenTime = o.status[location].LastSeenTime
+		}
+		o.status[location] = status
+	} else {
+		o.status = append(o.status, status)
 	}
 }
 

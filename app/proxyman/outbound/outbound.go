@@ -102,17 +102,11 @@ func (m *Manager) GetHandler(tag string) outbound.Handler {
 // AddHandler implements outbound.Manager.
 func (m *Manager) AddHandler(ctx context.Context, handler outbound.Handler) error {
 	m.access.Lock()
-	defer m.access.Unlock()
-
-	m.tagsCache = &sync.Map{}
-
-	if m.defaultHandler == nil {
-		m.defaultHandler = handler
-	}
 
 	tag := handler.Tag()
 	if len(tag) > 0 {
 		if _, found := m.taggedHandler[tag]; found {
+			m.access.Unlock()
 			return errors.New("existing tag found: " + tag)
 		}
 		m.taggedHandler[tag] = handler
@@ -120,8 +114,36 @@ func (m *Manager) AddHandler(ctx context.Context, handler outbound.Handler) erro
 		m.untaggedHandlers = append(m.untaggedHandlers, handler)
 	}
 
-	if m.running {
-		return handler.Start()
+	if m.defaultHandler == nil {
+		m.defaultHandler = handler
+	}
+	m.tagsCache.Clear()
+	running := m.running
+	m.access.Unlock()
+
+	if running {
+		if err := handler.Start(); err != nil {
+			m.access.Lock()
+			if len(tag) > 0 {
+				if m.taggedHandler[tag] == handler {
+					delete(m.taggedHandler, tag)
+				}
+			} else {
+				for i, h := range m.untaggedHandlers {
+					if h == handler {
+						m.untaggedHandlers = append(m.untaggedHandlers[:i], m.untaggedHandlers[i+1:]...)
+						break
+					}
+				}
+			}
+			if m.defaultHandler == handler {
+				m.defaultHandler = nil
+			}
+			m.tagsCache.Clear()
+			m.access.Unlock()
+			_ = common.Close(handler)
+			return err
+		}
 	}
 
 	return nil
@@ -133,19 +155,20 @@ func (m *Manager) RemoveHandler(ctx context.Context, tag string) error {
 		return common.ErrNoClue
 	}
 	m.access.Lock()
-	defer m.access.Unlock()
+	handler, found := m.taggedHandler[tag]
+	if found {
+		delete(m.taggedHandler, tag)
+		m.tagsCache.Clear()
+	}
+	if m.defaultHandler != nil && m.defaultHandler.Tag() == tag {
+		m.defaultHandler = nil
+	}
+	m.access.Unlock()
 
-	m.tagsCache = &sync.Map{}
-
-	if handler, found := m.taggedHandler[tag]; found {
+	if found {
 		if err := handler.Close(); err != nil {
 			errors.LogWarningInner(ctx, err, "failed to close removed outbound handler: ", tag)
 		}
-	}
-
-	delete(m.taggedHandler, tag)
-	if m.defaultHandler != nil && m.defaultHandler.Tag() == tag {
-		m.defaultHandler = nil
 	}
 
 	return nil
@@ -169,12 +192,13 @@ func (m *Manager) ListHandlers(ctx context.Context) []outbound.Handler {
 // Select implements outbound.HandlerSelector.
 func (m *Manager) Select(selectors []string) []string {
 	key := strings.Join(selectors, ",")
-	if cache, ok := m.tagsCache.Load(key); ok {
-		return cache.([]string)
-	}
 
 	m.access.RLock()
 	defer m.access.RUnlock()
+
+	if cache, ok := m.tagsCache.Load(key); ok {
+		return cache.([]string)
+	}
 
 	tags := make([]string, 0, len(selectors))
 

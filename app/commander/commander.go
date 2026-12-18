@@ -2,6 +2,7 @@ package commander
 
 import (
 	"context"
+	goerrors "errors"
 	"net"
 	"strings"
 	"sync"
@@ -18,11 +19,12 @@ import (
 // Commander is a Xray feature that provides gRPC methods to external clients.
 type Commander struct {
 	sync.Mutex
-	server   *grpc.Server
-	services []Service
-	ohm      outbound.Manager
-	tag      string
-	listen   string
+	server    *grpc.Server
+	listeners []net.Listener
+	services  []Service
+	ohm       outbound.Manager
+	tag       string
+	listen    string
 }
 
 // NewCommander creates a new Commander based on the given config.
@@ -63,14 +65,15 @@ func (c *Commander) Type() interface{} {
 // Start implements common.Runnable.
 func (c *Commander) Start() error {
 	c.Lock()
-	c.server = grpc.NewServer()
+	srv := grpc.NewServer()
+	c.server = srv
 	for _, service := range c.services {
-		service.Register(c.server)
+		service.Register(srv)
 	}
 	c.Unlock()
 
-	listen := func(listener net.Listener) {
-		if err := c.server.Serve(listener); err != nil {
+	listen := func(listener net.Listener, s *grpc.Server) {
+		if err := s.Serve(listener); err != nil {
 			errors.LogErrorInner(context.Background(), err, "failed to start grpc server")
 		}
 	}
@@ -93,8 +96,11 @@ func (c *Commander) Start() error {
 			errors.LogErrorInner(context.Background(), err, "API server failed to listen on ", c.listen)
 			return err
 		}
+		c.Lock()
+		c.listeners = append(c.listeners, l)
+		c.Unlock()
 		errors.LogInfo(context.Background(), "API server listening on ", l.Addr())
-		go listen(l)
+		go listen(l, srv)
 		return nil
 	}
 
@@ -102,30 +108,54 @@ func (c *Commander) Start() error {
 		buffer: make(chan net.Conn, 4),
 		done:   done.New(),
 	}
+	c.Lock()
+	c.listeners = append(c.listeners, listener)
+	c.Unlock()
 
-	go listen(listener)
+	go listen(listener, srv)
 
 	if err := c.ohm.RemoveHandler(context.Background(), c.tag); err != nil {
 		errors.LogInfoInner(context.Background(), err, "failed to remove existing handler")
 	}
 
-	return c.ohm.AddHandler(context.Background(), &Outbound{
+	if err := c.ohm.AddHandler(context.Background(), &Outbound{
 		tag:      c.tag,
 		listener: listener,
-	})
+	}); err != nil {
+		c.Lock()
+		for i, item := range c.listeners {
+			if item == listener {
+				c.listeners = append(c.listeners[:i], c.listeners[i+1:]...)
+				break
+			}
+		}
+		c.Unlock()
+		_ = listener.Close()
+		return err
+	}
+	return nil
 }
 
 // Close implements common.Closable.
 func (c *Commander) Close() error {
 	c.Lock()
-	defer c.Unlock()
+	srv := c.server
+	c.server = nil
+	listeners := c.listeners
+	c.listeners = nil
+	c.Unlock()
 
-	if c.server != nil {
-		c.server.Stop()
-		c.server = nil
+	var errs []error
+	if srv != nil {
+		srv.Stop()
+	}
+	for _, l := range listeners {
+		if err := l.Close(); err != nil && !goerrors.Is(err, net.ErrClosed) {
+			errs = append(errs, err)
+		}
 	}
 
-	return nil
+	return errors.Combine(errs...)
 }
 
 func init() {
