@@ -18,6 +18,9 @@ func TcpRaceDial(ctx context.Context, src net.Address, ips []net.IP, port net.Po
 	if len(ips) < 2 {
 		return nil, errors.New("at least 2 ips is required to race dial")
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 
 	prioritizeIPv6 := sockopt.HappyEyeballs.PrioritizeIpv6
 	interleave := sockopt.HappyEyeballs.Interleave
@@ -27,72 +30,53 @@ func TcpRaceDial(ctx context.Context, src net.Address, ips []net.IP, port net.Po
 	ips = sortIPs(ips, prioritizeIPv6, interleave)
 	newCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	resultCh := make(chan *result, len(ips))
+	resultCh := make(chan *result)
 	nextTryIndex := 0
 	activeNum := uint32(0)
 	timer := time.NewTimer(0)
-	var winConn net.Conn
+	defer timer.Stop()
+	var lastErr error
 	errors.LogDebug(ctx, "happy eyeballs racing dial for ", domain, " with IPs ", ips)
 	for {
 		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+
 		case r := <-resultCh:
 			activeNum--
-			select {
-			case <-ctx.Done():
-				cancel()
-				timer.Stop()
-				if winConn != nil {
-					winConn.Close()
-				}
-				if r.conn != nil {
-					r.conn.Close()
-				}
-				if activeNum == 0 {
+			if r.conn != nil {
+				if ctx.Err() != nil {
+					_ = r.conn.Close()
 					return nil, ctx.Err()
 				}
+				errors.LogDebug(ctx, "happy eyeballs established connection for ", domain, " with IP ", ips[r.index])
+				return r.conn, nil
+			}
+			lastErr = r.err
+			if nextTryIndex < len(ips) && (maxConcurrentTry == 0 || activeNum < maxConcurrentTry) {
+				timer.Reset(0)
 				continue
-			default:
-				if r.conn != nil {
-					cancel()
-					timer.Stop()
-					if winConn == nil {
-						winConn = r.conn
-						errors.LogDebug(ctx, "happy eyeballs established connection for ", domain, " with IP ", ips[r.index])
-					} else {
-						r.conn.Close()
-					}
-				}
-				if winConn != nil && activeNum == 0 {
-					return winConn, nil
-				}
-				if winConn != nil {
-					continue
-				}
-				if nextTryIndex < len(ips) {
-					timer.Reset(0)
-					continue
-				}
-				if activeNum == 0 {
-					errors.LogDebugInner(ctx, r.err, "happy eyeballs no connection established for ", domain)
-					return nil, r.err
-				}
-				timer.Stop()
-				continue
+			}
+			if activeNum == 0 {
+				errors.LogDebugInner(ctx, lastErr, "happy eyeballs no connection established for ", domain)
+				return nil, lastErr
 			}
 
 		case <-timer.C:
-			if nextTryIndex == len(ips) || activeNum == maxConcurrentTry {
-				return nil, errors.New("happy eyeballs: unexpected timer fire")
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			if nextTryIndex == len(ips) || (maxConcurrentTry > 0 && activeNum >= maxConcurrentTry) {
+				continue
 			}
 			go tcpTryDial(newCtx, src, sockopt, ips[nextTryIndex], port, nextTryIndex, resultCh)
 			activeNum++
 			nextTryIndex++
-			if nextTryIndex == len(ips) || activeNum == maxConcurrentTry {
-				timer.Stop()
-			} else {
+			if nextTryIndex < len(ips) && (maxConcurrentTry == 0 || activeNum < maxConcurrentTry) {
 				timer.Reset(tryDelayMs)
+			} else {
+				timer.Stop()
 			}
-			continue
 		}
 	}
 }
@@ -158,19 +142,23 @@ func sortIPs(ips []net.IP, prioritizeIPv6 bool, interleave uint32) []net.IP {
 
 func tcpTryDial(ctx context.Context, src net.Address, sockopt *SocketConfig, ip net.IP, port net.Port, index int, resultCh chan<- *result) {
 	conn, err := effectiveSystemDialer.Dial(ctx, src, net.Destination{Address: net.IPAddress(ip), Network: net.Network_TCP, Port: port}, sockopt)
-	select {
-	case <-ctx.Done():
+	if err != nil {
 		if conn != nil {
-			conn.Close()
+			_ = conn.Close()
 		}
-		resultCh <- &result{err: ctx.Err(), index: index}
-		return
-	default:
-		if err != nil {
-			resultCh <- &result{err: err, index: index}
-			return
+		select {
+		case resultCh <- &result{err: err, index: index}:
+		case <-ctx.Done():
 		}
-		resultCh <- &result{conn: conn, index: index}
 		return
+	}
+	if ctx.Err() != nil {
+		_ = conn.Close()
+		return
+	}
+	select {
+	case resultCh <- &result{conn: conn, index: index}:
+	case <-ctx.Done():
+		_ = conn.Close()
 	}
 }
