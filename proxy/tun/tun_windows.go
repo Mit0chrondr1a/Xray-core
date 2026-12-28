@@ -37,20 +37,24 @@ func procyield(cycles uint32)
 type WindowsTun struct {
 	sync.RWMutex
 
-	options  *Config
-	adapter  *wintun.Adapter
-	session  wintun.Session
-	readWait windows.Handle
-	luid     winipcfg.LUID
-	cbr      winipcfg.ChangeCallback
-	cbi      winipcfg.ChangeCallback
-	guard    outboundGuard
-	updater  *InterfaceUpdater
-	wfp      windows.Handle
-	resolver *savedResolver
-	skipStop chan struct{}
-	skipDone chan struct{}
-	closed   bool
+	options    *Config
+	adapter    *wintun.Adapter
+	session    wintun.Session
+	readWait   windows.Handle
+	closeEvent windows.Handle
+	closeCh    chan struct{}
+	readers    sync.WaitGroup
+	startWg    sync.WaitGroup
+	luid       winipcfg.LUID
+	cbr        winipcfg.ChangeCallback
+	cbi        winipcfg.ChangeCallback
+	guard      outboundGuard
+	updater    *InterfaceUpdater
+	wfp        windows.Handle
+	resolver   *savedResolver
+	skipStop   chan struct{}
+	skipDone   chan struct{}
+	closed     bool
 }
 
 func (t *WindowsTun) SetUpdater(u *InterfaceUpdater) {
@@ -77,12 +81,21 @@ func NewTun(options *Config) (Tun, error) {
 		return nil, err
 	}
 
+	closeEvent, err := windows.CreateEvent(nil, 1, 0, nil)
+	if err != nil {
+		session.End()
+		_ = adapter.Close()
+		return nil, err
+	}
+
 	tun := &WindowsTun{
-		options:  options,
-		adapter:  adapter,
-		session:  session,
-		readWait: session.ReadWaitEvent(),
-		luid:     winipcfg.LUID(adapter.LUID()),
+		options:    options,
+		adapter:    adapter,
+		session:    session,
+		readWait:   session.ReadWaitEvent(),
+		closeEvent: closeEvent,
+		closeCh:    make(chan struct{}),
+		luid:       winipcfg.LUID(adapter.LUID()),
 	}
 
 	return tun, nil
@@ -141,7 +154,23 @@ func ipv6Off() bool {
 	return err == nil && value&0x10 != 0
 }
 
+func (t *WindowsTun) isClosed() bool {
+	t.RLock()
+	closed := t.closed
+	t.RUnlock()
+	return closed
+}
+
 func (t *WindowsTun) Start() (err error) {
+	t.Lock()
+	if t.closed {
+		t.Unlock()
+		return windows.ERROR_HANDLE_EOF
+	}
+	t.startWg.Add(1)
+	t.Unlock()
+	defer t.startWg.Done()
+
 	var address4, address6 bool
 	addresses := make([]netip.Prefix, 0, len(t.options.Gateway))
 	for _, cidr := range t.options.Gateway {
@@ -201,7 +230,16 @@ startOver:
 			return windows.ERROR_NOT_FOUND
 		}
 		errors.LogErrorInner(context.Background(), firstErr, "Interface configuration failed, retrying attempt ", retryTimes, "/15")
-		time.Sleep(time.Second)
+		timer := time.NewTimer(time.Second)
+		select {
+		case <-timer.C:
+		case <-t.closeCh:
+			timer.Stop()
+			return windows.ERROR_HANDLE_EOF
+		}
+	}
+	if t.isClosed() {
+		return windows.ERROR_HANDLE_EOF
 	}
 	retryTimes++
 	for _, family := range []winipcfg.AddressFamily{windows.AF_INET, windows.AF_INET6} {
@@ -273,6 +311,10 @@ startOver:
 		}
 	}
 
+	if t.isClosed() {
+		return windows.ERROR_HANDLE_EOF
+	}
+
 	// Windows lists the TUN's DNS servers among the system's ones, which Go's
 	// resolver queries for Xray's own lookups past the TUN, where they lead
 	// nowhere or back into Xray. Not skipped are those another interface uses
@@ -284,9 +326,16 @@ startOver:
 			skipped = dns
 		}
 		internet.SkipDNSServers(skipped)
-		t.skipStop, t.skipDone = make(chan struct{}), make(chan struct{})
+		skipStop, skipDone := make(chan struct{}), make(chan struct{})
+		t.Lock()
+		if t.closed {
+			t.Unlock()
+			return windows.ERROR_HANDLE_EOF
+		}
+		t.skipStop, t.skipDone = skipStop, skipDone
+		t.Unlock()
 		go func() {
-			defer close(t.skipDone)
+			defer close(skipDone)
 			ticker := time.NewTicker(5 * time.Second)
 			defer ticker.Stop()
 			for {
@@ -295,7 +344,7 @@ startOver:
 					if skipped, err := tunOnlyDNS(t.luid, dns); err == nil {
 						internet.SkipDNSServers(skipped)
 					}
-				case <-t.skipStop:
+				case <-skipStop:
 					return
 				}
 			}
@@ -337,10 +386,19 @@ startOver:
 		}
 	}
 	if blocked := block.String(); (route4 || route6) && blocked != "" {
-		if t.wfp, err = blockLeaks(t.luid, block); err != nil {
+		wfp, err := blockLeaks(t.luid, block)
+		if err != nil {
 			// Rather no TUN than a leaking one.
 			return errors.New("unable to block ", blocked, " outside the TUN (remove autoSystemWfpBlockLeak to run without)").Base(err)
 		}
+		t.Lock()
+		if t.closed {
+			t.Unlock()
+			closeWFPEngine(wfp)
+			return windows.ERROR_HANDLE_EOF
+		}
+		t.wfp = wfp
+		t.Unlock()
 		errors.LogInfo(context.Background(), "[tun] blocked outside the TUN: ", blocked)
 		covered := slices.Clone(addresses)
 		for _, route := range routesData {
@@ -352,7 +410,13 @@ startOver:
 		// With updater, the dialer controllers bind Xray's own sockets to the
 		// physical interface.
 		if block.systemDNS() && t.updater != nil {
+			t.Lock()
+			if t.closed {
+				t.Unlock()
+				return windows.ERROR_HANDLE_EOF
+			}
 			t.resolver = resolveOnOwn()
+			t.Unlock()
 		}
 	}
 	if len(dns) > 0 || route4 || route6 {
@@ -365,11 +429,20 @@ startOver:
 		// Xray's own connections have to stay out of the IP versions routed
 		// to the TUN, which needs Windows to honor the binding to updater's
 		// interface.
+		var families []winipcfg.AddressFamily
 		if route4 {
-			t.guard.families = append(t.guard.families, windows.AF_INET)
+			families = append(families, windows.AF_INET)
 		}
 		if route6 {
-			t.guard.families = append(t.guard.families, windows.AF_INET6)
+			families = append(families, windows.AF_INET6)
+		}
+		t.guard.Lock()
+		if !t.guard.stopped {
+			t.guard.families = families
+		}
+		t.guard.Unlock()
+		if t.isClosed() {
+			return windows.ERROR_HANDLE_EOF
 		}
 		t.guard.check()
 		// Only a registered callback goes into the fields: a nil pointer in
@@ -381,7 +454,14 @@ startOver:
 		if err != nil {
 			return err
 		}
+		t.Lock()
+		if t.closed {
+			t.Unlock()
+			cbr.Unregister()
+			return windows.ERROR_HANDLE_EOF
+		}
 		t.cbr = cbr
+		t.Unlock()
 		cbi, err := winipcfg.RegisterInterfaceChangeCallback(func(notificationType winipcfg.MibNotificationType, iface *winipcfg.MibIPInterfaceRow) {
 			u.Update()
 			t.guard.check()
@@ -389,62 +469,108 @@ startOver:
 		if err != nil {
 			return err
 		}
+		t.Lock()
+		if t.closed {
+			t.Unlock()
+			cbi.Unregister()
+			return windows.ERROR_HANDLE_EOF
+		}
 		t.cbi = cbi
+		t.Unlock()
 	}
 	return nil
 }
 
 func (t *WindowsTun) Close() error {
 	t.Lock()
-	defer t.Unlock()
 	if t.closed {
+		t.Unlock()
 		return nil
 	}
 	t.closed = true
-
-	if t.cbr != nil {
-		t.cbr.Unregister()
+	if t.closeCh != nil {
+		close(t.closeCh)
 	}
-	if t.cbi != nil {
-		t.cbi.Unregister()
+	if t.closeEvent != 0 {
+		_ = windows.SetEvent(t.closeEvent)
+	}
+	t.Unlock()
+
+	t.startWg.Wait()
+	t.readers.Wait()
+
+	t.Lock()
+	cbr := t.cbr
+	t.cbr = nil
+	cbi := t.cbi
+	t.cbi = nil
+	wfp := t.wfp
+	t.wfp = 0
+	resolver := t.resolver
+	t.resolver = nil
+	skipStop := t.skipStop
+	t.skipStop = nil
+	skipDone := t.skipDone
+	t.skipDone = nil
+	luid := t.luid
+	t.luid = 0
+	session := t.session
+	t.session = wintun.Session{}
+	adapter := t.adapter
+	t.adapter = nil
+	closeEvent := t.closeEvent
+	t.closeEvent = 0
+	t.Unlock()
+
+	if cbr != nil {
+		cbr.Unregister()
+	}
+	if cbi != nil {
+		cbi.Unregister()
 	}
 	t.guard.restore()
-	if t.luid != 0 {
-		t.luid.FlushRoutes(windows.AF_INET)
-		t.luid.FlushIPAddresses(windows.AF_INET)
-		t.luid.FlushDNS(windows.AF_INET)
-		t.luid.FlushRoutes(windows.AF_INET6)
-		t.luid.FlushIPAddresses(windows.AF_INET6)
-		t.luid.FlushDNS(windows.AF_INET6)
+	if luid != 0 {
+		luid.FlushRoutes(windows.AF_INET)
+		luid.FlushIPAddresses(windows.AF_INET)
+		luid.FlushDNS(windows.AF_INET)
+		luid.FlushRoutes(windows.AF_INET6)
+		luid.FlushIPAddresses(windows.AF_INET6)
+		luid.FlushDNS(windows.AF_INET6)
 	}
-	if t.wfp != 0 {
-		closeWFPEngine(t.wfp)
+	if wfp != 0 {
+		closeWFPEngine(wfp)
 	}
-	if t.resolver != nil {
-		t.resolver.restore()
+	if resolver != nil {
+		resolver.restore()
 	}
-	if t.skipStop != nil {
-		close(t.skipStop)
-		<-t.skipDone
+	if skipStop != nil {
+		close(skipStop)
+		<-skipDone
 	}
 	internet.SkipDNSServers(nil)
 	if len(t.options.DNS) > 0 || len(t.options.AutoSystemRoutingTable) > 0 {
 		flushDNSCache()
 	}
-	if t.session != (wintun.Session{}) {
-		// ReadPacket may be waiting for a packet
-		_ = windows.SetEvent(t.readWait)
-		t.session.End()
+	if session != (wintun.Session{}) {
+		session.End()
 	}
-	if t.adapter != nil {
-		t.adapter.Close()
+	if closeEvent != 0 {
+		_ = windows.CloseHandle(closeEvent)
+	}
+	if adapter != nil {
+		adapter.Close()
 	}
 	return nil
 }
 
+var (
+	defaultResolverMu   sync.Mutex
+	defaultResolverOrig *net.Resolver
+	defaultResolverRefs int
+)
+
 type savedResolver struct {
-	preferGo bool
-	dial     func(ctx context.Context, network, address string) (net.Conn, error)
+	restored bool
 }
 
 // resolveOnOwn has Go resolve the names Xray would otherwise ask Windows for,
@@ -457,7 +583,12 @@ type savedResolver struct {
 // It changes net.DefaultResolver for the whole process, which covers every
 // lookup that would reach Windows' resolver; restore undoes it.
 func resolveOnOwn() *savedResolver {
-	saved := &savedResolver{net.DefaultResolver.PreferGo, net.DefaultResolver.Dial}
+	defaultResolverMu.Lock()
+	defer defaultResolverMu.Unlock()
+	if defaultResolverRefs == 0 {
+		defaultResolverOrig = net.DefaultResolver
+	}
+	defaultResolverRefs++
 	dialer := &net.Dialer{Control: func(network, address string, c syscall.RawConn) error {
 		for _, ctl := range internet.SnapshotControllers() {
 			if err := ctl(network, address, c); err != nil {
@@ -467,28 +598,40 @@ func resolveOnOwn() *savedResolver {
 		return nil
 	}}
 	// Go's resolver moves on to the next server right away when a dial fails.
-	net.DefaultResolver.Dial = func(ctx context.Context, network, address string) (net.Conn, error) {
-		if internet.IsSkippedDNSServer(address) {
-			return nil, errors.New("skipped DNS server ", address)
-		}
-		// A socket of the server's IP version only needs that version bound
-		// to the interface, which a dual-stack one would need both of.
-		if ap, err := netip.ParseAddrPort(address); err == nil && (network == "udp" || network == "tcp") {
-			if ap.Addr().Unmap().Is4() {
-				network += "4"
-			} else {
-				network += "6"
+	net.DefaultResolver = &net.Resolver{
+		PreferGo:     true,
+		StrictErrors: defaultResolverOrig.StrictErrors,
+		Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
+			if internet.IsSkippedDNSServer(address) {
+				return nil, errors.New("skipped DNS server ", address)
 			}
-		}
-		return dialer.DialContext(ctx, network, address)
+			// A socket of the server's IP version only needs that version bound
+			// to the interface, which a dual-stack one would need both of.
+			if ap, err := netip.ParseAddrPort(address); err == nil && (network == "udp" || network == "tcp") {
+				if ap.Addr().Unmap().Is4() {
+					network += "4"
+				} else {
+					network += "6"
+				}
+			}
+			return dialer.DialContext(ctx, network, address)
+		},
 	}
-	net.DefaultResolver.PreferGo = true
-	return saved
+	return &savedResolver{}
 }
 
 func (s *savedResolver) restore() {
-	net.DefaultResolver.PreferGo = s.preferGo
-	net.DefaultResolver.Dial = s.dial
+	defaultResolverMu.Lock()
+	defer defaultResolverMu.Unlock()
+	if s == nil || s.restored {
+		return
+	}
+	s.restored = true
+	defaultResolverRefs--
+	if defaultResolverRefs == 0 {
+		net.DefaultResolver = defaultResolverOrig
+		defaultResolverOrig = nil
+	}
 }
 
 // tunOnlyDNS returns those of servers, the TUN's DNS servers, that Go's
@@ -602,6 +745,18 @@ func (t *WindowsTun) WritePacket(header, payload []byte) error {
 
 // ReadPacket implements Tun: it waits until Wintun has a packet and copies it out of the ring
 func (t *WindowsTun) ReadPacket(b []byte) ([]byte, error) {
+	t.RLock()
+	if t.closed {
+		t.RUnlock()
+		return nil, windows.ERROR_HANDLE_EOF
+	}
+	t.readers.Add(1)
+	readWait := t.readWait
+	closeEvent := t.closeEvent
+	t.RUnlock()
+	defer t.readers.Done()
+
+	handles := [2]windows.Handle{closeEvent, readWait}
 	for {
 		t.RLock()
 		if t.closed {
@@ -620,7 +775,10 @@ func (t *WindowsTun) ReadPacket(b []byte) ([]byte, error) {
 			return nil, err
 		}
 		procyield(1)
-		_, _ = windows.WaitForSingleObject(t.readWait, windows.INFINITE)
+		event, err := windows.WaitForMultipleObjects(handles[:], false, windows.INFINITE)
+		if err != nil || event == windows.WAIT_OBJECT_0 {
+			return nil, windows.ERROR_HANDLE_EOF
+		}
 	}
 }
 
