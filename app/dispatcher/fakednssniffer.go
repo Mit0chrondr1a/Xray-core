@@ -7,6 +7,7 @@ import (
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/features/dns"
 )
@@ -88,9 +89,9 @@ func newFakeDNSThenOthers(ctx context.Context, fakeDNSSniffer protocolSnifferWit
 		protocolSniffer: func(ctx context.Context, bytes []byte) (SniffResult, error) {
 			ipAddressInRangeValue := &ipAddressInRangeOpt{}
 			ctx = context.WithValue(ctx, ipAddressInRange, ipAddressInRangeValue)
-			result, err := fakeDNSSniffer.protocolSniffer(ctx, bytes)
+			_, err := fakeDNSSniffer.protocolSniffer(ctx, bytes)
 			if err == nil {
-				return result, nil
+				return nil, common.ErrNoClue
 			}
 			if ipAddressInRangeValue.addressInRange != nil {
 				if *ipAddressInRangeValue.addressInRange {
@@ -98,6 +99,7 @@ func newFakeDNSThenOthers(ctx context.Context, fakeDNSSniffer protocolSnifferWit
 					if obs := session.OutboundsFromContext(ctx); len(obs) > 0 {
 						targetNet = obs[len(obs)-1].Target.Network
 					}
+					needMore := false
 					for _, v := range others {
 						if v.metadataSniffer {
 							continue
@@ -106,10 +108,17 @@ func newFakeDNSThenOthers(ctx context.Context, fakeDNSSniffer protocolSnifferWit
 							continue
 						}
 						if bytes != nil {
-							if result, err := v.protocolSniffer(ctx, bytes); err == nil {
+							result, err := v.protocolSniffer(ctx, bytes)
+							if err == nil {
 								return DNSThenOthersSniffResult{domainName: result.Domain(), protocolOriginalName: result.Protocol()}, nil
 							}
+							if err == protocol.ErrProtoNeedMoreData {
+								needMore = true
+							}
 						}
+					}
+					if needMore {
+						return nil, protocol.ErrProtoNeedMoreData
 					}
 					return nil, common.ErrNoClue
 				}

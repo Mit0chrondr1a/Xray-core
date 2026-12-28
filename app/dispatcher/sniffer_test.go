@@ -49,3 +49,51 @@ func TestFakeDNSSnifferDoesNotOverrideContentSniffProtocol(t *testing.T) {
 		t.Fatalf("CompositeResult.Domain() = %q, want %q", comp.Domain(), "example.com")
 	}
 }
+
+func TestFakeDNSThenOthersMatchesWhenFakeDNSMisses(t *testing.T) {
+	inPoolCtx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{
+		{Target: net.TCPDestination(net.ParseAddress("198.18.0.5"), 80)},
+	})
+	inPoolCtx = session.ContextWithContent(inPoolCtx, &session.Content{})
+
+	s := newSniffer(inPoolCtx, &mockFakeDNSEngine{domain: ""})
+	httpPayload := []byte("GET / HTTP/1.1\r\nHost: inner.example.com\r\n\r\n")
+	res, err := s.Sniff(inPoolCtx, httpPayload, net.Network_TCP)
+	if err != nil {
+		t.Fatalf("Sniff error = %v", err)
+	}
+	if res.Protocol() != "fakedns+others" {
+		t.Fatalf("Protocol() = %q, want %q", res.Protocol(), "fakedns+others")
+	}
+	if res.Domain() != "inner.example.com" {
+		t.Fatalf("Domain() = %q, want %q", res.Domain(), "inner.example.com")
+	}
+	subset, ok := res.(SnifferIsProtoSubsetOf)
+	if !ok || !subset.IsProtoSubsetOf("http1") {
+		t.Fatalf("expected fakedns+others result to be subset of http1")
+	}
+
+	outPoolCtx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{
+		{Target: net.TCPDestination(net.ParseAddress("1.1.1.1"), 80)},
+	})
+	outPoolCtx = session.ContextWithContent(outPoolCtx, &session.Content{})
+	sOut := newSniffer(outPoolCtx, &mockFakeDNSEngineNotInPool{})
+	resOut, err := sOut.Sniff(outPoolCtx, httpPayload, net.Network_TCP)
+	if err != nil {
+		t.Fatalf("Sniff out-of-pool error = %v", err)
+	}
+	if resOut.Protocol() != "http1" {
+		t.Fatalf("out-of-pool Protocol() = %q, want %q", resOut.Protocol(), "http1")
+	}
+}
+
+type mockFakeDNSEngineNotInPool struct{}
+
+func (m *mockFakeDNSEngineNotInPool) Type() interface{}                                    { return (*dns.FakeDNSEngine)(nil) }
+func (m *mockFakeDNSEngineNotInPool) Start() error                                         { return nil }
+func (m *mockFakeDNSEngineNotInPool) Close() error                                         { return nil }
+func (m *mockFakeDNSEngineNotInPool) GetFakeIPForDomain(string) []net.Address              { return nil }
+func (m *mockFakeDNSEngineNotInPool) GetDomainFromFakeDNS(net.Address) string              { return "" }
+func (m *mockFakeDNSEngineNotInPool) IsIPInIPPool(net.Address) bool                        { return false }
+func (m *mockFakeDNSEngineNotInPool) GetFakeIPForDomain3(string, bool, bool) []net.Address { return nil }
+
