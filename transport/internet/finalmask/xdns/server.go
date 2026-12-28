@@ -34,12 +34,12 @@ type xdnsServer struct {
 	fragManager *FragManager
 	sendManager *SendManager
 
-	readCh  chan packet
-	recCh   chan *Rec
-	drCh    chan resp
-	closeCh chan struct{}
-	wg      sync.WaitGroup
-	mu      sync.RWMutex
+	readCh    chan packet
+	recCh     chan *Rec
+	drCh      chan resp
+	closeCh   chan struct{}
+	closeOnce sync.Once
+	wg        sync.WaitGroup
 }
 
 func NewServer(c *Config, raw net.PacketConn) (net.PacketConn, error) {
@@ -255,6 +255,7 @@ func (c *xdnsServer) run() {
 
 func (c *xdnsServer) recv() {
 	defer c.wg.Done()
+	defer c.Close()
 
 	var buf [512]byte
 	for {
@@ -275,6 +276,7 @@ func (c *xdnsServer) send() {
 
 	timer := time.NewTimer(maxResponseDelay)
 	timer.Stop()
+	defer timer.Stop()
 	var buf [4096]byte
 	var data [4096]byte
 	var nextRec *Rec
@@ -290,43 +292,24 @@ func (c *xdnsServer) send() {
 			}
 		}
 
-		ch, stash := c.sendManager.Pop(rec.clientID)
-		left := rec.resp.cap
-		timer.Reset(maxResponseDelay)
-		var ps [][]byte
-		for {
-			var p []byte
+		ps, notify := c.sendManager.PopBatch(rec.clientID, rec.resp.cap)
+		if len(ps) == 0 {
+			timer.Reset(maxResponseDelay)
 			select {
-			case p = <-stash:
-			default:
+			case <-notify:
+				ps, _ = c.sendManager.PopBatch(rec.clientID, rec.resp.cap)
+			case <-timer.C:
+			case nextRec = <-c.recCh:
+			case <-c.closeCh:
+				return
+			}
+			if !timer.Stop() {
 				select {
-				case p = <-stash:
-				case p = <-ch:
+				case <-timer.C:
 				default:
-					select {
-					case p = <-stash:
-					case p = <-ch:
-					case <-timer.C:
-					case nextRec = <-c.recCh:
-					}
 				}
 			}
-			if len(p) == 0 {
-				break
-			}
-			timer.Reset(0)
-			left -= 2 + len(p)
-			if left < 0 {
-				if len(ps) == 0 {
-					errors.LogError(context.Background(), "err size ", len(p))
-					break
-				}
-				c.sendManager.Stash(rec.clientID, p)
-				break
-			}
-			ps = append(ps, p)
 		}
-		timer.Stop()
 
 		d := data[:0]
 		for i := range ps {
@@ -378,13 +361,10 @@ func (c *xdnsServer) WriteTo(p []byte, addr net.Addr) (n int, err error) {
 }
 
 func (c *xdnsServer) Close() error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.closed() {
-		return nil
-	}
-	close(c.closeCh)
-	_ = c.PacketConn.Close()
+	c.closeOnce.Do(func() {
+		close(c.closeCh)
+		_ = c.PacketConn.Close()
+	})
 	return nil
 }
 

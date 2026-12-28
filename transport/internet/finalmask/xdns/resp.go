@@ -1,21 +1,24 @@
 package xdns
 
 import (
+	"context"
 	"sort"
 	"sync"
 	"time"
 
 	"github.com/xtls/xray-core/common"
+	"github.com/xtls/xray-core/common/errors"
 	"golang.org/x/net/dns/dnsmessage"
 )
 
 const (
 	sendTTL               = 4 * time.Second
 	maxSendManagerClients = 4096
+	maxSendQueueLen       = 128
 )
 
-var closedSendCh = func() chan []byte {
-	ch := make(chan []byte)
+var closedNotifyCh = func() chan struct{} {
+	ch := make(chan struct{})
 	close(ch)
 	return ch
 }()
@@ -284,8 +287,8 @@ func (r *Resp) Decode(decoded []byte) int {
 }
 
 type SendInfo struct {
-	stash    chan []byte
-	ch       chan []byte
+	queue    [][]byte
+	notify   chan struct{}
 	deadline time.Time
 }
 
@@ -324,8 +327,7 @@ func (m *SendManager) gc() {
 			m.mu.Lock()
 			for key, info := range m.m {
 				if now.After(info.deadline) {
-					close(info.stash)
-					close(info.ch)
+					close(info.notify)
 					delete(m.m, key)
 				}
 			}
@@ -338,8 +340,7 @@ func (m *SendManager) gc() {
 func (m *SendManager) pruneOrEvictLocked(now time.Time, evictOldest bool) bool {
 	for key, info := range m.m {
 		if now.After(info.deadline) {
-			close(info.stash)
-			close(info.ch)
+			close(info.notify)
 			delete(m.m, key)
 		}
 	}
@@ -358,8 +359,7 @@ func (m *SendManager) pruneOrEvictLocked(now time.Time, evictOldest bool) bool {
 		}
 	}
 	if oldestInfo != nil {
-		close(oldestInfo.stash)
-		close(oldestInfo.ch)
+		close(oldestInfo.notify)
 		delete(m.m, oldestKey)
 		return true
 	}
@@ -379,43 +379,32 @@ func (m *SendManager) Push(clientID ClientID, p []byte) {
 			return
 		}
 		info = &SendInfo{
-			stash:    make(chan []byte, 1),
-			ch:       make(chan []byte, 128),
+			notify:   make(chan struct{}, 1),
 			deadline: now.Add(sendTTL),
 		}
 		m.m[clientID] = info
 	}
+	if len(info.queue) >= maxSendQueueLen {
+		return
+	}
 	b := make([]byte, len(p))
 	copy(b, p)
+	info.queue = append(info.queue, b)
 	select {
-	case info.ch <- b:
+	case info.notify <- struct{}{}:
 	default:
 	}
 }
 
-func (m *SendManager) Stash(clientID ClientID, p []byte) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.closed() {
-		return
-	}
-	info := m.m[clientID]
-	if info == nil {
-		return
-	}
-	info.deadline = time.Now().Add(sendTTL)
-	select {
-	case info.stash <- p:
-	default:
-	}
-}
-
-func (m *SendManager) Pop(clientID ClientID) (chan []byte, chan []byte) {
+// PopBatch atomically removes and returns a prefix of queued packets for clientID
+// whose framed sizes (2+len(p)) fit within maxBytes. Any packet that would overflow
+// maxBytes stays at the head of the queue so concurrent eviction cannot drop it.
+func (m *SendManager) PopBatch(clientID ClientID, maxBytes int) ([][]byte, <-chan struct{}) {
 	now := time.Now()
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.closed() {
-		return closedSendCh, closedSendCh
+		return nil, closedNotifyCh
 	}
 	info := m.m[clientID]
 	if info == nil {
@@ -423,13 +412,44 @@ func (m *SendManager) Pop(clientID ClientID) (chan []byte, chan []byte) {
 			m.pruneOrEvictLocked(now, true)
 		}
 		info = &SendInfo{
-			stash: make(chan []byte, 1),
-			ch:    make(chan []byte, 128),
+			notify: make(chan struct{}, 1),
 		}
 		m.m[clientID] = info
 	}
 	info.deadline = now.Add(sendTTL)
-	return info.ch, info.stash
+
+	var ps [][]byte
+	left := maxBytes
+	for len(info.queue) > 0 {
+		p := info.queue[0]
+		need := 2 + len(p)
+		if need > left {
+			if len(ps) == 0 {
+				errors.LogError(context.Background(), "err size ", len(p))
+				info.queue[0] = nil
+				info.queue = info.queue[1:]
+			}
+			break
+		}
+		info.queue[0] = nil
+		info.queue = info.queue[1:]
+		ps = append(ps, p)
+		left -= need
+	}
+
+	if len(info.queue) == 0 {
+		info.queue = nil
+		select {
+		case <-info.notify:
+		default:
+		}
+	} else {
+		select {
+		case info.notify <- struct{}{}:
+		default:
+		}
+	}
+	return ps, info.notify
 }
 
 func (m *SendManager) Close() {
@@ -440,8 +460,7 @@ func (m *SendManager) Close() {
 	}
 	close(m.ch)
 	for key, info := range m.m {
-		close(info.stash)
-		close(info.ch)
+		close(info.notify)
 		delete(m.m, key)
 	}
 }

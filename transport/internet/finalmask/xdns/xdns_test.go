@@ -399,3 +399,135 @@ func TestXDNSClientAllResolversExitClosesReadFromAndPoll(t *testing.T) {
 	}
 }
 
+func TestSendManagerPopBatchPreservesOverflowWithoutStash(t *testing.T) {
+	sm := NewSendManager()
+	defer sm.Close()
+
+	id := NewClientID()
+	p1 := bytes.Repeat([]byte{1}, 10)
+	p2 := bytes.Repeat([]byte{2}, 10)
+	p3 := bytes.Repeat([]byte{3}, 10)
+	sm.Push(id, p1)
+	sm.Push(id, p2)
+	sm.Push(id, p3)
+
+	// (2+10)*2 = 24 <= 25; third packet overflows and must stay queued.
+	batch1, notify := sm.PopBatch(id, 25)
+	if len(batch1) != 2 || !bytes.Equal(batch1[0], p1) || !bytes.Equal(batch1[1], p2) {
+		t.Fatalf("batch1 = %v, want [p1, p2]", batch1)
+	}
+	select {
+	case <-notify:
+	default:
+		t.Fatal("expected notify to remain signaled for overflow packet")
+	}
+
+	batch2, _ := sm.PopBatch(id, 25)
+	if len(batch2) != 1 || !bytes.Equal(batch2[0], p3) {
+		t.Fatalf("batch2 = %v, want [p3]", batch2)
+	}
+
+	// Single oversize packet must be dropped cleanly instead of wedging the queue.
+	sm.Push(id, bytes.Repeat([]byte{4}, 10))
+	batch3, _ := sm.PopBatch(id, 5)
+	if len(batch3) != 0 {
+		t.Fatalf("batch3 = %v, want empty after dropping oversize packet", batch3)
+	}
+
+	sm.Close()
+	_, closedNotify := sm.PopBatch(id, 25)
+	select {
+	case <-closedNotify:
+	default:
+		t.Fatal("expected closed notify channel after SendManager.Close")
+	}
+}
+
+type failingPacketConn struct {
+	net.PacketConn
+	err error
+}
+
+func (c failingPacketConn) ReadFrom([]byte) (int, net.Addr, error) { return 0, nil, c.err }
+func (c failingPacketConn) WriteTo(p []byte, _ net.Addr) (int, error) {
+	return len(p), nil
+}
+func (c failingPacketConn) Close() error { return nil }
+
+func TestXDNSServerFatalRecvClosesReadFromAndFastClose(t *testing.T) {
+	cfg := &Config{
+		Domains: []*DomainProto{{Name: "example.com", LenLimit: 255, LabelLimit: 63, Types: []int32{16}}},
+	}
+
+	t.Run("fatal recv closes ReadFrom", func(t *testing.T) {
+		srv, err := NewServer(cfg, failingPacketConn{err: io.ErrUnexpectedEOF})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer srv.Close()
+
+		done := make(chan error, 1)
+		go func() {
+			var buf [64]byte
+			_, _, err := srv.ReadFrom(buf[:])
+			done <- err
+		}()
+		select {
+		case err := <-done:
+			if err != io.ErrClosedPipe {
+				t.Fatalf("ReadFrom err = %v, want io.ErrClosedPipe", err)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("ReadFrom hung after fatal server recv error")
+		}
+	})
+
+	t.Run("Close wakes send waiting on maxResponseDelay", func(t *testing.T) {
+		raw, err := gonet.ListenPacket("udp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		srv, err := NewServer(cfg, raw)
+		if err != nil {
+			_ = raw.Close()
+			t.Fatal(err)
+		}
+
+		// Send a valid DNS poll query (kind=8) so send() enters maxResponseDelay wait.
+		domain := common.Must2(NewDomain("example.com", 255, 63, []uint16{16}, 0, ""))
+		var payload [17]byte
+		id := NewClientID()
+		copy(payload[:], id[:])
+		payload[0] |= TypeMap[16]
+		payload[8] = 8
+		common.Must2(rand.Read(payload[9:17]))
+		msg := dnsmessage.Message{
+			Header:    dnsmessage.Header{ID: 1, RecursionDesired: true},
+			Questions: []dnsmessage.Question{{Name: domain.Encode(payload[:]), Type: dnsmessage.TypeTXT, Class: dnsmessage.ClassINET}},
+		}
+		rawQuery := common.Must2(msg.Pack())
+		cli, err := gonet.ListenPacket("udp", "127.0.0.1:0")
+		if err != nil {
+			_ = srv.Close()
+			t.Fatal(err)
+		}
+		defer cli.Close()
+		if _, err := cli.WriteTo(rawQuery, raw.LocalAddr()); err != nil {
+			_ = srv.Close()
+			t.Fatal(err)
+		}
+
+		time.Sleep(30 * time.Millisecond)
+		start := time.Now()
+		_ = srv.Close()
+
+		var buf [64]byte
+		if _, _, err := srv.ReadFrom(buf[:]); err != io.ErrClosedPipe {
+			t.Fatalf("ReadFrom err = %v, want io.ErrClosedPipe", err)
+		}
+		if elapsed := time.Since(start); elapsed > 400*time.Millisecond {
+			t.Fatalf("Close + ReadFrom took %v, expected < 400ms (send stalled on timer)", elapsed)
+		}
+	})
+}
+
