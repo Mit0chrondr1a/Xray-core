@@ -383,3 +383,46 @@ func TestServerKeepsConnectionOpenWhenWriterCloses(t *testing.T) {
 		t.Fatalf("connection closed %d times, want 1", got)
 	}
 }
+
+func TestServerTunnelCloseDrainsQueuedBuffers(t *testing.T) {
+	tunnel := newServerTunnel(nil, &protocol.MemoryUser{})
+	for range 16 {
+		b := buf.New()
+		require.True(t, tunnel.send(b))
+	}
+
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Go(func() {
+			for range 64 {
+				b := buf.New()
+				if !tunnel.send(b) {
+					b.Release()
+				}
+			}
+		})
+	}
+	tunnel.close()
+	wg.Wait()
+
+	require.Empty(t, tunnel.queue)
+	b := buf.New()
+	defer b.Release()
+	require.False(t, tunnel.send(b))
+}
+
+func TestServerRegisterRejectsRemovedUser(t *testing.T) {
+	s, _ := newTestServer(t)
+	s.validator = newValidator()
+	alice := &protocol.MemoryUser{Email: "a@example.com", Account: &MemoryAccount{Password: "p"}}
+	require.NoError(t, s.AddUser(context.Background(), alice))
+	require.NoError(t, s.RemoveUser(context.Background(), "a@example.com"))
+
+	tunnel := newServerTunnel(newFakeTunnelConn(), alice)
+	addr, ok := s.pools[0].allocate()
+	require.True(t, ok)
+	tunnel.addrs = []netip.Addr{addr}
+
+	require.False(t, s.register(tunnel))
+	require.Nil(t, s.lookup(addr))
+}

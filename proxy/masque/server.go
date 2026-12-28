@@ -78,10 +78,10 @@ func newServerTunnel(conn stat.Connection, user *protocol.MemoryUser) *serverTun
 }
 
 func (t *serverTunnel) send(b *buf.Buffer) bool {
-	select {
-	case <-t.done:
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.conns == nil {
 		return false
-	default:
 	}
 	select {
 	case t.queue <- b:
@@ -115,8 +115,22 @@ func (t *serverTunnel) close() {
 		close(t.done)
 	}
 	t.mu.Unlock()
+	if conns != nil {
+		t.drainQueue()
+	}
 	for conn := range conns {
 		conn.Close()
+	}
+}
+
+func (t *serverTunnel) drainQueue() {
+	for {
+		select {
+		case b := <-t.queue:
+			b.Release()
+		default:
+			return
+		}
 	}
 }
 
@@ -301,10 +315,10 @@ func (s *Server) Process(ctx context.Context, network net.Network, conn stat.Con
 	}
 	t.ipConn = ipConn
 	if !s.register(t) {
+		if !s.validator.contains(user) {
+			return errors.New("MASQUE: user ", name, " was removed")
+		}
 		return errors.New("MASQUE: server closed")
-	}
-	if !s.validator.contains(user) {
-		return errors.New("MASQUE: user ", name, " was removed")
 	}
 	go s.writeToTunnel(t)
 
@@ -374,6 +388,9 @@ func (s *Server) register(t *serverTunnel) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
+		return false
+	}
+	if s.validator != nil && !s.validator.contains(t.user) {
 		return false
 	}
 	for _, addr := range t.addrs {
