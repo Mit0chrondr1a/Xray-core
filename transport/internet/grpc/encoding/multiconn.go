@@ -3,6 +3,7 @@ package encoding
 import (
 	"context"
 	"io"
+	"sync"
 
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/errors"
@@ -20,15 +21,16 @@ type MultiHunkConn interface {
 }
 
 type MultiHunkReaderWriter struct {
-	hc     MultiHunkConn
-	cancel context.CancelFunc
-	done   *done.Instance
+	hc        MultiHunkConn
+	cancel    context.CancelFunc
+	done      *done.Instance
+	closeOnce sync.Once
 
 	buf [][]byte
 }
 
 func NewMultiHunkReadWriter(hc MultiHunkConn, cancel context.CancelFunc) *MultiHunkReaderWriter {
-	return &MultiHunkReaderWriter{hc, cancel, done.New(), nil}
+	return &MultiHunkReaderWriter{hc: hc, cancel: cancel, done: done.New()}
 }
 
 func NewMultiHunkConn(hc MultiHunkConn, cancel context.CancelFunc, trustedXForwardedFor []string) net.Conn {
@@ -106,12 +108,15 @@ func (h *MultiHunkReaderWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 }
 
 func (h *MultiHunkReaderWriter) Close() error {
-	if h.cancel != nil {
-		h.cancel()
-	}
-	if sc, match := h.hc.(StreamCloser); match {
-		return sc.CloseSend()
-	}
-
-	return h.done.Close()
+	var err error
+	h.closeOnce.Do(func() {
+		_ = h.done.Close()
+		if sc, match := h.hc.(StreamCloser); match {
+			err = sc.CloseSend()
+		}
+		if h.cancel != nil {
+			h.cancel()
+		}
+	})
+	return err
 }
