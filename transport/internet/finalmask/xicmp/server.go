@@ -5,7 +5,6 @@ package xicmp
 import (
 	"context"
 	goerrors "errors"
-	"io"
 	"net"
 	"net/netip"
 	"sync"
@@ -39,15 +38,18 @@ type record struct {
 }
 
 type xicmpConnServer struct {
-	icmp4     *icmp.PacketConn
-	icmp6     *icmp.PacketConn
-	ips       map[netip.Addr]struct{}
-	rec       map[string]record
-	readCh    chan packet
-	closeCh   chan struct{}
-	closeOnce sync.Once
-	wg        sync.WaitGroup
-	mu        sync.Mutex
+	icmp4        *icmp.PacketConn
+	icmp6        *icmp.PacketConn
+	ips          map[netip.Addr]struct{}
+	rec          map[string]record
+	readDeadline readDeadline
+	readCh       chan packet
+	readDone     chan struct{}
+	closeCh      chan struct{}
+	closeOnce    sync.Once
+	wg           sync.WaitGroup
+	cleanWg      sync.WaitGroup
+	mu           sync.Mutex
 }
 
 func (c *xicmpConnServer) upsertRecord(key string, rec record) bool {
@@ -89,14 +91,21 @@ func NewConnServer(c *Config) (net.PacketConn, error) {
 		icmp6:   icmp6,
 		ips:     ips,
 		rec:     make(map[string]record),
-		readCh:  make(chan packet),
-		closeCh: make(chan struct{}),
+		readCh:   make(chan packet),
+		readDone: make(chan struct{}),
+		closeCh:  make(chan struct{}),
 	}
 
+	conn.cleanWg.Add(1)
 	go conn.clean()
 	conn.wg.Add(2)
 	go conn.recv4()
 	go conn.recv6()
+	go func() {
+		conn.wg.Wait()
+		close(conn.readCh)
+		close(conn.readDone)
+	}()
 
 	return conn, nil
 }
@@ -111,6 +120,7 @@ func (c *xicmpConnServer) closed() bool {
 }
 
 func (c *xicmpConnServer) clean() {
+	defer c.cleanWg.Done()
 	ticker := time.NewTicker(time.Minute / 2)
 	defer ticker.Stop()
 	for {
@@ -142,13 +152,6 @@ func (c *xicmpConnServer) recv4() {
 			}
 			var netErr net.Error
 			if goerrors.As(err, &netErr) && netErr.Timeout() {
-				select {
-				case c.readCh <- packet{
-					err: err,
-				}:
-				case <-c.closeCh:
-					return
-				}
 				continue
 			}
 			errors.LogErrorInner(context.Background(), err, "recv err 4")
@@ -222,13 +225,6 @@ func (c *xicmpConnServer) recv6() {
 			}
 			var netErr net.Error
 			if goerrors.As(err, &netErr) && netErr.Timeout() {
-				select {
-				case c.readCh <- packet{
-					err: err,
-				}:
-				case <-c.closeCh:
-					return
-				}
 				continue
 			}
 			errors.LogErrorInner(context.Background(), err, "recv err 6")
@@ -291,15 +287,15 @@ func (c *xicmpConnServer) recv6() {
 }
 
 func (c *xicmpConnServer) ReadFrom(p []byte) (n int, addr net.Addr, err error) {
-	packet, ok := <-c.readCh
-	if ok {
-		if packet.p != nil {
-			n = copy(p, packet.p)
-			pool.Put(packet.p[:cap(packet.p)])
-		}
-		return n, packet.addr, packet.err
+	pkt, err := c.readDeadline.readPacket(c.readCh)
+	if err != nil {
+		return 0, nil, err
 	}
-	return 0, nil, io.EOF
+	if pkt.p != nil {
+		n = copy(p, pkt.p)
+		pool.Put(pkt.p[:cap(pkt.p)])
+	}
+	return n, pkt.addr, nil
 }
 
 func (c *xicmpConnServer) WriteTo(p []byte, addr net.Addr) (n int, err error) {
@@ -346,10 +342,18 @@ func (c *xicmpConnServer) Close() error {
 		c.mu.Lock()
 		close(c.closeCh)
 		c.mu.Unlock()
-		_ = c.icmp4.Close()
-		_ = c.icmp6.Close()
-		c.wg.Wait()
-		close(c.readCh)
+		if c.icmp4 != nil {
+			_ = c.icmp4.Close()
+		}
+		if c.icmp6 != nil {
+			_ = c.icmp6.Close()
+		}
+		if c.readDone != nil {
+			<-c.readDone
+		} else {
+			c.wg.Wait()
+		}
+		c.cleanWg.Wait()
 	})
 	return nil
 }
@@ -359,19 +363,21 @@ func (c *xicmpConnServer) LocalAddr() net.Addr {
 }
 
 func (c *xicmpConnServer) SetDeadline(t time.Time) error {
-	_ = c.icmp4.SetDeadline(t)
-	_ = c.icmp6.SetDeadline(t)
-	return nil
+	c.readDeadline.set(t)
+	return c.SetWriteDeadline(t)
 }
 
 func (c *xicmpConnServer) SetReadDeadline(t time.Time) error {
-	_ = c.icmp4.SetReadDeadline(t)
-	_ = c.icmp6.SetReadDeadline(t)
+	c.readDeadline.set(t)
 	return nil
 }
 
 func (c *xicmpConnServer) SetWriteDeadline(t time.Time) error {
-	_ = c.icmp4.SetWriteDeadline(t)
-	_ = c.icmp6.SetWriteDeadline(t)
+	if c.icmp4 != nil {
+		_ = c.icmp4.SetWriteDeadline(t)
+	}
+	if c.icmp6 != nil {
+		_ = c.icmp6.SetWriteDeadline(t)
+	}
 	return nil
 }
