@@ -105,7 +105,6 @@ type ServerSession struct {
 	requestBodyIV   [16]byte
 	responseBodyKey [16]byte
 	responseBodyIV  [16]byte
-	responseWriter  io.Writer
 	responseHeader  byte
 }
 
@@ -175,7 +174,7 @@ func (s *ServerSession) DecodeRequestHeader(reader io.Reader, isDrain bool) (*pr
 				drainer.AcknowledgeReceive(bytesRead)
 				return nil, drainConnection(errors.New("AEAD read failed").Base(errorReason))
 			} else {
-				return nil, drainConnection(errors.New("AEAD read failed, drain skipped").Base(errorReason))
+				return nil, errors.New("AEAD read failed, drain skipped").Base(errorReason)
 			}
 		}
 		decryptor = bytes.NewReader(aeadData)
@@ -323,23 +322,16 @@ func (s *ServerSession) DecodeRequestBody(request *protocol.RequestHeader, reade
 
 // EncodeResponseHeader writes encoded response header into the given writer.
 func (s *ServerSession) EncodeResponseHeader(header *protocol.ResponseHeader, writer io.Writer) {
-	var encryptionWriter io.Writer
 	BodyKey := sha256.Sum256(s.requestBodyKey[:])
 	copy(s.responseBodyKey[:], BodyKey[:16])
 	BodyIV := sha256.Sum256(s.requestBodyIV[:])
 	copy(s.responseBodyIV[:], BodyIV[:16])
 
-	aesStream := crypto.NewAesEncryptionStream(s.responseBodyKey[:], s.responseBodyIV[:])
-	encryptionWriter = crypto.NewCryptionWriter(aesStream, writer)
-	s.responseWriter = encryptionWriter
-
 	aeadEncryptedHeaderBuffer := bytes.NewBuffer(nil)
-	encryptionWriter = aeadEncryptedHeaderBuffer
-
-	common.Must2(encryptionWriter.Write([]byte{s.responseHeader, byte(header.Option)}))
-	err := MarshalCommand(header.Command, encryptionWriter)
+	common.Must2(aeadEncryptedHeaderBuffer.Write([]byte{s.responseHeader, byte(header.Option)}))
+	err := MarshalCommand(header.Command, aeadEncryptedHeaderBuffer)
 	if err != nil {
-		common.Must2(encryptionWriter.Write([]byte{0x00, 0x00}))
+		common.Must2(aeadEncryptedHeaderBuffer.Write([]byte{0x00, 0x00}))
 	}
 
 	aeadResponseHeaderLengthEncryptionKey := vmessaead.KDF16(s.responseBodyKey[:], vmessaead.KDFSaltConstAEADRespHeaderLenKey)

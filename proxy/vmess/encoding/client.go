@@ -8,6 +8,7 @@ import (
 	"encoding/binary"
 	"hash/fnv"
 	"io"
+	"math"
 
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/bitmask"
@@ -28,7 +29,6 @@ type ClientSession struct {
 	requestBodyIV   [16]byte
 	responseBodyKey [16]byte
 	responseBodyIV  [16]byte
-	responseReader  io.Reader
 	responseHeader  byte
 
 	readDrainer drain.Drainer
@@ -206,16 +206,17 @@ func (c *ClientSession) DecodeResponseHeader(reader io.Reader) (*protocol.Respon
 		c.readDrainer.AcknowledgeReceive(n)
 	}
 
+	var headerReader *bytes.Reader
 	if decryptedResponseHeaderBuffer, err := aeadResponseHeaderPayloadEncryptionAEAD.Open(nil, aeadResponseHeaderPayloadEncryptionIV, encryptedResponseHeaderBuffer, nil); err != nil {
 		return nil, drain.WithError(c.readDrainer, reader, errors.New("Failed To Decrypt Payload").Base(err))
 	} else { // nolint: golint
-		c.responseReader = bytes.NewReader(decryptedResponseHeaderBuffer)
+		headerReader = bytes.NewReader(decryptedResponseHeaderBuffer)
 	}
 
 	buffer := buf.StackNew()
 	defer buffer.Release()
 
-	if _, err := buffer.ReadFullFrom(c.responseReader, 4); err != nil {
+	if _, err := buffer.ReadFullFrom(headerReader, 4); err != nil {
 		return nil, errors.New("failed to read response header").Base(err)
 	}
 
@@ -232,7 +233,7 @@ func (c *ClientSession) DecodeResponseHeader(reader io.Reader) (*protocol.Respon
 		dataLen := int32(buffer.Byte(3))
 
 		buffer.Clear()
-		if _, err := buffer.ReadFullFrom(c.responseReader, dataLen); err != nil {
+		if _, err := buffer.ReadFullFrom(headerReader, dataLen); err != nil {
 			return nil, errors.New("failed to read response command").Base(err)
 		}
 		command, err := UnmarshalCommand(cmdID, buffer.Bytes())
@@ -240,8 +241,6 @@ func (c *ClientSession) DecodeResponseHeader(reader io.Reader) (*protocol.Respon
 			header.Command = command
 		}
 	}
-	aesStream := crypto.NewAesDecryptionStream(c.responseBodyKey[:], c.responseBodyIV[:])
-	c.responseReader = crypto.NewCryptionReader(aesStream, reader)
 	return header, nil
 }
 
@@ -313,9 +312,12 @@ func (c *ClientSession) DecodeResponseBody(request *protocol.RequestHeader, read
 
 func GenerateChunkNonce(nonce []byte, size uint32) crypto.BytesGenerator {
 	c := append([]byte(nil), nonce...)
-	count := uint16(0)
+	count := uint32(0)
 	return func() []byte {
-		binary.BigEndian.PutUint16(c, count)
+		if count > math.MaxUint16 {
+			return nil
+		}
+		binary.BigEndian.PutUint16(c, uint16(count))
 		count++
 		return c[:size]
 	}
