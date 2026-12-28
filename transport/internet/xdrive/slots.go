@@ -553,6 +553,7 @@ type slotReader struct {
 	tailMin      time.Duration
 	tailMax      time.Duration
 	stallTimeout time.Duration
+	goneTimeout  time.Duration
 	bodyRate     float64
 }
 
@@ -580,6 +581,7 @@ func newSlotReader(ctx context.Context, store slotStore, table slotTable, p para
 		tailMin:      slotTailMin,
 		tailMax:      slotTailMax,
 		stallTimeout: slotStallTimeout,
+		goneTimeout:  slotGoneTimeout,
 	}
 	if len(first) > 0 {
 		r.ch <- first
@@ -750,15 +752,18 @@ func (r *slotReader) fetch(ctx context.Context, seq int64, offset int, f *slotFe
 		hot := time.Since(r.activeAt) <= r.eagerWindow
 		r.mu.Unlock()
 		if hot && r.isHead(seq) {
-			description, err = r.readHead(ctx, id, seq)
+			description, err = r.readHead(ctx, id, seq, &visibleSince)
 		} else {
 			r.reads.Add(1)
 			description, err = r.store.readDescription(ctx, id)
 		}
 		frame, ok := decodeSlot(description)
-		if err == errNotFound || (err == nil && description == "") {
-			// An absent or empty slot is idle, not a failure.
+		if err == errNotFound || (err == nil && (description == "" || (ok && frame.seq != seq))) {
+			// An absent, empty, or valid prior-generation slot is idle, not a failure.
 			visibleSince = time.Time{}
+		}
+		if err != errNotFound {
+			goneSince = time.Time{}
 		}
 		switch {
 		case err == nil && ok && frame.seq == seq:
@@ -812,9 +817,11 @@ func (r *slotReader) fetch(ctx context.Context, seq int64, offset int, f *slotFe
 				return
 			}
 		case err == errNotFound:
-			if goneSince.IsZero() {
+			if !r.isHead(seq) {
+				goneSince = time.Time{}
+			} else if goneSince.IsZero() {
 				goneSince = time.Now()
-			} else if time.Since(goneSince) > slotGoneTimeout && r.isHead(seq) {
+			} else if time.Since(goneSince) > r.goneTimeout {
 				f.err = errors.New("slot ", id, " of segment ", seq, " is gone").Base(err)
 				return
 			}
@@ -823,7 +830,6 @@ func (r *slotReader) fetch(ctx context.Context, seq int64, offset int, f *slotFe
 				f.err = err
 				return
 			}
-			goneSince = time.Time{}
 			if ctx.Err() == nil && time.Since(warnedAt) > 10*time.Second {
 				warnedAt = time.Now()
 				errors.LogWarningInner(ctx, err, "failed to read slot ", id)
@@ -861,7 +867,7 @@ func (r *slotReader) fetch(ctx context.Context, seq int64, offset int, f *slotFe
 	}
 }
 
-func (r *slotReader) readHead(ctx context.Context, id string, seq int64) (string, error) {
+func (r *slotReader) readHead(ctx context.Context, id string, seq int64, visibleSince *time.Time) (string, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	ctx = context.WithValue(ctx, laneKey{}, true)
@@ -892,11 +898,25 @@ func (r *slotReader) readHead(ctx context.Context, id string, seq int64) (string
 			if res.err != nil {
 				return res.description, res.err
 			}
-			if frame, ok := decodeSlot(res.description); ok && frame.seq == seq {
+			frame, ok := decodeSlot(res.description)
+			if ok && frame.seq == seq {
 				return res.description, nil
+			}
+			if !ok && res.description != "" {
+				if visibleSince.IsZero() {
+					*visibleSince = time.Now()
+				}
+				if time.Since(*visibleSince) > r.stallTimeout {
+					return res.description, nil
+				}
+			} else {
+				*visibleSince = time.Time{}
 			}
 			last, seen = res, true
 		case <-ticker.C:
+			if seen && !visibleSince.IsZero() && time.Since(*visibleSince) > r.stallTimeout {
+				return last.description, nil
+			}
 			r.mu.Lock()
 			idle := time.Since(r.activeAt) > r.eagerWindow
 			r.mu.Unlock()
