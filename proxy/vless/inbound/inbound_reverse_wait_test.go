@@ -228,3 +228,37 @@ func TestReverseLifecycleConcurrencyEmaillessAndProtection(t *testing.T) {
 		t.Fatal("GetReverse after Close() registered orphan handler")
 	}
 }
+
+func TestRemoveUserAndGetReverseNoOrphanEndpoint(t *testing.T) {
+	origTimeout := reverseOutboundWaitTimeout
+	origPoll := reverseOutboundPollInterval
+	reverseOutboundWaitTimeout = 200 * time.Millisecond
+	reverseOutboundPollInterval = 2 * time.Millisecond
+	defer func() {
+		reverseOutboundWaitTimeout = origTimeout
+		reverseOutboundPollInterval = origPoll
+	}()
+
+	for range 20 {
+		manager := &stubOutboundManager{}
+		handler, account := newReverseTestHandler(t, manager)
+
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			_, _ = handler.GetReverse(account)
+		}()
+		go func() {
+			defer wg.Done()
+			time.Sleep(time.Millisecond)
+			_ = handler.RemoveUser(context.Background(), "reverse@example.com")
+			_ = manager.AddHandler(context.Background(), &stubOutboundHandler{tag: "direct"})
+		}()
+		wg.Wait()
+
+		if got := manager.GetHandler("reverse-tag"); got != nil {
+			t.Fatal("GetReverse recreated orphaned PublicEndpoint after RemoveUser")
+		}
+	}
+}

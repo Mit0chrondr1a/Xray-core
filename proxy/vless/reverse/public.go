@@ -168,10 +168,18 @@ func (w *PublicWorker) Close() {
 
 func (p *PublicEndpoint) heartbeat(w *PublicWorker, s *multiplex.Session) {
 	var err error
-	defer func() { s.CloseWithError(err) }()
+	drained := false
+	defer func() {
+		s.CloseWithError(err)
+		if !drained {
+			p.access.Lock()
+			w.state = Control_DRAIN
+			p.access.Unlock()
+			w.client.Close()
+		}
+	}()
 	err = w.writeControl(s, Control_ACTIVE)
 	if err != nil {
-		w.client.Close()
 		return
 	}
 	timer := time.NewTimer(2 * time.Second)
@@ -203,6 +211,7 @@ func (p *PublicEndpoint) heartbeat(w *PublicWorker, s *multiplex.Session) {
 			w.state = Control_DRAIN
 			p.access.Unlock()
 			err = w.writeControl(s, Control_DRAIN)
+			drained = err == nil
 			return
 		}
 		if counter == 1 {

@@ -51,8 +51,9 @@ func StartIntranet(ctx context.Context, dispatch func(context.Context, net.Desti
 				errors.LogWarningInner(ctx, err, "failed to create intranet worker")
 				continue
 			}
-			w := &intranetWorker{dispatch: dispatch}
-			w.worker = multiplex.NewServerWorker(session.ContextWithIsReverseMux(physical, true), w.handle, link)
+			workerCtx, workerCancel := context.WithCancel(physical)
+			w := &intranetWorker{dispatch: dispatch, closeWorker: workerCancel}
+			w.worker = multiplex.NewServerWorker(session.ContextWithIsReverseMux(workerCtx, true), w.handle, link)
 			workers = append(workers, w)
 		}
 	}()
@@ -60,9 +61,10 @@ func StartIntranet(ctx context.Context, dispatch func(context.Context, net.Desti
 }
 
 type intranetWorker struct {
-	worker   *multiplex.ServerWorker
-	dispatch func(context.Context, net.Destination, *transport.Link) error
-	state    atomic.Int32
+	worker      *multiplex.ServerWorker
+	closeWorker context.CancelFunc
+	dispatch    func(context.Context, net.Destination, *transport.Link) error
+	state       atomic.Int32
 }
 
 // handle forwards user traffic or consumes the native Reverse control stream.
@@ -72,6 +74,14 @@ func (w *intranetWorker) handle(ctx context.Context, dest net.Destination, link 
 	}
 	defer common.Close(link.Writer)
 	defer common.Interrupt(link.Reader)
+	defer func() {
+		if w.state.Load() != int32(Control_DRAIN) {
+			w.state.Store(int32(Control_DRAIN))
+			if w.closeWorker != nil {
+				w.closeWorker()
+			}
+		}
+	}()
 	for {
 		mb, readErr := link.Reader.ReadMultiBuffer()
 		for _, b := range mb {

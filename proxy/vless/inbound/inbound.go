@@ -245,6 +245,13 @@ func (h *Handler) GetReverse(a *vless.MemoryAccount) (*reverse.PublicEndpoint, e
 		h.rvsMu.Unlock()
 		return nil, errors.New("reverse: inbound handler is closed")
 	}
+	if cur := h.validator.Get(a.ID.UUID()); cur == nil {
+		h.rvsMu.Unlock()
+		return nil, errors.New("reverse: user " + a.ID.String() + " doesn't exist anymore")
+	} else if ca := cur.Account.(*vless.MemoryAccount); ca.Reverse == nil || ca.Reverse.Tag != tag {
+		h.rvsMu.Unlock()
+		return nil, errors.New("reverse: user " + a.ID.String() + " is not allowed to create reverse proxy")
+	}
 	if r := h.outboundHandlerManager.GetHandler(tag); r != nil {
 		if pe, ok := r.(*reverse.PublicEndpoint); ok {
 			if h.reverseTags == nil {
@@ -279,6 +286,11 @@ func (h *Handler) GetReverse(a *vless.MemoryAccount) (*reverse.PublicEndpoint, e
 	defer h.rvsMu.Unlock()
 	if h.closed {
 		return nil, errors.New("reverse: inbound handler is closed")
+	}
+	if cur := h.validator.Get(a.ID.UUID()); cur == nil {
+		return nil, errors.New("reverse: user " + a.ID.String() + " doesn't exist anymore")
+	} else if ca := cur.Account.(*vless.MemoryAccount); ca.Reverse == nil || ca.Reverse.Tag != tag {
+		return nil, errors.New("reverse: user " + a.ID.String() + " is not allowed to create reverse proxy")
 	}
 	if r := h.outboundHandlerManager.GetHandler(tag); r != nil {
 		if pe, ok := r.(*reverse.PublicEndpoint); ok {
@@ -354,8 +366,12 @@ func (h *Handler) AddUser(ctx context.Context, u *protocol.MemoryUser) error {
 
 // RemoveUser implements proxy.UserManager.RemoveUser().
 func (h *Handler) RemoveUser(ctx context.Context, e string) error {
-	h.RemoveReverse(h.validator.GetByEmail(e))
-	return h.validator.Del(e)
+	u := h.validator.GetByEmail(e)
+	err := h.validator.Del(e)
+	if err == nil && u != nil {
+		h.RemoveReverse(u)
+	}
+	return err
 }
 
 // GetUser implements proxy.UserManager.GetUser().
