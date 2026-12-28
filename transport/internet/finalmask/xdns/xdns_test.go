@@ -6,10 +6,13 @@ import (
 	"encoding/base32"
 	"fmt"
 	mrand "math/rand"
+	gonet "net"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/xtls/xray-core/common"
+	"github.com/xtls/xray-core/common/net"
 	"golang.org/x/net/dns/dnsmessage"
 )
 
@@ -245,3 +248,36 @@ func TestAlphabet(t *testing.T) {
 		}
 	}
 }
+
+func TestNewTCPResolverRejectsInvalidWorker(t *testing.T) {
+	for _, w := range []int32{0, -1} {
+		if _, err := NewTCPResolver(&ResolverProto{Addr: "127.0.0.1:53", Worker: w}, nil); err == nil {
+			t.Fatalf("expected error for Worker=%d", w)
+		}
+	}
+}
+
+func TestUDPResolverAddrConcurrentNoRace(t *testing.T) {
+	r := &UDPResolver{
+		readCh:  make(chan []byte),
+		closeCh: make(chan struct{}),
+	}
+	var wg sync.WaitGroup
+	stop := make(chan struct{})
+	for i := range 4 {
+		wg.Add(1)
+		go func(port int) {
+			defer wg.Done()
+			for j := 0; j < 200; j++ {
+				if port%2 == 0 {
+					r.udpAddr.Store(&net.UDPAddr{IP: gonet.IPv4(127, 0, 0, 1), Port: 53 + j})
+				} else {
+					_ = r.Addr()
+				}
+			}
+		}(i)
+	}
+	close(stop)
+	wg.Wait()
+}
+

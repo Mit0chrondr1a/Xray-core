@@ -28,6 +28,9 @@ type TCPResolver struct {
 }
 
 func NewTCPResolver(config *ResolverProto, dialer *finalmask.Dialer) (Resolver, error) {
+	if config.Worker < 1 {
+		return nil, errors.New("invalid worker")
+	}
 	dest, err := net.ParseDestination("tcp:" + config.Addr)
 	if err != nil {
 		return nil, err

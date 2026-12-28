@@ -4,6 +4,7 @@ import (
 	"errors"
 	"io"
 	"sync"
+	"sync/atomic"
 
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/transport/internet/finalmask"
@@ -14,7 +15,7 @@ type UDPResolver struct {
 	dialer *finalmask.Dialer
 
 	conn    net.PacketConn
-	udpAddr *net.UDPAddr
+	udpAddr atomic.Pointer[net.UDPAddr]
 
 	readCh  chan []byte
 	closeCh chan struct{}
@@ -33,7 +34,7 @@ func NewUDPResolver(config *ResolverProto, dialer *finalmask.Dialer) (Resolver, 
 		readCh:  make(chan []byte),
 		closeCh: make(chan struct{}),
 	}
-	if err := r.dial(); err != nil {
+	if _, _, err := r.dial(); err != nil {
 		r.Close()
 		return nil, err
 	}
@@ -49,28 +50,51 @@ func (r *UDPResolver) closed() bool {
 	}
 }
 
-func (r *UDPResolver) dial() error {
+func (r *UDPResolver) dial() (net.PacketConn, *net.UDPAddr, error) {
+	r.mu.Lock()
 	if r.closed() {
-		return errors.New("closed")
+		r.mu.Unlock()
+		return nil, nil, errors.New("closed")
 	}
 	if r.conn != nil {
-		return nil
+		conn, addr := r.conn, r.udpAddr.Load()
+		r.mu.Unlock()
+		return conn, addr, nil
 	}
-	conn, err := r.dialer.DialUDP(r.dest)
+	r.mu.Unlock()
+
+	rawConn, err := r.dialer.DialUDP(r.dest)
 	if err != nil {
-		return err
+		return nil, nil, err
 	}
-	r.conn = conn.(*net.PacketConnWrapper).PacketConn
-	r.udpAddr = conn.RemoteAddr().(*net.UDPAddr)
+	pktConn := rawConn.(*net.PacketConnWrapper).PacketConn
+	udpAddr := rawConn.RemoteAddr().(*net.UDPAddr)
+
+	r.mu.Lock()
+	if r.closed() {
+		r.mu.Unlock()
+		_ = pktConn.Close()
+		return nil, nil, errors.New("closed")
+	}
+	if r.conn != nil {
+		conn, addr := r.conn, r.udpAddr.Load()
+		r.mu.Unlock()
+		_ = pktConn.Close()
+		return conn, addr, nil
+	}
+	r.conn = pktConn
+	r.udpAddr.Store(udpAddr)
 	r.wg.Add(1)
-	go r.recv(conn.(*net.PacketConnWrapper).PacketConn)
-	return nil
+	go r.recv(pktConn)
+	r.mu.Unlock()
+	return pktConn, udpAddr, nil
 }
 
 func (r *UDPResolver) recv(conn net.PacketConn) {
 	defer r.wg.Done()
 
 	var buf [4096]byte
+loop:
 	for {
 		n, _, err := conn.ReadFrom(buf[:])
 		if err != nil {
@@ -81,19 +105,22 @@ func (r *UDPResolver) recv(conn net.PacketConn) {
 		select {
 		case <-r.closeCh:
 			pool4K.Put(p[:cap(p)])
+			break loop
 		case r.readCh <- p[:n]:
 		}
 	}
 
 	r.mu.Lock()
-	defer r.mu.Unlock()
+	if r.conn == conn {
+		r.conn = nil
+	}
+	r.mu.Unlock()
 
 	_ = conn.Close()
-	r.conn = nil
 }
 
 func (r *UDPResolver) Addr() *net.UDPAddr {
-	return r.udpAddr
+	return r.udpAddr.Load()
 }
 
 func (r *UDPResolver) Read(p []byte) (n int, err error) {
@@ -107,12 +134,11 @@ func (r *UDPResolver) Read(p []byte) (n int, err error) {
 }
 
 func (r *UDPResolver) Send(p []byte) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if err := r.dial(); err != nil {
+	conn, addr, err := r.dial()
+	if err != nil {
 		return
 	}
-	_, _ = r.conn.WriteTo(p, r.udpAddr)
+	_, _ = conn.WriteTo(p, addr)
 }
 
 func (r *UDPResolver) Close() {
@@ -123,6 +149,7 @@ func (r *UDPResolver) Close() {
 	}
 	close(r.closeCh)
 	conn := r.conn
+	r.conn = nil
 	r.mu.Unlock()
 	if conn != nil {
 		_ = conn.Close()
