@@ -172,3 +172,74 @@ func TestToken401RefetchOnce(t *testing.T) {
 		t.Fatalf("stale invalidation cleared the fresh token: %q", tok)
 	}
 }
+
+func TestTokenForegroundCoalescesWithBackgroundRefresh(t *testing.T) {
+	ts := newTokenServer(http.StatusOK, 120*time.Millisecond)
+	defer ts.srv.Close()
+	s := ts.storage()
+	s.token = "cached"
+	s.tokenLifetime = 10 * time.Second
+	s.tokenExpiry = time.Now().Add(time.Second) // inside proactive refresh window
+
+	if tok, err := s.accessToken(context.Background()); err != nil || tok != "cached" {
+		t.Fatalf("initial accessToken=%q err=%v", tok, err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for ts.requests() == 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+
+	// Expire the cached token while the background flight is still running.
+	s.invalidateToken("cached")
+
+	var wg sync.WaitGroup
+	for range 6 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			tok, err := s.accessToken(context.Background())
+			if err != nil || tok != "new-token" {
+				t.Errorf("foreground accessToken=%q err=%v, want (new-token, nil)", tok, err)
+			}
+		}()
+	}
+	wg.Wait()
+
+	if n := ts.requests(); n != 1 {
+		t.Fatalf("foreground callers launched duplicate token fetch: requests=%d, want 1", n)
+	}
+}
+
+func TestToken401ClearsBackgroundFailureBackoff(t *testing.T) {
+	ts := newTokenServer(http.StatusInternalServerError, 0)
+	defer ts.srv.Close()
+	s := ts.storage()
+	s.token = "cached"
+	s.tokenLifetime = 10 * time.Second
+	s.tokenExpiry = time.Now().Add(time.Second)
+
+	if tok, err := s.accessToken(context.Background()); err != nil || tok != "cached" {
+		t.Fatalf("initial accessToken=%q err=%v", tok, err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		s.tokenMu.Lock()
+		done := s.flight == nil && !s.tokenRetryAt.IsZero()
+		s.tokenMu.Unlock()
+		if done {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	ts.mu.Lock()
+	ts.mode = http.StatusOK
+	ts.mu.Unlock()
+
+	// HTTP 401 invalidation must clear background backoff so recovery succeeds immediately.
+	s.invalidateToken("cached")
+	tok, err := s.accessToken(context.Background())
+	if err != nil || tok != "new-token" {
+		t.Fatalf("accessToken after 401=%q err=%v, want (new-token, nil)", tok, err)
+	}
+}

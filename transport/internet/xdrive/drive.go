@@ -92,7 +92,6 @@ type driveShared struct {
 	token         string
 	tokenExpiry   time.Time
 	tokenLifetime time.Duration
-	refreshing    bool
 	authErr       error
 	flight        *tokenFlight
 	tokenRetryAt  time.Time
@@ -176,6 +175,39 @@ func isAuthError(err error) bool {
 	return ok
 }
 
+// startTokenFlightLocked starts one shared token fetch; called with tokenMu held.
+func (s *driveStorage) startTokenFlightLocked() *tokenFlight {
+	f := &tokenFlight{done: make(chan struct{})}
+	s.flight = f
+	go func() {
+		fetchCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		token, lifetime, err := s.fetchToken(fetchCtx)
+		cancel()
+
+		s.tokenMu.Lock()
+		if s.flight == f {
+			s.flight = nil
+		}
+		f.token, f.lifetime, f.err = token, lifetime, err
+		if err != nil {
+			if isAuthError(err) && s.authErr == nil {
+				s.authErr = err
+				errors.LogError(context.Background(), err)
+			}
+			s.lastTokenErr = err
+			s.noteTokenFailure()
+		} else if s.authErr == nil {
+			s.storeToken(token, lifetime)
+			s.tokenBackoff = 0
+			s.tokenRetryAt = time.Time{}
+			s.lastTokenErr = nil
+		}
+		close(f.done)
+		s.tokenMu.Unlock()
+	}()
+	return f
+}
+
 func (s *driveStorage) accessToken(ctx context.Context) (string, error) {
 	s.tokenMu.Lock()
 	if s.authErr != nil {
@@ -184,62 +216,40 @@ func (s *driveStorage) accessToken(ctx context.Context) (string, error) {
 		return "", err
 	}
 	if s.token != "" && time.Now().Before(s.tokenExpiry) {
-		if s.tokenLifetime > 0 && time.Until(s.tokenExpiry) < s.tokenLifetime/5 && !s.refreshing && time.Now().After(s.tokenRetryAt) {
-			s.refreshing = true
-			go s.refreshTokenBackground()
+		if s.tokenLifetime > 0 && time.Until(s.tokenExpiry) < s.tokenLifetime/5 && s.flight == nil && !time.Now().Before(s.tokenRetryAt) {
+			s.startTokenFlightLocked()
 		}
 		token := s.token
 		s.tokenMu.Unlock()
 		return token, nil
 	}
-	if f := s.flight; f != nil {
-		s.tokenMu.Unlock()
-		select {
-		case <-f.done:
-		case <-ctx.Done():
-			return "", ctx.Err()
+	f := s.flight
+	if f == nil {
+		if time.Now().Before(s.tokenRetryAt) && s.lastTokenErr != nil {
+			err := s.lastTokenErr
+			s.tokenMu.Unlock()
+			return "", err
 		}
-		if f.err != nil {
-			return "", f.err
+		if err := ctx.Err(); err != nil {
+			s.tokenMu.Unlock()
+			return "", err
 		}
-		return f.token, nil
+		f = s.startTokenFlightLocked()
 	}
-	if time.Now().Before(s.tokenRetryAt) && s.lastTokenErr != nil {
-		err := s.lastTokenErr
-		s.tokenMu.Unlock()
-		return "", err
-	}
-	f := &tokenFlight{done: make(chan struct{})}
-	s.flight = f
 	s.tokenMu.Unlock()
 
-	// The shared fetch must outlive any single waiter's cancellation.
-	fetchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
-	token, lifetime, err := s.fetchToken(fetchCtx)
-	cancel()
-
-	s.tokenMu.Lock()
-	s.flight = nil
-	f.token, f.lifetime, f.err = token, lifetime, err
-	if err != nil {
-		s.lastTokenErr = err
-		if isAuthError(err) {
-			s.authErr = err
-			errors.LogError(ctx, err)
-		}
-		s.noteTokenFailure()
-	} else {
-		s.storeToken(token, lifetime)
-		s.tokenBackoff = 0
-		s.tokenRetryAt = time.Time{}
-		s.lastTokenErr = nil
-	}
-	close(f.done)
-	s.tokenMu.Unlock()
-	if err != nil {
+	if err := ctx.Err(); err != nil {
 		return "", err
 	}
-	return token, nil
+	select {
+	case <-f.done:
+	case <-ctx.Done():
+		return "", ctx.Err()
+	}
+	if f.err != nil {
+		return "", f.err
+	}
+	return f.token, nil
 }
 
 // noteTokenFailure backs off further token fetches so a failing endpoint is
@@ -261,31 +271,6 @@ func (s *driveStorage) storeToken(token string, lifetime time.Duration) {
 		expiry -= time.Minute
 	}
 	s.tokenExpiry = time.Now().Add(expiry)
-}
-
-func (s *driveStorage) refreshTokenBackground() {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	token, lifetime, err := s.fetchToken(ctx)
-
-	s.tokenMu.Lock()
-	defer s.tokenMu.Unlock()
-	s.refreshing = false
-	if err != nil {
-		if isAuthError(err) && s.authErr == nil {
-			s.authErr = err
-			errors.LogError(ctx, err)
-		}
-		s.lastTokenErr = err
-		s.noteTokenFailure()
-		return
-	}
-	if s.authErr == nil {
-		s.storeToken(token, lifetime)
-		s.tokenBackoff = 0
-		s.tokenRetryAt = time.Time{}
-		s.lastTokenErr = nil
-	}
 }
 
 func (s *driveStorage) fetchToken(ctx context.Context) (string, time.Duration, error) {
@@ -532,6 +517,10 @@ func (s *driveStorage) invalidateToken(used string) {
 	s.tokenMu.Lock()
 	if s.token == used {
 		s.token = ""
+		s.tokenExpiry = time.Time{}
+		s.tokenRetryAt = time.Time{}
+		s.tokenBackoff = 0
+		s.lastTokenErr = nil
 	}
 	s.tokenMu.Unlock()
 }

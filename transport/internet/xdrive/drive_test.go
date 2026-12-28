@@ -975,7 +975,7 @@ func TestDriveBackgroundTokenRefresh(t *testing.T) {
 		waitFor(t, "the background refresh", func() bool {
 			s.tokenMu.Lock()
 			defer s.tokenMu.Unlock()
-			return s.token != "old" && !s.refreshing
+			return s.token != "old" && s.flight == nil
 		})
 	})
 
@@ -999,7 +999,7 @@ func TestDriveBackgroundTokenRefresh(t *testing.T) {
 		waitFor(t, "one background refresh", func() bool {
 			s.tokenMu.Lock()
 			defer s.tokenMu.Unlock()
-			return !s.refreshing && s.token != "old"
+			return s.flight == nil && s.token != "old"
 		})
 		if n := callCount(); n != 1 {
 			t.Fatalf("concurrent calls started %d refreshes, want one", n)
@@ -1020,7 +1020,7 @@ func TestDriveBackgroundTokenRefresh(t *testing.T) {
 		waitFor(t, "the failed refresh to clear", func() bool {
 			s.tokenMu.Lock()
 			defer s.tokenMu.Unlock()
-			return !s.refreshing
+			return s.flight == nil
 		})
 		s.tokenMu.Lock()
 		token := s.token
@@ -1040,7 +1040,7 @@ func TestDriveBackgroundTokenRefresh(t *testing.T) {
 		waitFor(t, "the later refresh", func() bool {
 			s.tokenMu.Lock()
 			defer s.tokenMu.Unlock()
-			return s.token != "old" && !s.refreshing
+			return s.token != "old" && s.flight == nil
 		})
 		if n := callCount(); n != 2 {
 			t.Fatalf("the retry made %d token requests, want two", n)
@@ -1061,7 +1061,7 @@ func TestDriveBackgroundTokenRefresh(t *testing.T) {
 		waitFor(t, "the sticky auth error", func() bool {
 			s.tokenMu.Lock()
 			defer s.tokenMu.Unlock()
-			return s.authErr != nil && !s.refreshing
+			return s.authErr != nil && s.flight == nil
 		})
 		before := callCount()
 		if _, err := s.accessToken(context.Background()); !isAuthError(err) {
