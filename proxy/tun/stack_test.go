@@ -2339,3 +2339,218 @@ func TestChecksum(t *testing.T) {
 		}
 	}
 }
+
+func TestTCPMSSShrinkConcurrentWithSegmenterWrite(t *testing.T) {
+	conns := make(chan accepted, 1)
+	p, l := newPeer(t, "10.0.0.1:1234", "10.0.0.2:80")
+	l.segments = true
+	newTestStack(t, l, accept(conns))
+	p.connect(nil)
+	a := take(t, conns)
+	c := a.conn.(*tcpConn)
+
+	// Drain outbound packets, shrinking MSS and advancing ACK so WriteMultiBuffer finishes.
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		ack := p.ack
+		shrunk := false
+		for {
+			select {
+			case <-l.done:
+				return
+			case pkt := <-p.sent:
+				s := p.segment(pkt)
+				if s.flags&tcpAck != 0 && len(s.payload) > 0 {
+					if !shrunk {
+						shrunk = true
+						c.shrink(s.seq, 1000)
+					}
+					if int32(s.seq+uint32(len(s.payload))-ack) > 0 {
+						ack = s.seq + uint32(len(s.payload))
+					}
+					b := p.bytes(p.seq, tcpAck, nil, nil)
+					t := b[ipv4HeaderSize:]
+					binary.BigEndian.PutUint32(t[8:], ack)
+					t[16], t[17] = 0, 0
+					binary.BigEndian.PutUint16(t[16:], transportChecksum(b[:ipv4HeaderSize], protoTCP, t, nil))
+					select {
+					case l.in <- b:
+					case <-l.done:
+						return
+					}
+				}
+			}
+		}
+	}()
+
+	payload := bytes.Repeat([]byte("a"), 32<<10)
+	if err := a.conn.(buf.Writer).WriteMultiBuffer(buf.MergeBytes(nil, payload)); err != nil {
+		t.Fatal(err)
+	}
+	l.Close()
+	<-done
+}
+
+func TestTCPRcvHeldReleasedOnInOrderFIN(t *testing.T) {
+	conns := make(chan accepted, 1)
+	p, l := newPeer(t, "10.0.0.1:1234", "10.0.0.2:80")
+	newTestStack(t, l, accept(conns))
+	p.connect(nil)
+	a := take(t, conns)
+	c := a.conn.(*tcpConn)
+
+	// Queue an out-of-order FIN and verify a later out-of-order FIN does not overwrite rcvEnd.
+	p.send(p.seq+5, tcpAck|tcpFin, nil, []byte("xy"))
+	p.receive()
+	p.send(p.seq+20, tcpAck|tcpFin, nil, []byte("z"))
+	p.receive()
+
+	c.mu.Lock()
+	firstEnd, ends, heldCount := c.rcvEnd, c.rcvEnds, len(c.rcvHeld)
+	c.mu.Unlock()
+	if !ends || firstEnd != p.seq+7 || heldCount != 2 {
+		t.Fatalf("unexpected out-of-order FIN state: ends=%v rcvEnd=%d want=%d held=%d", ends, firstEnd, p.seq+7, heldCount)
+	}
+
+	// Send an in-order segment carrying FIN; remaining rcvHeld buffers must be released.
+	p.send(p.seq, tcpAck|tcpFin, nil, []byte("a"))
+	p.receive()
+
+	c.mu.Lock()
+	heldAfter, endsAfter, peerFin, state := len(c.rcvHeld), c.rcvEnds, c.peerFin, c.state
+	c.mu.Unlock()
+	if heldAfter != 0 || endsAfter || !peerFin || state != tcpCloseWait {
+		t.Fatalf("after in-order FIN: held=%d ends=%v peerFin=%v state=%v", heldAfter, endsAfter, peerFin, state)
+	}
+	a.conn.Close()
+}
+
+func TestTCPPublishVsCloseRace(t *testing.T) {
+	for range 20 {
+		l := newLink()
+		l.out = func([]byte) {}
+		s := newTestStack(t, l, func(c net.Conn, _ net.Destination) { _ = c.Close() })
+		s.addresses = []netip.Addr{netip.MustParseAddr("10.0.0.2")}
+
+		var wg sync.WaitGroup
+		wg.Go(func() {
+			for i := range uint16(32) {
+				p := packet{
+					src:     netip.MustParseAddr("10.0.0.1"),
+					dst:     netip.MustParseAddr("10.0.0.2"),
+					proto:   protoTCP,
+					payload: make([]byte, tcpHeaderSize),
+				}
+				binary.BigEndian.PutUint16(p.payload[0:2], 20000+i)
+				binary.BigEndian.PutUint16(p.payload[2:4], 80)
+				p.payload[12] = tcpHeaderSize / 4 << 4
+				p.payload[13] = tcpSyn
+				s.handleTCP(p)
+			}
+		})
+		wg.Go(func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+			defer cancel()
+			if conn, err := s.DialTCP(ctx, netip.MustParseAddrPort("10.0.0.1:443")); err == nil {
+				_ = conn.Close()
+			}
+		})
+		wg.Go(func() {
+			time.Sleep(time.Millisecond)
+			_ = s.Close()
+		})
+		wg.Wait()
+
+		if got := s.opening.Load(); got != 0 {
+			t.Fatalf("s.opening = %d after Close, want 0", got)
+		}
+		l.Close()
+	}
+}
+
+func TestTCPPMTUShrinkDoesNotMaskCongestionRTO(t *testing.T) {
+	conns := make(chan accepted, 1)
+	p, l := newPeer(t, "10.0.0.1:1234", "10.0.0.2:80")
+	newTestStack(t, l, accept(conns))
+	p.connect(nil)
+	a := take(t, conns)
+	c := a.conn.(*tcpConn)
+
+	sent := make([]byte, 3000)
+	write(t, a.conn, sent)
+	pkt := p.packet()
+	first := p.segment(pkt)
+	for size := len(first.payload); size < len(sent); {
+		size += len(p.receive().payload)
+	}
+
+	c.mu.Lock()
+	beforeSST := c.ssthresh
+	c.cwnd = 4 * uint32(c.mss)
+	c.mu.Unlock()
+
+	p.icmp(tooLarge(pkt, 1000))
+	p.receive()
+
+	c.mu.Lock()
+	recoveryAfterShrink := c.recovery
+	sstAfterShrink := c.ssthresh
+	c.stalled = c.retransmitTicks
+	c.mu.Unlock()
+	if recoveryAfterShrink != tcpRecoveryPMTU {
+		t.Fatalf("recovery after shrink = %v, want tcpRecoveryPMTU", recoveryAfterShrink)
+	}
+	if sstAfterShrink != beforeSST {
+		t.Fatalf("PMTU shrink unexpectedly changed ssthresh: %d -> %d", beforeSST, sstAfterShrink)
+	}
+
+	c.tick()
+	p.receive()
+
+	c.mu.Lock()
+	recoveryAfterRTO := c.recovery
+	sstAfterRTO := c.ssthresh
+	c.mu.Unlock()
+	if recoveryAfterRTO != tcpRecoveryCongestion {
+		t.Fatalf("recovery after RTO = %v, want tcpRecoveryCongestion", recoveryAfterRTO)
+	}
+	if sstAfterRTO >= sstAfterShrink {
+		t.Fatalf("RTO after PMTU shrink did not cut ssthresh: %d (was %d)", sstAfterRTO, sstAfterShrink)
+	}
+	a.conn.Close()
+}
+
+func TestTCPSendOrderedDefersWhileSending(t *testing.T) {
+	conns := make(chan accepted, 1)
+	p, l := newPeer(t, "10.0.0.1:1234", "10.0.0.2:80")
+	newTestStack(t, l, accept(conns))
+	p.connect(nil)
+	a := take(t, conns)
+	c := a.conn.(*tcpConn)
+
+	c.mu.Lock()
+	c.sending = true
+	c.sendOrdered(c.sndNxt, tcpAck, nil, nil)
+	queued := len(c.pendingSends)
+	c.mu.Unlock()
+	if queued != 1 {
+		t.Fatalf("expected 1 queued segment while sending, got %d", queued)
+	}
+	p.silent(20 * time.Millisecond)
+
+	c.mu.Lock()
+	c.sending = false
+	pending := c.pendingSends
+	c.pendingSends = nil
+	for _, ps := range pending {
+		c.send(ps.seq, ps.flags, ps.options, ps.payload)
+	}
+	c.mu.Unlock()
+
+	s := p.receive()
+	if s.flags != tcpAck {
+		t.Fatalf("expected deferred ACK segment, got flags %d", s.flags)
+	}
+	a.conn.Close()
+}

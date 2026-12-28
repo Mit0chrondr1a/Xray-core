@@ -341,16 +341,18 @@ func (s *stack) handleTCP(p packet) {
 		return
 	}
 	c = newTCPConn(s, f)
+	c.state = tcpSynReceived
 	c.synchronize(seg)
+	c.mu.Lock()
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
+		c.mu.Unlock()
 		return
 	}
 	s.conns[f] = c
-	s.mu.Unlock()
 	s.opening.Add(1)
-	c.mu.Lock()
+	s.mu.Unlock()
 	c.sendSyn()
 	c.arm(tcpTick)
 	c.mu.Unlock()
@@ -381,8 +383,8 @@ func (s *stack) refuse(f flow, seg segment) {
 }
 
 // remove forgets a connection. c.mu is held
-func (s *stack) remove(c *tcpConn) {
-	if !c.established {
+func (s *stack) remove(c *tcpConn, wasOpening bool) {
+	if wasOpening {
 		s.opening.Add(-1)
 	}
 	s.mu.Lock()

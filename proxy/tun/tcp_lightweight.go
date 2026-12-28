@@ -106,6 +106,34 @@ func nextOption(o []byte) (kind byte, value, rest []byte) {
 	return o[0], o[2:o[1]], o[o[1]:]
 }
 
+type tcpState uint8
+
+const (
+	tcpSynSent tcpState = iota
+	tcpSynReceived
+	tcpEstablished
+	tcpCloseWait
+	tcpFinWait
+	tcpLastAck
+	tcpLingering
+	tcpClosed
+)
+
+type tcpRecovery uint8
+
+const (
+	tcpRecoveryNone tcpRecovery = iota
+	tcpRecoveryCongestion
+	tcpRecoveryPMTU
+)
+
+type pendingSegment struct {
+	seq     uint32
+	flags   byte
+	options []byte
+	payload []byte
+}
+
 // held is a segment that came before the one in front of it
 type held struct {
 	seq  uint32
@@ -144,11 +172,9 @@ type tcpConn struct {
 	readable sync.Cond
 	writable sync.Cond
 
-	established bool
+	state tcpState
 	// opened is there while DialTCP waits for the answer to its SYN, and closed when that wait is over
 	opened chan struct{}
-	// closed is set when Close is called
-	closed bool
 	// err is why the connection is gone
 	err error
 
@@ -159,7 +185,7 @@ type tcpConn struct {
 	rcvAdvertised int32
 	rcvQueue      buf.MultiBuffer
 	rcvLen        int32
-	rcvFin        bool
+	peerFin       bool
 	// rcvEnd is where what the system sends ends, if rcvEnds: its FIN came with a segment that waits in rcvHeld
 	rcvEnd  uint32
 	rcvEnds bool
@@ -176,22 +202,22 @@ type tcpConn struct {
 	sndQueue buf.MultiBuffer
 	// sndBase is the sequence number of the first byte of sndQueue
 	sndBase uint32
-	sndFin  bool
 	// writing is how many of the last of sndQueue WriteMultiBuffer is sending, it is the only one to release them
 	writing int
 	// blocked is set while WriteMultiBuffer waits for the window
 	blocked bool
 	// sending is set while WriteMultiBuffer writes a segment without mu, ackWanted if sendAck was called meanwhile
 	sending, ackWanted bool
+	pendingSends       []pendingSegment
 	dupAcks            int
 	// cwnd is how much the way to the system takes at once, as far as that is known: it grows while what is sent
 	// arrives, by as much as arrives below ssthresh, and is cut when something is lost
 	cwnd, ssthresh uint32
 	// sacked is what the system says it has past sndUna, in order and apart from each other
 	sacked [][2]uint32
-	// recovering is set from a sign of loss until what was sent by then, up to recover, is acknowledged
-	recovering bool
-	recover    uint32
+	// recovery distinguishes congestion loss recovery from PMTU-shrink retransmission until recover is acknowledged
+	recovery tcpRecovery
+	recover  uint32
 	// lost is the end of what is lost past the last of sacked, resent the end of what was sent again since then
 	lost, resent uint32
 	// headAt is when the segment at sndUna was sent again, or took that place while something was lost.
@@ -206,11 +232,22 @@ type tcpConn struct {
 
 	timer *time.Timer
 	armed bool
-	// stalled counts ticks without an acknowledgment of what waits for one
-	stalled, retransmitTicks, retransmits int
+	// stalled counts ticks without an acknowledgment of what waits for one; probeTicks counts zero-window probe ticks
+	stalled, probeTicks, retransmitTicks, retransmits int
 	// lostTicks counts the ticks since the timer sent again the first time since something was acknowledged
 	lostTicks int
-	lingered  bool
+}
+
+func (c *tcpConn) isOpening() bool {
+	return c.state == tcpSynSent || c.state == tcpSynReceived
+}
+
+func (c *tcpConn) isLocalClosed() bool {
+	return c.state == tcpFinWait || c.state == tcpLastAck || c.state == tcpLingering || c.state == tcpClosed
+}
+
+func (c *tcpConn) hasSndFin() bool {
+	return c.state == tcpFinWait || c.state == tcpLastAck || c.state == tcpLingering
 }
 
 func newTCPConn(s *stack, f flow) *tcpConn {
@@ -283,16 +320,15 @@ func (s *stack) DialTCP(ctx context.Context, remote netip.AddrPort) (net.Conn, e
 	}
 	f.dst = netip.AddrPortFrom(local, port)
 	c := newTCPConn(s, f)
+	c.state = tcpSynSent
 	// what the SYN offers, until the answer says what of it is taken
 	c.sack, c.stamps, c.rcvShift, c.opened = true, s.stamps, tcpWindowShift, opened
-	s.conns[f] = c
-	s.mu.Unlock()
-	s.opening.Add(1)
 	c.mu.Lock()
-	if c.err == nil {
-		c.sendSyn()
-		c.arm(tcpTick)
-	}
+	s.conns[f] = c
+	s.opening.Add(1)
+	s.mu.Unlock()
+	c.sendSyn()
+	c.arm(tcpTick)
 	c.mu.Unlock()
 
 	select {
@@ -301,10 +337,10 @@ func (s *stack) DialTCP(ctx context.Context, remote netip.AddrPort) (net.Conn, e
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if !c.established {
-		if c.err == nil {
-			c.abort(ctx.Err())
-		}
+	if c.state == tcpSynSent {
+		c.abort(ctx.Err())
+	}
+	if c.err != nil {
 		return nil, c.err
 	}
 	return c, nil
@@ -365,6 +401,23 @@ func (c *tcpConn) send(seq uint32, flags byte, options, payload []byte) {
 	c.write(b[:c.header(b[:], seq, flags, options, len(payload))], payload)
 }
 
+// sendOrdered defers transmission while WriteMultiBuffer writes a segment without c.mu
+// so concurrent control/retransmit packets stay ordered with monotonic timestamps. c.mu is held
+func (c *tcpConn) sendOrdered(seq uint32, flags byte, options, payload []byte) {
+	if c.sending {
+		if len(c.pendingSends) < 64 || flags&(tcpFin|tcpRst) != 0 {
+			c.pendingSends = append(c.pendingSends, pendingSegment{
+				seq:     seq,
+				flags:   flags,
+				options: slices.Clone(options),
+				payload: slices.Clone(payload),
+			})
+		}
+		return
+	}
+	c.send(seq, flags, options, payload)
+}
+
 // sendSyn sends the answer to the SYN of the other side, or the SYN of a connection that is opened from here
 func (c *tcpConn) sendSyn() {
 	options := [12]byte{2, 4}
@@ -377,10 +430,10 @@ func (c *tcpConn) sendSyn() {
 		n += copy(options[n:], []byte{1, 3, 3, c.rcvShift})
 	}
 	flags := byte(tcpSyn | tcpAck)
-	if c.opened != nil {
+	if c.state == tcpSynSent {
 		flags = tcpSyn
 	}
-	c.send(c.sndUna, flags, options[:n], nil)
+	c.sendOrdered(c.sndUna, flags, options[:n], nil)
 }
 
 // sendAck acknowledges what was received, and tells what of rcvHeld waits for a lost segment
@@ -450,7 +503,7 @@ func (c *tcpConn) input(s segment) bool {
 	if c.err != nil {
 		return s.flags&(tcpSyn|tcpAck|tcpRst) != tcpSyn
 	}
-	if c.opened != nil {
+	if c.state == tcpSynSent {
 		// only the answer to the SYN is waited for, or the word that nobody takes it
 		switch {
 		case s.flags&tcpAck == 0:
@@ -463,7 +516,7 @@ func (c *tcpConn) input(s segment) bool {
 			c.abort(errTCPRefused)
 		case s.flags&tcpSyn != 0:
 			c.synchronize(s)
-			c.established = true
+			c.state = tcpEstablished
 			c.sndUna, c.sndBase = s.ack, s.ack
 			c.stalled, c.retransmits = 0, 0
 			if !c.timedAt.IsZero() {
@@ -478,17 +531,17 @@ func (c *tcpConn) input(s segment) bool {
 	}
 	if s.flags&tcpRst != 0 {
 		// from where the system is, or was before its FIN, not from someone who knows no more than the addresses
-		if s.seq-c.rcvNxt <= uint32(c.window) || c.rcvFin && s.seq+1 == c.rcvNxt {
+		if s.seq-c.rcvNxt <= uint32(c.window) || c.peerFin && s.seq+1 == c.rcvNxt {
 			c.abort(errTCPReset)
 		}
 		return true
 	}
 	if s.flags&tcpSyn != 0 {
 		switch {
-		case !c.established && s.seq+1 == c.rcvNxt:
+		case c.state == tcpSynReceived && s.seq+1 == c.rcvNxt:
 			c.sendSyn()
 			c.timedAt = time.Time{}
-		case c.closed && s.flags&tcpAck == 0 && !c.stack.verify:
+		case c.isLocalClosed() && s.flags&tcpAck == 0 && !c.stack.verify:
 			// the system of this machine opens the same ports again: it has let the old connection go.
 			// What comes through a tunnel is answered with what is expected instead, as anyone who knows
 			// the addresses could send it, and the other side answers that with a reset if it is gone
@@ -505,11 +558,11 @@ func (c *tcpConn) input(s segment) bool {
 	if c.stamps {
 		c.stamped(s)
 	}
-	if !c.established {
+	if c.state == tcpSynReceived {
 		if s.ack != c.sndNxt {
 			return true
 		}
-		c.established = true
+		c.state = tcpEstablished
 		c.sndUna = s.ack
 		c.sndBase = s.ack
 		c.sndWnd = uint32(s.window) << c.sndShift
@@ -523,7 +576,7 @@ func (c *tcpConn) input(s segment) bool {
 		c.acknowledge(s)
 	}
 	c.receive(s)
-	if c.sndFin && c.rcvFin && c.sndUna == c.sndNxt {
+	if c.state == tcpLastAck && c.sndUna == c.sndNxt {
 		// both sides have closed it and nothing waits to be acknowledged
 		c.abort(io.ErrClosedPipe)
 	}
@@ -553,11 +606,11 @@ func (c *tcpConn) acknowledge(s segment) {
 		if !c.timedAt.IsZero() && int32(c.sndUna-c.timed) >= 0 {
 			c.clocked()
 		}
-		recovering := c.recovering
+		wasCongested := c.recovery == tcpRecoveryCongestion
 		switch {
-		case c.recovering && int32(c.sndUna-c.recover) >= 0:
-			c.recovering = false
-		case c.recovering:
+		case c.recovery != tcpRecoveryNone && int32(c.sndUna-c.recover) >= 0:
+			c.recovery = tcpRecoveryNone
+		case c.recovery != tcpRecoveryNone:
 			// what was sent again has arrived, and what was sent before it has not: the next segment is lost as well
 			if end := c.sndUna + min(uint32(c.mss), c.recover-c.sndUna); int32(end-c.lost) > 0 {
 				c.lost = end
@@ -568,13 +621,13 @@ func (c *tcpConn) acknowledge(s segment) {
 		if sent >= c.cwnd/2 {
 			if c.cwnd < c.ssthresh {
 				grow := acked
-				if recovering {
+				if wasCongested {
 					// after a timeout: one segment that is sent again can acknowledge all that came after it,
 					// which says nothing about how much the way takes at once
 					grow = min(grow, 2*uint32(c.mss))
 				}
 				c.cwnd = min(c.cwnd+grow, c.ssthresh)
-			} else if !c.recovering {
+			} else if c.recovery != tcpRecoveryCongestion {
 				// a segment more for every cwnd that arrives
 				c.cwnd = min(c.cwnd+max(uint32(uint64(c.mss)*uint64(acked)/uint64(c.cwnd)), 1), uint32(c.window))
 			}
@@ -593,13 +646,13 @@ func (c *tcpConn) acknowledge(s segment) {
 			}
 		}
 	}
-	if !c.recovering && c.sndUna != c.sndNxt && (len(c.sacked) > 0 || !c.sack && c.dupAcks >= 3) {
+	if c.recovery != tcpRecoveryCongestion && c.sndUna != c.sndNxt && (len(c.sacked) > 0 || !c.sack && c.dupAcks >= 3) {
 		// the system has something past sndUna, or says the same for the third time when it cannot say what it has:
 		// the segment at sndUna is lost. One that can say it repeats itself also for what it got twice
 		c.congested()
 		c.lost = c.sndUna + min(uint32(c.mss), c.sndNxt-c.sndUna)
 	}
-	if c.recovering {
+	if c.recovery != tcpRecoveryNone {
 		if acked == 0 && c.srtt != 0 && !c.headAt.IsZero() && time.Since(c.headAt) > max(c.srtt+max(c.srtt/4, 4*c.rttvar), tcpTick/4) {
 			// the segment that the system waits for was sent again longer ago than an answer takes, and the system
 			// still answers what comes after it: that one was lost as well. It is sent once more, and only once:
@@ -671,7 +724,7 @@ func (c *tcpConn) sackAdd(start, end uint32) {
 func (c *tcpConn) congested() {
 	c.ssthresh = max(min(c.cwnd, c.sndNxt-c.sndUna)/2, 2*uint32(c.mss))
 	c.cwnd = c.ssthresh
-	c.recovering, c.recover, c.resent = true, c.sndNxt, c.sndUna
+	c.recovery, c.recover, c.resent = tcpRecoveryCongestion, c.sndNxt, c.sndUna
 	c.timedAt, c.headAt = time.Time{}, time.Time{}
 }
 
@@ -698,7 +751,7 @@ func (c *tcpConn) hole(seq uint32) (uint32, uint32) {
 // and not what is lost and was not sent again. c.mu is held
 func (c *tcpConn) flight() uint32 {
 	n := c.sndNxt - c.sndUna
-	if !c.recovering {
+	if c.recovery == tcpRecoveryNone {
 		return n
 	}
 	seq := c.resent
@@ -776,11 +829,11 @@ func (c *tcpConn) receive(s segment) {
 		}
 		seq, payload = c.rcvNxt, payload[before:]
 	}
-	if c.rcvFin {
+	if c.peerFin {
 		c.sendAck()
 		return
 	}
-	if c.closed && len(payload) > 0 {
+	if c.isLocalClosed() && len(payload) > 0 {
 		// nobody reads it anymore
 		c.reset()
 		return
@@ -793,7 +846,7 @@ func (c *tcpConn) receive(s segment) {
 	if seq != c.rcvNxt {
 		// something before it was lost, it waits for that, and so does the end if this is it
 		c.hold(seq, payload)
-		if fin {
+		if fin && !c.rcvEnds {
 			c.rcvEnd, c.rcvEnds = seq+uint32(len(payload)), true
 		}
 		c.sendAck()
@@ -819,8 +872,19 @@ func (c *tcpConn) receive(s segment) {
 		c.rcvHeld = c.rcvHeld[1:]
 	}
 	if fin = fin || c.rcvEnds && c.rcvNxt == c.rcvEnd; fin {
-		c.rcvFin = true
+		c.peerFin = true
 		c.rcvNxt++
+		for _, h := range c.rcvHeld {
+			h.data.Release()
+		}
+		c.rcvHeld = nil
+		c.rcvEnds = false
+		switch c.state {
+		case tcpEstablished:
+			c.state = tcpCloseWait
+		case tcpFinWait, tcpLingering:
+			c.state = tcpLastAck
+		}
 	}
 	c.readable.Signal()
 	// the reader acknowledges what it takes, with one segment for all that came by then.
@@ -883,7 +947,7 @@ func (c *tcpConn) hold(seq uint32, payload []byte) {
 func (c *tcpConn) retransmit(seq, end uint32) {
 	fin := false
 	if int32(end-c.sndNxt) >= 0 {
-		end, fin = c.sndNxt, c.sndFin
+		end, fin = c.sndNxt, c.hasSndFin()
 		if fin {
 			end--
 		}
@@ -894,11 +958,11 @@ func (c *tcpConn) retransmit(seq, end uint32) {
 		if n == 0 {
 			break
 		}
-		c.send(seq, tcpAck, nil, part[0])
+		c.sendOrdered(seq, tcpAck, nil, part[0])
 		seq += uint32(n)
 	}
 	if fin && seq == end {
-		c.send(end, tcpFin|tcpAck, nil, nil)
+		c.sendOrdered(end, tcpFin|tcpAck, nil, nil)
 	}
 }
 
@@ -934,12 +998,16 @@ func (c *tcpConn) shrink(seq uint32, mtu int) {
 		mss -= tcpStamps
 	}
 	mss = max(mss, tcpSmallest)
-	if c.err != nil || !c.established || seq-c.sndUna >= c.sndNxt-c.sndUna || mss >= c.mss {
+	if c.err != nil || c.isOpening() || seq-c.sndUna >= c.sndNxt-c.sndUna || mss >= c.mss {
 		return
 	}
 	c.mss = mss
 	// as what is lost, without the way taking less for it: it is the size that it did not take
-	c.recovering, c.recover, c.lost = true, c.sndNxt, c.sndNxt
+	if c.recovery == tcpRecoveryNone {
+		c.recovery = tcpRecoveryPMTU
+	}
+	c.sacked = c.sacked[:0]
+	c.recover, c.lost = c.sndNxt, c.sndNxt
 	c.timedAt = time.Time{}
 	c.resent = c.sndUna + min(uint32(mss), c.sndNxt-c.sndUna)
 	c.headAt = time.Now()
@@ -950,7 +1018,7 @@ func (c *tcpConn) shrink(seq uint32, mtu int) {
 func (c *tcpConn) unreachable(seq uint32) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.err == nil && c.opened != nil && seq == c.sndUna {
+	if c.err == nil && c.state == tcpSynSent && seq == c.sndUna {
 		c.abort(errTCPUnreachable)
 	}
 }
@@ -983,7 +1051,7 @@ func (c *tcpConn) tick() {
 	case c.sndUna != c.sndNxt:
 		c.stalled++
 		due := c.stalled >= c.retransmitTicks
-		if c.established && c.retransmits > 0 {
+		if !c.isOpening() && c.retransmits > 0 {
 			due = due || c.stalled >= max(tcpRetransmitTicksOpen, c.answerTicks())<<(c.lostTicks/tcpMinuteTicks)
 		}
 		if due {
@@ -992,21 +1060,21 @@ func (c *tcpConn) tick() {
 			} else {
 				c.lostTicks += c.stalled
 			}
-			if c.established && c.lostTicks > tcpGiveUpTicks || !c.established && c.retransmits > tcpSynRetransmits {
+			if !c.isOpening() && c.lostTicks > tcpGiveUpTicks || c.isOpening() && c.retransmits > tcpSynRetransmits {
 				c.abort(errTCPTimeout)
 				return
 			}
 			c.stalled = 0
 			c.retransmitTicks = min(c.retransmitTicks*2, tcpRetransmitTicksMost)
-			if !c.established {
+			if c.isOpening() {
 				c.sendSyn()
 				c.timedAt = time.Time{}
 			} else {
 				// what the system does not say it has is lost, and the way to it is tried with a segment again.
 				// It takes half of what it took before the loss, not half of that again if the loss was seen already
-				ssthresh, recovering := c.ssthresh, c.recovering
+				ssthresh, wasCongested := c.ssthresh, c.recovery == tcpRecoveryCongestion
 				c.congested()
-				if recovering {
+				if wasCongested {
 					c.ssthresh = ssthresh
 				}
 				c.cwnd, c.lost = uint32(c.mss), c.sndNxt
@@ -1016,23 +1084,22 @@ func (c *tcpConn) tick() {
 		c.arm(tcpTick)
 	case c.blocked:
 		// the segment that opens the window may have been lost, this one is answered with the window
-		if c.stalled++; c.stalled%tcpProbeTicks == 0 {
-			c.send(c.sndUna-1, tcpAck, nil, nil)
+		if c.probeTicks++; c.probeTicks%tcpProbeTicks == 0 {
+			c.sendOrdered(c.sndUna-1, tcpAck, nil, nil)
 		}
 		c.arm(tcpTick)
-	case c.closed:
-		if c.lingered {
-			c.reset()
-			return
-		}
-		c.lingered = true
+	case c.state == tcpFinWait:
+		c.state = tcpLingering
 		c.arm(tcpLinger)
+	case c.state == tcpLingering:
+		c.reset()
+		return
 	}
 }
 
 // reset tells the system that the connection is gone. c.mu is held
 func (c *tcpConn) reset() {
-	c.send(c.sndNxt, tcpRst|tcpAck, nil, nil)
+	c.sendOrdered(c.sndNxt, tcpRst|tcpAck, nil, nil)
 	c.abort(io.ErrClosedPipe)
 }
 
@@ -1042,6 +1109,8 @@ func (c *tcpConn) abort(err error) {
 	if c.err != nil {
 		return
 	}
+	wasOpening := c.isOpening()
+	c.state = tcpClosed
 	c.err = err
 	if c.timer != nil {
 		c.timer.Stop()
@@ -1060,18 +1129,18 @@ func (c *tcpConn) abort(err error) {
 	c.sndQueue = nil
 	c.readable.Broadcast()
 	c.writable.Broadcast()
-	c.stack.remove(c)
+	c.stack.remove(c, wasOpening)
 }
 
 // wait waits for something to read. c.mu is held
 func (c *tcpConn) wait() error {
-	for c.rcvLen == 0 && !c.rcvFin && !c.closed && c.err == nil {
+	for c.rcvLen == 0 && !c.peerFin && !c.isLocalClosed() && c.err == nil {
 		c.readable.Wait()
 	}
 	switch {
 	case c.rcvLen > 0:
 		return nil
-	case c.err != nil && !c.rcvFin:
+	case c.err != nil && !c.peerFin:
 		return c.err
 	}
 	return io.EOF
@@ -1128,7 +1197,7 @@ func (c *tcpConn) WriteMultiBuffer(mb buf.MultiBuffer) error {
 		size += uint32(b.Len())
 	}
 	mb = mb[:n]
-	if c.err != nil || c.closed {
+	if c.err != nil || c.isLocalClosed() {
 		buf.ReleaseMulti(mb)
 		return io.ErrClosedPipe
 	}
@@ -1148,6 +1217,7 @@ func (c *tcpConn) WriteMultiBuffer(mb buf.MultiBuffer) error {
 				break
 			}
 			c.blocked = true
+			c.probeTicks = 0
 			c.arm(tcpTick)
 			c.writable.Wait()
 			c.blocked = false
@@ -1180,18 +1250,26 @@ func (c *tcpConn) WriteMultiBuffer(mb buf.MultiBuffer) error {
 			c.timed, c.timedAt = c.sndNxt, time.Now()
 		}
 		c.arm(tcpTick)
+		mss := c.mss
 		// segments that come in the meantime are taken while this one is written, and acknowledged after it
 		c.sending = true
 		c.mu.Unlock()
 		if s := c.stack.segmenter; s != nil {
 			t := h[c.ipSize:]
 			binary.BigEndian.PutUint16(t[16:], ^checksum(pseudoSum(h[:c.ipSize], protoTCP, len(t)+n)))
-			_ = s.WriteSegment(h, p, c.mss)
+			_ = s.WriteSegment(h, p, mss)
 		} else {
 			c.write(h, p[0])
 		}
 		c.mu.Lock()
 		c.sending = false
+		if len(c.pendingSends) > 0 {
+			pending := c.pendingSends
+			c.pendingSends = nil
+			for _, ps := range pending {
+				c.send(ps.seq, ps.flags, ps.options, ps.payload)
+			}
+		}
 		if c.ackWanted && c.err == nil {
 			c.sendAck()
 		}
@@ -1218,10 +1296,13 @@ func (c *tcpConn) Write(p []byte) (int, error) {
 func (c *tcpConn) Close() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.closed {
+	if c.state == tcpClosed {
+		c.rcvQueue, c.rcvLen = buf.ReleaseMulti(c.rcvQueue), 0
 		return nil
 	}
-	c.closed = true
+	if c.isLocalClosed() {
+		return nil
+	}
 	unread := c.rcvLen > 0
 	c.rcvQueue, c.rcvLen = buf.ReleaseMulti(c.rcvQueue), 0
 	if c.err != nil {
@@ -1233,8 +1314,12 @@ func (c *tcpConn) Close() error {
 		return nil
 	}
 	c.readable.Broadcast()
-	c.send(c.sndNxt, tcpFin|tcpAck, nil, nil)
-	c.sndFin = true
+	c.sendOrdered(c.sndNxt, tcpFin|tcpAck, nil, nil)
+	if c.state == tcpCloseWait {
+		c.state = tcpLastAck
+	} else {
+		c.state = tcpFinWait
+	}
 	c.sndNxt++
 	c.arm(tcpTick)
 	return nil
