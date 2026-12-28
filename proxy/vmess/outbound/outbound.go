@@ -64,7 +64,7 @@ func New(ctx context.Context, config *Config) (*Handler, error) {
 		poolCtx, stop := context.WithCancel(context.Background())
 		handler.stopMultiplex = stop
 		handler.multiplex = multiplex.NewClient(poolCtx, muxConfig, "", func(ctx context.Context) (context.Context, *transport.Link, error) {
-			return handler.process(ctx, nil, dialer, protocol.RequestCommandMux)
+			return handler.openMuxLink(ctx, dialer)
 		})
 	}
 
@@ -83,27 +83,24 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 	if handled, err := h.multiplex.Dispatch(ctx, link); handled {
 		return err
 	}
-	_, _, err := h.process(ctx, link, dialer, 0)
-	return err
+	return h.processDirect(ctx, link, dialer)
 }
 
-func (h *Handler) process(ctx context.Context, link *transport.Link, dialer internet.Dialer, command protocol.RequestCommand) (_ context.Context, _ *transport.Link, err error) {
-	native := command == protocol.RequestCommandMux
-	if native {
-		ctx = session.ContextWithOutbounds(ctx, []*session.Outbound{{Target: h.server.Destination}})
-	}
-	outbounds := session.OutboundsFromContext(ctx)
-	ob := outbounds[len(outbounds)-1]
-	if !ob.Target.IsValid() {
-		return nil, nil, errors.New("target not specified")
-	}
-	ob.Name = "vmess"
-	ob.CanSpliceCopy = 3
+type vmessDialedSession struct {
+	conn          stat.Connection
+	request       *protocol.RequestHeader
+	account       *vmess.MemoryAccount
+	writer        *buf.BufferedWriter
+	bodyWriter    buf.Writer
+	openResponse  func() (buf.Reader, error)
+	sessionPolicy policy.Session
+}
 
+func (h *Handler) dialSession(ctx context.Context, dialer internet.Dialer, target net.Destination, command protocol.RequestCommand) (*vmessDialedSession, error) {
 	rec := h.server
 	var conn stat.Connection
 
-	err = retry.ExponentialBackoff(5, 200).On(func() error {
+	err := retry.ExponentialBackoff(5, 200).On(func() error {
 		rawConn, err := dialer.Dial(ctx, rec.Destination)
 		if err != nil {
 			return err
@@ -113,29 +110,18 @@ func (h *Handler) process(ctx context.Context, link *transport.Link, dialer inte
 		return nil
 	})
 	if err != nil {
-		return nil, nil, errors.New("failed to find an available destination").Base(err)
-	}
-	if !native {
-		defer conn.Close()
+		return nil, errors.New("failed to find an available destination").Base(err)
 	}
 
-	target := ob.Target
 	errors.LogInfo(ctx, "tunneling request to ", target, " via ", rec.Destination.NetAddr())
 
-	singleXUDP := target.Network == net.Network_UDP && target.Port != 53 && target.Port != 443
 	request := &protocol.RequestHeader{
 		Version: encoding.Version,
 		User:    rec.User,
-		Command: protocol.RequestCommandTCP,
+		Command: command,
 		Address: target.Address,
 		Port:    target.Port,
 		Option:  protocol.RequestOptionChunkStream,
-	}
-	switch {
-	case native || singleXUDP:
-		request.Command = protocol.RequestCommandMux
-	case target.Network == net.Network_UDP:
-		request.Command = protocol.RequestCommandUDP
 	}
 
 	account := request.User.Account.(*vmess.MemoryAccount)
@@ -159,28 +145,17 @@ func (h *Handler) process(ctx context.Context, link *transport.Link, dialer inte
 
 	clientSession := encoding.NewClientSession(ctx, int64(behaviorSeed))
 	sessionPolicy := h.policyManager.ForLevel(request.User.Level)
-	if session.TimeoutOnlyFromContext(ctx) {
-		ctx = context.Background()
-	}
-	ctx, cancel := context.WithCancel(ctx)
-	timer := signal.CancelAfterInactivity(ctx, cancel, sessionPolicy.Timeouts.ConnectionIdle)
-	if native {
-		context.AfterFunc(ctx, func() { common.Interrupt(stat.TryUnwrapStatsConn(conn)) })
-	}
-	defer func() {
-		if err != nil {
-			timer.SetTimeout(0)
-		}
-	}()
 
 	writer := buf.NewBufferedWriter(buf.NewWriter(conn))
 	if err := clientSession.EncodeRequestHeader(request, writer); err != nil {
-		return nil, nil, errors.New("failed to encode request").Base(err)
+		_ = conn.Close()
+		return nil, errors.New("failed to encode request").Base(err)
 	}
 
 	bodyWriter, err := clientSession.EncodeRequestBody(request, writer)
 	if err != nil {
-		return nil, nil, errors.New("failed to start encoding").Base(err)
+		_ = conn.Close()
+		return nil, errors.New("failed to start encoding").Base(err)
 	}
 	openResponse := func() (buf.Reader, error) {
 		reader := &buf.BufferedReader{Reader: buf.NewReader(conn)}
@@ -190,40 +165,118 @@ func (h *Handler) process(ctx context.Context, link *transport.Link, dialer inte
 		return clientSession.DecodeResponseBody(request, reader)
 	}
 
-	if native {
-		if err := writer.SetBuffered(false); err != nil {
-			return nil, nil, err
-		}
-		physical, err := multiplex.OpenLink(ctx, cancel, bodyWriter, timer, openResponse)
-		return ctx, physical, err
+	return &vmessDialedSession{
+		conn:          conn,
+		request:       request,
+		account:       account,
+		writer:        writer,
+		bodyWriter:    bodyWriter,
+		openResponse:  openResponse,
+		sessionPolicy: sessionPolicy,
+	}, nil
+}
+
+func (h *Handler) openMuxLink(ctx context.Context, dialer internet.Dialer) (context.Context, *transport.Link, error) {
+	ctx = session.ContextWithOutbounds(ctx, []*session.Outbound{{Target: h.server.Destination}})
+	outbounds := session.OutboundsFromContext(ctx)
+	ob := outbounds[len(outbounds)-1]
+	if !ob.Target.IsValid() {
+		return nil, nil, errors.New("target not specified")
+	}
+	ob.Name = "vmess"
+	ob.CanSpliceCopy = 3
+
+	ds, err := h.dialSession(ctx, dialer, ob.Target, protocol.RequestCommandMux)
+	if err != nil {
+		return nil, nil, err
 	}
 
-	requestDone := func() error {
-		defer timer.SetTimeout(sessionPolicy.Timeouts.DownlinkOnly)
+	if session.TimeoutOnlyFromContext(ctx) {
+		ctx = context.Background()
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	timer := signal.CancelAfterInactivity(ctx, cancel, ds.sessionPolicy.Timeouts.ConnectionIdle)
+	stopInterrupt := context.AfterFunc(ctx, func() { common.Interrupt(stat.TryUnwrapStatsConn(ds.conn)) })
+	transferred := false
+	defer func() {
+		if !transferred {
+			stopInterrupt()
+			timer.SetTimeout(0)
+			cancel()
+			_ = ds.conn.Close()
+		}
+	}()
 
-		stream := bodyWriter
+	if err := ds.writer.SetBuffered(false); err != nil {
+		return nil, nil, err
+	}
+	physical, err := multiplex.OpenLink(ctx, cancel, ds.bodyWriter, timer, ds.openResponse)
+	if err != nil {
+		return nil, nil, err
+	}
+	transferred = true
+	return ctx, physical, nil
+}
+
+func (h *Handler) processDirect(ctx context.Context, link *transport.Link, dialer internet.Dialer) error {
+	outbounds := session.OutboundsFromContext(ctx)
+	ob := outbounds[len(outbounds)-1]
+	if !ob.Target.IsValid() {
+		return errors.New("target not specified")
+	}
+	ob.Name = "vmess"
+	ob.CanSpliceCopy = 3
+
+	target := ob.Target
+	singleXUDP := target.Network == net.Network_UDP && target.Port != 53 && target.Port != 443
+	command := protocol.RequestCommandTCP
+	switch {
+	case singleXUDP:
+		command = protocol.RequestCommandMux
+	case target.Network == net.Network_UDP:
+		command = protocol.RequestCommandUDP
+	}
+
+	ds, err := h.dialSession(ctx, dialer, target, command)
+	if err != nil {
+		return err
+	}
+	defer ds.conn.Close()
+
+	if session.TimeoutOnlyFromContext(ctx) {
+		ctx = context.Background()
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	timer := signal.CancelAfterInactivity(ctx, cancel, ds.sessionPolicy.Timeouts.ConnectionIdle)
+	defer timer.SetTimeout(0)
+
+	requestDone := func() error {
+		defer timer.SetTimeout(ds.sessionPolicy.Timeouts.DownlinkOnly)
+
+		stream := ds.bodyWriter
 		if singleXUDP {
-			stream = xudp.NewPacketWriter(bodyWriter, target, xudp.GetGlobalID(ctx))
+			stream = xudp.NewPacketWriter(ds.bodyWriter, target, xudp.GetGlobalID(ctx))
 		}
 		if err := buf.CopyOnceTimeout(link.Reader, stream, time.Millisecond*100); err != nil && err != buf.ErrNotTimeoutReader && err != buf.ErrReadTimeout {
 			return errors.New("failed to write first payload").Base(err)
 		}
 
-		if err := writer.SetBuffered(false); err != nil {
+		if err := ds.writer.SetBuffered(false); err != nil {
 			return err
 		}
 
 		err := buf.Copy(link.Reader, stream, buf.UpdateActivity(timer))
-		if err != nil || account.NoTerminationSignal {
+		if err != nil || ds.account.NoTerminationSignal {
 			return err
 		}
-		return bodyWriter.WriteMultiBuffer(buf.MultiBuffer{})
+		return ds.bodyWriter.WriteMultiBuffer(buf.MultiBuffer{})
 	}
 
 	responseDone := func() error {
-		defer timer.SetTimeout(sessionPolicy.Timeouts.UplinkOnly)
+		defer timer.SetTimeout(ds.sessionPolicy.Timeouts.UplinkOnly)
 
-		bodyReader, err := openResponse()
+		bodyReader, err := ds.openResponse()
 		if err != nil {
 			return err
 		}
@@ -236,10 +289,10 @@ func (h *Handler) process(ctx context.Context, link *transport.Link, dialer inte
 
 	responseDonePost := task.OnSuccess(responseDone, task.Close(link.Writer))
 	if err := task.Run(ctx, requestDone, responseDonePost); err != nil {
-		return nil, nil, errors.New("connection ends").Base(err)
+		return errors.New("connection ends").Base(err)
 	}
 
-	return nil, nil, nil
+	return nil
 }
 
 var enablePadding atomic.Bool
