@@ -490,3 +490,51 @@ func TestConnConcurrentReadWriteCloseRace(t *testing.T) {
 		wg.Wait()
 	}
 }
+
+func TestConnCleanCloseAfterValidReadSendsNoErrorResponse(t *testing.T) {
+	auth, err := NewAuthenticator(context.Background(), &Config{
+		Request: &RequestConfig{
+			Method: &Method{Value: "GET"},
+			Uri:    []string{"/ok"},
+		},
+		Response: &ResponseConfig{
+			Status: &Status{Code: "200", Reason: "OK"},
+		},
+	})
+	common.Must(err)
+
+	srvConn, cliConn := stdnet.Pipe()
+	defer cliConn.Close()
+
+	wrapped := auth.Server(srvConn)
+	req := "GET /ok HTTP/1.1\r\nHost: example.com\r\n\r\npayload"
+	go func() {
+		_, _ = cliConn.Write([]byte(req))
+	}()
+
+	var buf [64]byte
+	n, err := wrapped.Read(buf[:])
+	if err != nil {
+		t.Fatalf("Read() unexpected error: %v", err)
+	}
+	if string(buf[:n]) != "payload" {
+		t.Fatalf("Read() = %q, want %q", string(buf[:n]), "payload")
+	}
+
+	readDone := make(chan string, 1)
+	go func() {
+		raw, _ := io.ReadAll(cliConn)
+		readDone <- string(raw)
+	}()
+
+	common.Must(wrapped.Close())
+	select {
+	case got := <-readDone:
+		if got != "" {
+			t.Fatalf("expected empty response on clean post-handshake close, got %q", got)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for close")
+	}
+}
+

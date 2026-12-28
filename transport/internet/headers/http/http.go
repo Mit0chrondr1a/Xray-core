@@ -285,6 +285,7 @@ func (c *Conn) Read(b []byte) (int, error) {
 		buffer, err := otr.Read(c.Conn)
 		if err != nil {
 			c.readMu.Lock()
+			c.oneTimeReader = nil
 			c.errReason = err
 			c.readMu.Unlock()
 			return 0, err
@@ -348,6 +349,7 @@ func (c *Conn) Close() error {
 		c.readClosed = true
 		rb := c.readBuffer
 		c.readBuffer = nil
+		otrPending := c.oneTimeReader != nil
 		errReason := c.errReason
 		c.readMu.Unlock()
 		if rb != nil {
@@ -367,7 +369,7 @@ func (c *Conn) Close() error {
 		c.writeMu.Unlock()
 
 		if otw != nil {
-			if ew != nil {
+			if ew != nil && (errReason != nil || otrPending) {
 				var errW Writer
 				switch errReason {
 				case ErrHeaderMisMatch:
