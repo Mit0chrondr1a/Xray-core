@@ -46,11 +46,11 @@ type xdnsClient struct {
 	resolverSends []atomic.Uint32
 	resolverIndex atomic.Uint32
 
-	readCh  chan packet
-	poolCh  chan struct{}
-	closeCh chan struct{}
-	wg      sync.WaitGroup
-	mu      sync.Mutex
+	readCh    chan packet
+	poolCh    chan struct{}
+	closeCh   chan struct{}
+	closeOnce sync.Once
+	wg        sync.WaitGroup
 }
 
 func NewClient(c *Config, dialer *finalmask.Dialer) (net.PacketConn, error) {
@@ -168,6 +168,9 @@ func (c *xdnsClient) send(p []byte) {
 			}
 		}
 		c.resolverIndex.Store(i)
+		if c.closed() {
+			return
+		}
 		c.resolvers[index].Send(pack)
 	}
 
@@ -286,22 +289,26 @@ func (c *xdnsClient) read(buf []byte, addr net.Addr) bool {
 }
 
 func (c *xdnsClient) run() {
+	var recvWg sync.WaitGroup
 	for i := range len(c.resolvers) {
-		c.wg.Add(1)
-		go c.recv(i)
+		recvWg.Add(1)
+		go func(idx int) {
+			defer recvWg.Done()
+			c.recv(idx)
+		}(i)
 	}
 
 	c.wg.Add(1)
 	go c.poll()
 
+	recvWg.Wait()
+	_ = c.Close()
 	c.wg.Wait()
 	close(c.readCh)
 	close(c.poolCh)
 }
 
 func (c *xdnsClient) recv(i int) {
-	defer c.wg.Done()
-
 	var buf [4096]byte
 	for {
 		n, err := c.resolvers[i].Read(buf[:])
@@ -327,6 +334,7 @@ func (c *xdnsClient) poll() {
 
 	select {
 	case <-c.closeCh:
+		return
 	case <-c.poolCh:
 	}
 	delay := initPollDelay
@@ -364,8 +372,6 @@ func (c *xdnsClient) ReadFrom(p []byte) (n int, addr net.Addr, err error) {
 }
 
 func (c *xdnsClient) WriteTo(p []byte, addr net.Addr) (n int, err error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
 	if c.closed() {
 		return 0, io.ErrClosedPipe
 	}
@@ -381,15 +387,12 @@ func (c *xdnsClient) WriteTo(p []byte, addr net.Addr) (n int, err error) {
 }
 
 func (c *xdnsClient) Close() error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.closed() {
-		return nil
-	}
-	close(c.closeCh)
-	for i := range c.resolvers {
-		c.resolvers[i].Close()
-	}
+	c.closeOnce.Do(func() {
+		close(c.closeCh)
+		for i := range c.resolvers {
+			c.resolvers[i].Close()
+		}
+	})
 	return nil
 }
 

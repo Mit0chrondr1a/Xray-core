@@ -5,11 +5,14 @@ import (
 	"crypto/rand"
 	"encoding/base32"
 	"fmt"
+	"io"
 	mrand "math/rand"
 	gonet "net"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/net"
@@ -279,5 +282,120 @@ func TestUDPResolverAddrConcurrentNoRace(t *testing.T) {
 	}
 	close(stop)
 	wg.Wait()
+}
+
+type stubResolver struct {
+	addr        *net.UDPAddr
+	readFn      func([]byte) (int, error)
+	sendFn      func([]byte)
+	closeOnce   sync.Once
+	closeCh     chan struct{}
+	sendEntered chan struct{}
+	sendOnce    sync.Once
+}
+
+func newStubResolver(readFn func([]byte) (int, error), sendFn func([]byte)) *stubResolver {
+	return &stubResolver{
+		addr:        &net.UDPAddr{IP: gonet.IPv4(127, 0, 0, 1), Port: 53},
+		readFn:      readFn,
+		sendFn:      sendFn,
+		closeCh:     make(chan struct{}),
+		sendEntered: make(chan struct{}),
+	}
+}
+
+func (r *stubResolver) Addr() *net.UDPAddr { return r.addr }
+func (r *stubResolver) Read(p []byte) (int, error) {
+	if r.readFn != nil {
+		return r.readFn(p)
+	}
+	<-r.closeCh
+	return 0, io.EOF
+}
+func (r *stubResolver) Send(p []byte) {
+	r.sendOnce.Do(func() { close(r.sendEntered) })
+	if r.sendFn != nil {
+		r.sendFn(p)
+		return
+	}
+	<-r.closeCh
+}
+func (r *stubResolver) Close() {
+	r.closeOnce.Do(func() { close(r.closeCh) })
+}
+
+func newTestXDNSClient(resolvers []Resolver) *xdnsClient {
+	domain := common.Must2(NewDomain("example.com", 255, 63, []uint16{16}, 0, ""))
+	c := &xdnsClient{
+		clientID:      NewClientID(),
+		domains:       []*Domain{domain},
+		resolvers:     resolvers,
+		resolverSends: make([]atomic.Uint32, len(resolvers)),
+		readCh:        make(chan packet),
+		poolCh:        make(chan struct{}, pollLimit),
+		closeCh:       make(chan struct{}),
+	}
+	go c.run()
+	return c
+}
+
+func TestXDNSClientWriteToBlockedSendDoesNotDeadlockClose(t *testing.T) {
+	r := newStubResolver(nil, nil)
+	c := newTestXDNSClient([]Resolver{r})
+
+	writeDone := make(chan error, 1)
+	go func() {
+		_, err := c.WriteTo([]byte("hello"), nil)
+		writeDone <- err
+	}()
+
+	select {
+	case <-r.sendEntered:
+	case <-time.After(time.Second):
+		t.Fatal("WriteTo did not enter resolver.Send")
+	}
+
+	closeDone := make(chan error, 1)
+	go func() {
+		closeDone <- c.Close()
+	}()
+
+	select {
+	case err := <-closeDone:
+		if err != nil {
+			t.Fatalf("Close error = %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Close deadlocked while WriteTo was blocked in resolver.Send")
+	}
+
+	select {
+	case <-writeDone:
+	case <-time.After(time.Second):
+		t.Fatal("WriteTo did not return after Close")
+	}
+}
+
+func TestXDNSClientAllResolversExitClosesReadFromAndPoll(t *testing.T) {
+	r1 := newStubResolver(func([]byte) (int, error) { return 0, io.EOF }, func([]byte) {})
+	r2 := newStubResolver(func([]byte) (int, error) { return 0, io.EOF }, func([]byte) {})
+	c := newTestXDNSClient([]Resolver{r1, r2})
+	defer c.Close()
+
+	readErr := make(chan error, 1)
+	go func() {
+		var buf [64]byte
+		_, _, err := c.ReadFrom(buf[:])
+		readErr <- err
+	}()
+
+	select {
+	case err := <-readErr:
+		if err != io.ErrClosedPipe {
+			t.Fatalf("ReadFrom err = %v, want io.ErrClosedPipe", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("ReadFrom hung after all resolvers exited")
+	}
 }
 
