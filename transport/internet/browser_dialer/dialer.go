@@ -6,8 +6,10 @@ import (
 	_ "embed"
 	"encoding/base64"
 	"encoding/json"
+	"net"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -26,11 +28,38 @@ type task struct {
 	StreamResponse bool   `json:"streamResponse"`
 }
 
+type dialerInstance struct {
+	addr      string
+	listener  net.Listener
+	server    *http.Server
+	conns     chan *websocket.Conn
+	done      chan struct{}
+	closeOnce sync.Once
+}
+
+func (d *dialerInstance) close() {
+	d.closeOnce.Do(func() {
+		close(d.done)
+		if d.server != nil {
+			_ = d.server.Close()
+		}
+		if d.listener != nil {
+			_ = d.listener.Close()
+		}
+		for {
+			select {
+			case c := <-d.conns:
+				_ = c.Close()
+			default:
+				return
+			}
+		}
+	})
+}
+
 var (
-	conns       chan *websocket.Conn
-	server      *http.Server
-	currentAddr string
-	mu          sync.Mutex
+	activeDialer atomic.Pointer[dialerInstance]
+	mu           sync.Mutex
 )
 
 var upgrader = &websocket.Upgrader{
@@ -48,53 +77,79 @@ func Reload() {
 	mu.Lock()
 	defer mu.Unlock()
 
-	if addr == currentAddr && (addr == "" || server != nil) {
+	prev := activeDialer.Load()
+	if addr == "" {
+		if prev != nil {
+			activeDialer.Store(nil)
+			prev.close()
+		}
+		return
+	}
+	if prev != nil && prev.addr == addr {
+		return
+	}
+	if prev != nil {
+		activeDialer.Store(nil)
+		prev.close()
+	}
+
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		errors.LogErrorInner(context.Background(), err, "Browser dialer failed to listen on ", addr)
 		return
 	}
 
-	if server != nil {
-		server.Close()
-		server = nil
+	token := uuid.New()
+	csrfToken := token.String()
+	page := bytes.ReplaceAll(webpage, []byte("csrfToken"), []byte(csrfToken))
+	inst := &dialerInstance{
+		addr:     addr,
+		listener: ln,
+		conns:    make(chan *websocket.Conn, 256),
+		done:     make(chan struct{}),
 	}
-	if HasBrowserDialer() {
-		for len(conns) > 0 {
-			select {
-			case c := <-conns:
-				c.Close()
-			default:
-			}
-		}
-		conns = nil
-	}
-	currentAddr = addr
-	if addr != "" {
-		token := uuid.New()
-		csrfToken := token.String()
-		webpage := bytes.ReplaceAll(webpage, []byte("csrfToken"), []byte(csrfToken))
-		conns = make(chan *websocket.Conn, 256)
-		server = &http.Server{
-			Addr: addr,
-			Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.URL.Path == "/websocket" {
-					if r.URL.Query().Get("token") == csrfToken {
-						if conn, err := upgrader.Upgrade(w, r, nil); err == nil {
-							conns <- conn
-						} else {
-							errors.LogError(context.Background(), "Browser dialer http upgrade unexpected error")
+	inst.server = &http.Server{
+		Addr: addr,
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/websocket" {
+				if r.URL.Query().Get("token") == csrfToken {
+					if conn, err := upgrader.Upgrade(w, r, nil); err == nil {
+						select {
+						case <-inst.done:
+							_ = conn.Close()
+						case inst.conns <- conn:
+							select {
+							case <-inst.done:
+								select {
+								case c := <-inst.conns:
+									_ = c.Close()
+								default:
+								}
+							default:
+							}
+						default:
+							_ = conn.Close()
 						}
+					} else {
+						errors.LogError(context.Background(), "Browser dialer http upgrade unexpected error")
 					}
-				} else {
-					w.Header().Set("Access-Control-Allow-Origin", "*")
-					w.Write(webpage)
 				}
-			}),
-		}
-		go server.ListenAndServe()
+			} else {
+				w.Header().Set("Access-Control-Allow-Origin", "*")
+				w.Write(page)
+			}
+		}),
 	}
+	activeDialer.Store(inst)
+	go func() {
+		if err := inst.server.Serve(ln); err != nil && err != http.ErrServerClosed {
+			errors.LogWarningInner(context.Background(), err, "Browser dialer server stopped")
+		}
+	}()
 }
 
 func HasBrowserDialer() bool {
-	return conns != nil
+	return activeDialer.Load() != nil
 }
 
 type webSocketExtra struct {
@@ -192,6 +247,11 @@ func dialWithBody(method string, uri string, headers http.Header, cookies []*htt
 }
 
 func dialTask(task task) (*websocket.Conn, error) {
+	inst := activeDialer.Load()
+	if inst == nil {
+		return nil, errors.New("browser dialer is not enabled")
+	}
+
 	data, err := json.Marshal(task)
 	if err != nil {
 		return nil, err
@@ -199,7 +259,11 @@ func dialTask(task task) (*websocket.Conn, error) {
 
 	var conn *websocket.Conn
 	for {
-		conn = <-conns
+		select {
+		case <-inst.done:
+			return nil, errors.New("browser dialer closed")
+		case conn = <-inst.conns:
+		}
 		if conn.WriteMessage(websocket.TextMessage, data) != nil {
 			conn.Close()
 		} else {
