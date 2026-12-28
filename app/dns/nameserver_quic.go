@@ -26,6 +26,12 @@ const NextProtoDQ = "doq"
 
 const handshakeTimeout = time.Second * 8
 
+type quicDialFlight struct {
+	done chan struct{}
+	conn *quic.Conn
+	err  error
+}
+
 // QUICNameServer implemented DNS over QUIC
 type QUICNameServer struct {
 	sync.RWMutex
@@ -33,6 +39,11 @@ type QUICNameServer struct {
 	destination     *net.Destination
 	connection      *quic.Conn
 	clientIP        net.IP
+	closed          bool
+	flight          *quicDialFlight
+	closeCtx        context.Context
+	closeCancel     context.CancelFunc
+	openConn        func(context.Context) (*quic.Conn, error)
 }
 
 // NewQUICNameServer creates DNS-over-QUIC client object for local resolving
@@ -46,11 +57,14 @@ func NewQUICNameServer(url *url.URL, disableCache bool, serveStale bool, serveEx
 		}
 	}
 	dest := net.UDPDestination(net.ParseAddress(url.Hostname()), port)
+	closeCtx, closeCancel := context.WithCancel(context.Background())
 
 	s := &QUICNameServer{
 		cacheController: NewCacheController(url.String(), disableCache, serveStale, serveExpiredTTL),
 		destination:     &dest,
 		clientIP:        clientIP,
+		closeCtx:        closeCtx,
+		closeCancel:     closeCancel,
 	}
 
 	errors.LogInfo(context.Background(), "DNS: created Local DNS-over-QUIC client for ", url.String())
@@ -75,20 +89,13 @@ func (s *QUICNameServer) newReqID() uint16 {
 func (s *QUICNameServer) getCacheController() *CacheController { return s.cacheController }
 
 // sendQuery implements CachedNameServer.
-func (s *QUICNameServer) sendQuery(ctx context.Context, noResponseErrCh chan<- error, fqdn string, option dns_feature.IPOption) {
+func (s *QUICNameServer) sendQuery(ctx context.Context, noResponseErrCh chan<- queryErr, fqdn string, option dns_feature.IPOption) {
 	errors.LogInfo(ctx, s.Name(), " querying: ", fqdn)
 
 	reqs, err := buildReqMsgs(fqdn, option, s.newReqID, genEDNS0Options(s.clientIP, 0))
 	if err != nil {
 		errors.LogErrorInner(ctx, err, "failed to build dns query for ", fqdn)
-		if noResponseErrCh != nil {
-			if option.IPv4Enable {
-				noResponseErrCh <- err
-			}
-			if option.IPv6Enable {
-				noResponseErrCh <- err
-			}
-		}
+		sendQueryOptionErr(noResponseErrCh, option, err)
 		return
 	}
 
@@ -122,9 +129,7 @@ func (s *QUICNameServer) sendQuery(ctx context.Context, noResponseErrCh chan<- e
 			b, err := dns.PackMessage(r.msg)
 			if err != nil {
 				errors.LogErrorInner(ctx, err, "failed to pack dns query")
-				if noResponseErrCh != nil {
-					noResponseErrCh <- err
-				}
+				sendQueryErr(noResponseErrCh, r.reqType, err)
 				return
 			}
 
@@ -134,27 +139,21 @@ func (s *QUICNameServer) sendQuery(ctx context.Context, noResponseErrCh chan<- e
 			if err != nil {
 				b.Release()
 				errors.LogErrorInner(ctx, err, "binary write failed")
-				if noResponseErrCh != nil {
-					noResponseErrCh <- err
-				}
+				sendQueryErr(noResponseErrCh, r.reqType, err)
 				return
 			}
 			_, err = dnsReqBuf.Write(b.Bytes())
 			b.Release()
 			if err != nil {
 				errors.LogErrorInner(ctx, err, "buffer write failed")
-				if noResponseErrCh != nil {
-					noResponseErrCh <- err
-				}
+				sendQueryErr(noResponseErrCh, r.reqType, err)
 				return
 			}
 
 			conn, err := s.openStream(dnsCtx)
 			if err != nil {
 				errors.LogErrorInner(ctx, err, "failed to open quic connection")
-				if noResponseErrCh != nil {
-					noResponseErrCh <- err
-				}
+				sendQueryErr(noResponseErrCh, r.reqType, err)
 				return
 			}
 			_ = conn.SetDeadline(deadline)
@@ -163,9 +162,7 @@ func (s *QUICNameServer) sendQuery(ctx context.Context, noResponseErrCh chan<- e
 			if err != nil {
 				_ = conn.Close()
 				errors.LogErrorInner(ctx, err, "failed to send query")
-				if noResponseErrCh != nil {
-					noResponseErrCh <- err
-				}
+				sendQueryErr(noResponseErrCh, r.reqType, err)
 				return
 			}
 
@@ -175,18 +172,14 @@ func (s *QUICNameServer) sendQuery(ctx context.Context, noResponseErrCh chan<- e
 			defer func() { respBuf.Release() }()
 			if _, err := respBuf.ReadFullFrom(conn, 2); err != nil {
 				errors.LogErrorInner(ctx, err, "failed to read response length")
-				if noResponseErrCh != nil {
-					noResponseErrCh <- err
-				}
+				sendQueryErr(noResponseErrCh, r.reqType, err)
 				return
 			}
 			var length uint16
 			err = binary.Read(bytes.NewReader(respBuf.Bytes()), binary.BigEndian, &length)
 			if err != nil {
 				errors.LogErrorInner(ctx, err, "failed to parse response length")
-				if noResponseErrCh != nil {
-					noResponseErrCh <- err
-				}
+				sendQueryErr(noResponseErrCh, r.reqType, err)
 				return
 			}
 			if int32(length) > respBuf.Cap() {
@@ -197,18 +190,14 @@ func (s *QUICNameServer) sendQuery(ctx context.Context, noResponseErrCh chan<- e
 			}
 			if _, err := respBuf.ReadFullFrom(conn, int32(length)); err != nil {
 				errors.LogErrorInner(ctx, err, "failed to read response payload")
-				if noResponseErrCh != nil {
-					noResponseErrCh <- err
-				}
+				sendQueryErr(noResponseErrCh, r.reqType, err)
 				return
 			}
 
 			rec, err := parseResponse(respBuf.Bytes())
 			if err != nil {
 				errors.LogErrorInner(ctx, err, "failed to handle response")
-				if noResponseErrCh != nil {
-					noResponseErrCh <- err
-				}
+				sendQueryErr(noResponseErrCh, r.reqType, err)
 				return
 			}
 			s.cacheController.updateRecord(r, rec)
@@ -231,47 +220,103 @@ func isActive(s *quic.Conn) bool {
 }
 
 func (s *QUICNameServer) getConnection(ctx context.Context) (*quic.Conn, error) {
-	s.RLock()
-	conn := s.connection
-	if conn != nil && isActive(conn) {
+	for {
+		s.RLock()
+		if s.closed {
+			s.RUnlock()
+			return nil, errors.New("QUIC nameserver closed")
+		}
+		if conn := s.connection; conn != nil && isActive(conn) {
+			s.RUnlock()
+			return conn, nil
+		}
 		s.RUnlock()
-		return conn, nil
-	}
-	s.RUnlock()
 
-	s.Lock()
-	var stale *quic.Conn
-	if conn = s.connection; conn != nil && isActive(conn) {
+		s.Lock()
+		if s.closed {
+			s.Unlock()
+			return nil, errors.New("QUIC nameserver closed")
+		}
+		if conn := s.connection; conn != nil && isActive(conn) {
+			s.Unlock()
+			return conn, nil
+		}
+		var stale *quic.Conn
+		if s.connection != nil {
+			stale = s.connection
+			s.connection = nil
+		}
+		if f := s.flight; f != nil {
+			s.Unlock()
+			if stale != nil {
+				_ = stale.CloseWithError(0, "")
+			}
+			select {
+			case <-f.done:
+				if f.err != nil {
+					return nil, f.err
+				}
+				continue
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+
+		f := &quicDialFlight{done: make(chan struct{})}
+		s.flight = f
+		baseCtx := s.closeCtx
+		if baseCtx == nil {
+			baseCtx = context.Background()
+		}
+		open := s.openConnection
+		if s.openConn != nil {
+			open = s.openConn
+		}
 		s.Unlock()
-		return conn, nil
-	}
-	if conn != nil {
-		stale = conn
-		s.connection = nil
-	}
-	s.Unlock()
 
-	if stale != nil {
-		_ = stale.CloseWithError(0, "")
-	}
+		if stale != nil {
+			_ = stale.CloseWithError(0, "")
+		}
 
-	s.Lock()
-	defer s.Unlock()
+		dialCtx, cancel := context.WithTimeout(baseCtx, handshakeTimeout)
+		var cancel2 context.CancelFunc
+		if d, ok := ctx.Deadline(); ok {
+			dialCtx, cancel2 = context.WithDeadline(dialCtx, d)
+		}
+		conn, err := open(dialCtx)
+		if err != nil && dialCtx.Err() == nil {
+			conn, err = open(dialCtx)
+		}
+		if cancel2 != nil {
+			cancel2()
+		}
+		cancel()
 
-	if conn = s.connection; conn != nil && isActive(conn) {
-		return conn, nil
-	}
-
-	var err error
-	conn, err = s.openConnection(ctx)
-	if err != nil {
-		conn, err = s.openConnection(ctx)
+		s.Lock()
+		if s.flight == f {
+			s.flight = nil
+		}
 		if err != nil {
+			f.err = err
+			s.Unlock()
+			close(f.done)
 			return nil, err
 		}
+		if s.closed {
+			f.err = errors.New("QUIC nameserver closed")
+			s.Unlock()
+			close(f.done)
+			if conn != nil {
+				_ = conn.CloseWithError(0, "")
+			}
+			return nil, f.err
+		}
+		s.connection = conn
+		f.conn = conn
+		s.Unlock()
+		close(f.done)
+		return conn, nil
 	}
-	s.connection = conn
-	return conn, nil
 }
 
 func (s *QUICNameServer) openConnection(ctx context.Context) (*quic.Conn, error) {
@@ -309,9 +354,14 @@ func (s *QUICNameServer) openStream(ctx context.Context) (*quic.Stream, error) {
 func (s *QUICNameServer) Close() error {
 	var errs []error
 	s.Lock()
+	s.closed = true
 	conn := s.connection
 	s.connection = nil
+	closeCancel := s.closeCancel
 	s.Unlock()
+	if closeCancel != nil {
+		closeCancel()
+	}
 	if conn != nil {
 		if err := conn.CloseWithError(0, ""); err != nil {
 			errs = append(errs, err)

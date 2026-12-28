@@ -9,12 +9,36 @@ import (
 	"github.com/xtls/xray-core/common/log"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/features/dns"
+	"golang.org/x/net/dns/dnsmessage"
 )
+
+type queryErr struct {
+	reqType dnsmessage.Type
+	err     error
+}
+
+func sendQueryErr(ch chan<- queryErr, reqType dnsmessage.Type, err error) {
+	if ch != nil {
+		ch <- queryErr{reqType: reqType, err: err}
+	}
+}
+
+func sendQueryOptionErr(ch chan<- queryErr, option dns.IPOption, err error) {
+	if ch == nil {
+		return
+	}
+	if option.IPv4Enable {
+		ch <- queryErr{reqType: dnsmessage.TypeA, err: err}
+	}
+	if option.IPv6Enable {
+		ch <- queryErr{reqType: dnsmessage.TypeAAAA, err: err}
+	}
+}
 
 type CachedNameserver interface {
 	getCacheController() *CacheController
 
-	sendQuery(ctx context.Context, noResponseErrCh chan<- error, fqdn string, option dns.IPOption)
+	sendQuery(ctx context.Context, noResponseErrCh chan<- queryErr, fqdn string, option dns.IPOption)
 }
 
 // queryIP is called from dns.Server->queryIPTimeout
@@ -97,16 +121,13 @@ func doFetch(ctx context.Context, s CachedNameserver, fqdn string, option dns.IP
 	sub4, sub6 := s.getCacheController().registerSubscribers(fqdn, option)
 	defer closeSubscribers(sub4, sub6)
 
-	noResponseErrCh := make(chan error, 2)
+	noResponseErrCh := make(chan queryErr, 2)
 	var waitCh4, waitCh6 <-chan interface{}
-	remaining := 0
 	if sub4 != nil {
 		waitCh4 = sub4.Wait()
-		remaining++
 	}
 	if sub6 != nil {
 		waitCh6 = sub6.Wait()
-		remaining++
 	}
 
 	start := time.Now()
@@ -114,24 +135,37 @@ func doFetch(ctx context.Context, s CachedNameserver, fqdn string, option dns.IP
 
 	var rec4, rec6 *IPRecord
 	var errs []error
-	for remaining > 0 {
+	for waitCh4 != nil || waitCh6 != nil {
 		select {
 		case <-ctx.Done():
 			errs = append(errs, ctx.Err())
-			remaining = 0
-		case err := <-noResponseErrCh:
-			errs = append(errs, err)
-			remaining--
+			waitCh4 = nil
+			waitCh6 = nil
+		case qe := <-noResponseErrCh:
+			switch qe.reqType {
+			case dnsmessage.TypeA:
+				if waitCh4 != nil {
+					errs = append(errs, qe.err)
+					sub4.Close()
+					waitCh4 = nil
+				}
+			case dnsmessage.TypeAAAA:
+				if waitCh6 != nil {
+					errs = append(errs, qe.err)
+					sub6.Close()
+					waitCh6 = nil
+				}
+			default:
+				errs = append(errs, qe.err)
+			}
 		case msg := <-waitCh4:
 			rec4 = msg.(*IPRecord)
 			sub4.Close()
 			waitCh4 = nil
-			remaining--
 		case msg := <-waitCh6:
 			rec6 = msg.(*IPRecord)
 			sub6.Close()
 			waitCh6 = nil
-			remaining--
 		}
 	}
 

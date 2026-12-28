@@ -4,10 +4,12 @@ import (
 	"context"
 	"errors"
 	"net/url"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/apernet/quic-go"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/net"
 	feature_dns "github.com/xtls/xray-core/features/dns"
@@ -123,11 +125,11 @@ func TestDNSCloseClosesClosableServers(t *testing.T) {
 
 type mockCachedNameserver struct {
 	cc      *CacheController
-	onQuery func(ctx context.Context, errCh chan<- error, fqdn string, opt feature_dns.IPOption)
+	onQuery func(ctx context.Context, errCh chan<- queryErr, fqdn string, opt feature_dns.IPOption)
 }
 
 func (m *mockCachedNameserver) getCacheController() *CacheController { return m.cc }
-func (m *mockCachedNameserver) sendQuery(ctx context.Context, errCh chan<- error, fqdn string, opt feature_dns.IPOption) {
+func (m *mockCachedNameserver) sendQuery(ctx context.Context, errCh chan<- queryErr, fqdn string, opt feature_dns.IPOption) {
 	m.onQuery(ctx, errCh, fqdn, opt)
 }
 
@@ -152,9 +154,9 @@ func TestMergeAndDoFetchPartialFamilySuccess(t *testing.T) {
 	defer cc.Close()
 	srv := &mockCachedNameserver{
 		cc: cc,
-		onQuery: func(ctx context.Context, errCh chan<- error, fqdn string, o feature_dns.IPOption) {
+		onQuery: func(ctx context.Context, errCh chan<- queryErr, fqdn string, o feature_dns.IPOption) {
 			// AAAA fails immediately while A publishes shortly after.
-			errCh <- errors.New("ipv6 unreachable")
+			errCh <- queryErr{reqType: dnsmessage.TypeAAAA, err: errors.New("ipv6 unreachable")}
 			go func() {
 				time.Sleep(15 * time.Millisecond)
 				cc.updateRecord(&dnsRequest{reqType: dnsmessage.TypeA, domain: fqdn, start: time.Now()}, rec4)
@@ -167,5 +169,137 @@ func TestMergeAndDoFetchPartialFamilySuccess(t *testing.T) {
 	gotIPs, _, qerr := queryIP(ctx, srv, "example.com", opt)
 	if qerr != nil || len(gotIPs) != 1 || !gotIPs[0].Equal(net.IP{1, 2, 3, 4}) {
 		t.Fatalf("queryIP = (%v, %v), want [1.2.3.4]", gotIPs, qerr)
+	}
+}
+
+func TestCacheControllerMigrationPreservesSiblingAndCollectsDirtyFirst(t *testing.T) {
+	cc := NewCacheController("mig", false, false, 0)
+	defer cc.Close()
+
+	rec4 := &IPRecord{IP: []net.IP{{1, 2, 3, 4}}, Expire: time.Now().Add(time.Minute), RCode: dnsmessage.RCodeSuccess}
+	rec6 := &IPRecord{IP: []net.IP{net.ParseIP("2001:db8::1")}, Expire: time.Now().Add(time.Minute), RCode: dnsmessage.RCodeSuccess}
+
+	cc.Lock()
+	cc.dirtyips = map[string]*record{"example.com.": {AAAA: rec6}}
+	cc.Unlock()
+
+	if keys, err := cc.collectExpiredKeys(); err != nil || keys != nil {
+		t.Fatalf("collectExpiredKeys during migration = (%v, %v), want (nil, nil)", keys, err)
+	}
+
+	cc.updateRecord(&dnsRequest{reqType: dnsmessage.TypeA, domain: "example.com.", start: time.Now()}, rec4)
+	got := cc.findRecords("example.com.")
+	if got == nil || got.A == nil || got.AAAA == nil {
+		t.Fatalf("findRecords after migration update = %+v, want both A and AAAA", got)
+	}
+
+	// Concurrent updateRecord + Close must be race-free.
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for range 20 {
+			cc.updateRecord(&dnsRequest{reqType: dnsmessage.TypeA, domain: "race.com.", start: time.Now()}, rec4)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		_ = cc.Close()
+	}()
+	wg.Wait()
+}
+
+func TestDoFetchIgnoresSpuriousSiblingPublishAfterFamilyError(t *testing.T) {
+	opt := feature_dns.IPOption{IPv4Enable: true, IPv6Enable: true}
+	rec4 := &IPRecord{IP: []net.IP{{9, 9, 9, 9}}, Expire: time.Now().Add(time.Minute), RCode: dnsmessage.RCodeSuccess}
+	rec6 := &IPRecord{IP: []net.IP{net.ParseIP("2001:db8::9")}, Expire: time.Now().Add(time.Minute), RCode: dnsmessage.RCodeSuccess}
+
+	cc := NewCacheController("dual", false, false, 0)
+	defer cc.Close()
+	srv := &mockCachedNameserver{
+		cc: cc,
+		onQuery: func(ctx context.Context, errCh chan<- queryErr, fqdn string, o feature_dns.IPOption) {
+			errCh <- queryErr{reqType: dnsmessage.TypeAAAA, err: errors.New("ipv6 failed")}
+			go func() {
+				// Give doFetch a moment to close sub6, then publish stale AAAA before A arrives.
+				time.Sleep(10 * time.Millisecond)
+				cc.pub.Publish(fqdn+"6", rec6)
+				time.Sleep(15 * time.Millisecond)
+				cc.updateRecord(&dnsRequest{reqType: dnsmessage.TypeA, domain: fqdn, start: time.Now()}, rec4)
+			}()
+		},
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	gotIPs, _, err := queryIP(ctx, srv, "dual.example", opt)
+	if err != nil || len(gotIPs) != 1 || !gotIPs[0].Equal(net.IP{9, 9, 9, 9}) {
+		t.Fatalf("queryIP = (%v, %v), want [9.9.9.9]", gotIPs, err)
+	}
+}
+
+func TestQUICNameServerCloseCancelsDialAndRejectsPostClose(t *testing.T) {
+	u, err := url.Parse("quic://127.0.0.1:853")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := NewQUICNameServer(u, false, false, 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	entered := make(chan struct{})
+	var calls atomic.Int32
+	s.openConn = func(ctx context.Context) (*quic.Conn, error) {
+		if calls.Add(1) == 1 {
+			close(entered)
+		}
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := s.getConnection(context.Background())
+		errCh <- err
+	}()
+
+	<-entered
+
+	// Second caller with short context must not be starved by caller 1's dial.
+	shortCtx, shortCancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer shortCancel()
+	if _, err := s.getConnection(shortCtx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("second getConnection err = %v, want context.DeadlineExceeded", err)
+	}
+
+	// Close must return promptly and cancel the in-flight dial.
+	closedCh := make(chan struct{})
+	go func() {
+		_ = s.Close()
+		close(closedCh)
+	}()
+	select {
+	case <-closedCh:
+	case <-time.After(time.Second):
+		t.Fatal("QUICNameServer.Close blocked on in-flight dial")
+	}
+
+	select {
+	case err := <-errCh:
+		if err == nil {
+			t.Fatal("expected in-flight getConnection to fail on Close")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("in-flight getConnection did not exit after Close")
+	}
+
+	// Post-Close getConnection must fail without calling openConn again.
+	before := calls.Load()
+	if _, err := s.getConnection(context.Background()); err == nil {
+		t.Fatal("expected post-Close getConnection error")
+	}
+	if calls.Load() != before {
+		t.Fatalf("openConn called after Close: before=%d after=%d", before, calls.Load())
 	}
 }
