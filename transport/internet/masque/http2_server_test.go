@@ -279,3 +279,146 @@ func TestHTTP2ServerBadPreface(t *testing.T) {
 	require.NoError(t, err)
 	require.Zero(t, n)
 }
+
+func TestHTTP2ServerAbortedStreamRemovedImmediately(t *testing.T) {
+	release := make(chan struct{})
+	var started sync.WaitGroup
+	started.Add(http2MaxConcurrentStreams)
+	p, _ := newHTTP2ClientPeer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/extra" {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		started.Done()
+		<-release
+	}))
+	defer close(release)
+
+	for i := range http2MaxConcurrentStreams {
+		p.writeConnect(uint32(2*i + 1))
+	}
+	started.Wait()
+
+	require.NoError(t, p.fr.WriteRSTStream(1, http2.ErrCodeCancel))
+	// Give the server readLoop time to process RST_STREAM before asserting capacity.
+	require.NoError(t, p.fr.WritePing(false, [8]byte{1}))
+	f := p.readFrame()
+	require.IsType(t, &http2.PingFrame{}, f)
+	require.True(t, f.(*http2.PingFrame).IsAck())
+
+	// A huge WINDOW_UPDATE on the aborted stream must be ignored rather than raising FLOW_CONTROL_ERROR.
+	require.NoError(t, p.fr.WriteWindowUpdate(1, 1<<30))
+
+	extraID := uint32(2*http2MaxConcurrentStreams + 1)
+	p.writeHeaders(extraID, true,
+		":method", "GET",
+		":scheme", "https",
+		":authority", "proxy.example",
+		":path", "/extra",
+	)
+	f = p.readFrame()
+	require.IsType(t, &http2.MetaHeadersFrame{}, f)
+	require.Equal(t, extraID, f.Header().StreamID)
+	require.Equal(t, "200", f.(*http2.MetaHeadersFrame).PseudoValue("status"))
+}
+
+func TestHTTP2ServerRejectsTrailingHeadersOnHalfClosedRemote(t *testing.T) {
+	release := make(chan struct{})
+	p, _ := newHTTP2ClientPeer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-release
+	}))
+	defer close(release)
+
+	p.writeHeaders(1, true,
+		":method", "GET",
+		":scheme", "https",
+		":authority", "proxy.example",
+		":path", "/",
+	)
+	p.writeHeaders(1, true, "x-trailer", "bad")
+
+	p.conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	_, err := io.Copy(io.Discard, p.conn)
+	require.NoError(t, err)
+}
+
+func TestHTTP2ServerHeadersAlwaysPrecedesData(t *testing.T) {
+	const streams = 20
+	p, _ := newHTTP2ClientPeer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var wg sync.WaitGroup
+		wg.Go(func() { w.WriteHeader(http.StatusOK) })
+		wg.Go(func() { w.Write([]byte("payload")) })
+		wg.Wait()
+	}))
+
+	for i := range streams {
+		p.writeHeaders(uint32(2*i+1), true,
+			":method", "GET",
+			":scheme", "https",
+			":authority", "proxy.example",
+			":path", "/",
+		)
+	}
+
+	gotHeaders := make(map[uint32]bool)
+	ended := 0
+	for ended < streams {
+		f := p.readFrame()
+		id := f.Header().StreamID
+		switch f := f.(type) {
+		case *http2.MetaHeadersFrame:
+			gotHeaders[id] = true
+		case *http2.DataFrame:
+			require.True(t, gotHeaders[id], "stream %d emitted DATA before HEADERS", id)
+			if f.StreamEnded() {
+				ended++
+			}
+		}
+	}
+}
+
+func TestHTTP2ServerNoFramesAfterReset(t *testing.T) {
+	for range 20 {
+		p, _ := newHTTP2ClientPeer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				payload := bytes.Repeat([]byte("z"), 1024)
+				for {
+					if _, err := w.Write(payload); err != nil {
+						return
+					}
+				}
+			}()
+			time.Sleep(time.Millisecond)
+			r.Body.Close()
+			<-done
+		}))
+		p.writeConnect(1)
+
+		sawReset := false
+		for {
+			p.conn.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+			f, err := p.fr.ReadFrame()
+			if err != nil {
+				break
+			}
+			switch f := f.(type) {
+			case *http2.RSTStreamFrame:
+				if f.StreamID == 1 {
+					sawReset = true
+				}
+			case *http2.MetaHeadersFrame:
+				if sawReset && f.StreamID == 1 {
+					t.Fatal("received HEADERS after RST_STREAM")
+				}
+			case *http2.DataFrame:
+				if sawReset && f.StreamID == 1 {
+					t.Fatal("received DATA after RST_STREAM")
+				}
+			}
+		}
+		require.True(t, sawReset, "expected RST_STREAM on request body Close")
+		p.conn.Close()
+	}
+}

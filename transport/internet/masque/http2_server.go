@@ -78,14 +78,14 @@ type http2ServerStream struct {
 	out    *connectip.StreamBuffer
 	sent   chan struct{}
 
-	sendWindow  int64
-	recvWindow  int64
-	recvUnacked int64
-	recv        bytes.Buffer
-	recvEnd     bool
-	wroteHeader bool
-	sentEnd     bool
-	resetErr    error
+	sendWindow    int64
+	recvWindow    int64
+	recvUnacked   int64
+	recv          bytes.Buffer
+	state         http2StreamState
+	headerStarted bool
+	headerSent    bool
+	resetErr      error
 }
 
 func serveHTTP2(ctx context.Context, conn net.Conn, handler http.Handler) {
@@ -285,11 +285,15 @@ func (c *http2ServerConn) handleWindowUpdate(f *http2.WindowUpdateFrame) error {
 func (c *http2ServerConn) handleHeaders(f *http2.MetaHeadersFrame) error {
 	c.mu.Lock()
 	if st := c.streams[f.StreamID]; st != nil {
+		if st.state == http2StreamHalfClosedRemote || st.state == http2StreamClosed {
+			c.mu.Unlock()
+			return http2.ConnectionError(http2.ErrCodeStreamClosed)
+		}
 		if !f.StreamEnded() {
 			c.mu.Unlock()
 			return http2.ConnectionError(http2.ErrCodeProtocol)
 		}
-		st.recvEnd = true
+		st.state = http2StreamHalfClosedRemote
 		c.cond.Broadcast()
 		c.mu.Unlock()
 		return nil
@@ -315,6 +319,10 @@ func (c *http2ServerConn) handleHeaders(f *http2.MetaHeadersFrame) error {
 	}
 
 	ctx, cancel := context.WithCancel(c.ctx)
+	state := http2StreamOpen
+	if f.StreamEnded() {
+		state = http2StreamHalfClosedRemote
+	}
 	st := &http2ServerStream{
 		c:          c,
 		id:         f.StreamID,
@@ -324,11 +332,11 @@ func (c *http2ServerConn) handleHeaders(f *http2.MetaHeadersFrame) error {
 		out:        connectip.NewStreamBuffer(),
 		sent:       make(chan struct{}),
 		recvWindow: http2StreamWindow,
-		recvEnd:    f.StreamEnded(),
+		state:      state,
 	}
 	req = req.WithContext(ctx)
 	req.RemoteAddr = c.conn.RemoteAddr().String()
-	if st.recvEnd {
+	if state == http2StreamHalfClosedRemote {
 		req.Body = http.NoBody
 		req.ContentLength = 0
 	} else {
@@ -405,7 +413,11 @@ func (c *http2ServerConn) handleData(f *http2.DataFrame) error {
 		return http2.ConnectionError(http2.ErrCodeFlowControl)
 	}
 	st := c.streams[f.StreamID]
-	if st == nil || st.resetErr != nil || st.recvEnd {
+	if st != nil && st.resetErr == nil && st.state == http2StreamHalfClosedRemote {
+		c.mu.Unlock()
+		return http2.ConnectionError(http2.ErrCodeStreamClosed)
+	}
+	if st == nil || st.resetErr != nil || st.state == http2StreamClosed {
 		idle := st == nil && f.StreamID > c.lastStreamID
 		c.connRecvWindow += size
 		c.mu.Unlock()
@@ -429,7 +441,7 @@ func (c *http2ServerConn) handleData(f *http2.DataFrame) error {
 	st.recvUnacked += padding
 	c.connRecvUnacked += padding
 	if f.StreamEnded() {
-		st.recvEnd = true
+		st.state = http2StreamHalfClosedRemote
 	}
 	c.cond.Broadcast()
 	c.mu.Unlock()
@@ -451,17 +463,25 @@ func (c *http2ServerConn) resetStream(streamErr http2.StreamError) error {
 func (c *http2ServerConn) abortStream(id uint32, err error, reset bool) {
 	c.mu.Lock()
 	st := c.streams[id]
-	if st == nil || st.resetErr != nil {
+	if st == nil || st.resetErr != nil || st.state == http2StreamClosed {
 		c.mu.Unlock()
 		return
 	}
 	st.resetErr = err
+	st.state = http2StreamClosed
+	delete(c.streams, id)
 	c.cond.Broadcast()
 	c.mu.Unlock()
 	st.out.CloseWithError(err)
 	st.cancel()
 	if reset {
 		go c.write(func(fr *http2.Framer) error {
+			c.mu.Lock()
+			if c.err != nil {
+				c.mu.Unlock()
+				return nil
+			}
+			c.mu.Unlock()
 			return fr.WriteRSTStream(id, http2.ErrCodeCancel)
 		})
 	}
@@ -474,43 +494,53 @@ func (c *http2ServerConn) serveStream(st *http2ServerStream, req *http.Request) 
 	st.out.Close()
 	<-st.sent
 
-	c.mu.Lock()
-	finish := st.resetErr == nil && !st.sentEnd && c.err == nil
-	refuse := finish && !st.recvEnd
-	st.sentEnd = true
-	delete(c.streams, st.id)
-	c.cond.Broadcast()
-	c.mu.Unlock()
-	st.cancel()
-
-	if finish {
-		if err := c.write(func(fr *http2.Framer) error {
-			if err := fr.WriteData(st.id, true, nil); err != nil {
-				return err
-			}
-			if refuse {
-				return fr.WriteRSTStream(st.id, http2.ErrCodeNo)
-			}
+	if err := c.write(func(fr *http2.Framer) error {
+		c.mu.Lock()
+		finish := st.resetErr == nil && st.state != http2StreamClosed && st.state != http2StreamHalfClosedLocal && c.err == nil
+		refuse := finish && st.state == http2StreamOpen
+		st.state = http2StreamClosed
+		delete(c.streams, st.id)
+		c.cond.Broadcast()
+		c.mu.Unlock()
+		if !finish {
 			return nil
-		}); err != nil {
-			c.fail(err)
 		}
+		if err := fr.WriteData(st.id, true, nil); err != nil {
+			return err
+		}
+		if refuse {
+			return fr.WriteRSTStream(st.id, http2.ErrCodeNo)
+		}
+		return nil
+	}); err != nil {
+		c.fail(err)
 	}
+	st.cancel()
 }
 
 func (st *http2ServerStream) writeHeader(code int) {
 	c := st.c
 	c.mu.Lock()
-	if st.wroteHeader || st.resetErr != nil || c.err != nil {
+	if st.headerStarted || st.state == http2StreamClosed || st.resetErr != nil || c.err != nil {
+		for st.headerStarted && !st.headerSent && st.state != http2StreamClosed && st.resetErr == nil && c.err == nil {
+			c.cond.Wait()
+		}
 		c.mu.Unlock()
 		return
 	}
-	st.wroteHeader = true
+	st.headerStarted = true
 	header := st.header.Clone()
 	maxFrameSize := int(c.maxFrameSize)
 	c.mu.Unlock()
 
-	if err := c.write(func(fr *http2.Framer) error {
+	var wrote bool
+	err := c.write(func(fr *http2.Framer) error {
+		c.mu.Lock()
+		if st.state == http2StreamClosed || st.resetErr != nil || c.err != nil {
+			c.mu.Unlock()
+			return nil
+		}
+		c.mu.Unlock()
 		c.hbuf.Reset()
 		c.henc.WriteField(hpack.HeaderField{Name: ":status", Value: strconv.Itoa(code)})
 		for _, k := range slices.Sorted(maps.Keys(header)) {
@@ -537,8 +567,16 @@ func (st *http2ServerStream) writeHeader(code int) {
 				return err
 			}
 		}
+		wrote = true
 		return nil
-	}); err != nil {
+	})
+	c.mu.Lock()
+	if err == nil && wrote {
+		st.headerSent = true
+	}
+	c.cond.Broadcast()
+	c.mu.Unlock()
+	if err != nil {
 		c.fail(err)
 	}
 }
@@ -555,10 +593,21 @@ func (st *http2ServerStream) sendLoop() {
 				st.out.CloseWithError(err)
 				return
 			}
+			var skipped bool
 			if err := c.write(func(fr *http2.Framer) error {
+				c.mu.Lock()
+				if st.state == http2StreamClosed || st.state == http2StreamHalfClosedLocal || st.resetErr != nil || c.err != nil {
+					skipped = true
+					c.mu.Unlock()
+					return nil
+				}
+				c.mu.Unlock()
 				return fr.WriteData(st.id, false, data[:allowed])
 			}); err != nil {
 				c.fail(err)
+				return
+			}
+			if skipped {
 				return
 			}
 			data = data[allowed:]
@@ -579,8 +628,11 @@ func (st *http2ServerStream) awaitSendWindow(n int) (int, error) {
 			return 0, st.resetErr
 		case c.err != nil:
 			return 0, c.err
-		case st.sentEnd:
+		case st.state == http2StreamClosed || st.state == http2StreamHalfClosedLocal:
 			return 0, errHTTP2StreamClosed
+		case !st.headerSent:
+			c.cond.Wait()
+			continue
 		}
 		if window := min(c.connSendWindow, st.sendWindow); window > 0 {
 			n = int(min(int64(n), window, int64(c.maxFrameSize)))
@@ -619,7 +671,7 @@ func (b *http2RequestBody) Read(p []byte) (int, error) {
 	st := b.st
 	c := st.c
 	c.mu.Lock()
-	for st.recv.Len() == 0 && !st.recvEnd && st.resetErr == nil && c.err == nil {
+	for st.recv.Len() == 0 && st.state == http2StreamOpen && c.err == nil {
 		c.cond.Wait()
 	}
 	if st.recv.Len() == 0 {
@@ -627,7 +679,7 @@ func (b *http2RequestBody) Read(p []byte) (int, error) {
 		switch {
 		case st.resetErr != nil:
 			err = st.resetErr
-		case c.err != nil && !st.recvEnd:
+		case c.err != nil && st.state == http2StreamOpen:
 			err = c.err
 		}
 		c.mu.Unlock()
@@ -637,7 +689,7 @@ func (b *http2RequestBody) Read(p []byte) (int, error) {
 	st.recvUnacked += int64(n)
 	c.connRecvUnacked += int64(n)
 	var streamUpdate, connUpdate int64
-	if st.recvUnacked >= http2WindowUpdateSize && !st.recvEnd {
+	if st.recvUnacked >= http2WindowUpdateSize && st.state == http2StreamOpen {
 		streamUpdate = st.recvUnacked
 		st.recvUnacked = 0
 		st.recvWindow += streamUpdate
@@ -671,9 +723,9 @@ func (b *http2RequestBody) Close() error {
 	st := b.st
 	c := st.c
 	c.mu.Lock()
-	done := st.recvEnd
+	open := st.state == http2StreamOpen
 	c.mu.Unlock()
-	if !done {
+	if open {
 		c.abortStream(st.id, errHTTP2RequestBodyClosed, true)
 	}
 	return nil
