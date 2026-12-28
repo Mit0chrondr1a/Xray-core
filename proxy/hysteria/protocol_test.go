@@ -47,3 +47,23 @@ func TestParseUDPMessageInvalid(t *testing.T) {
 		}
 	}
 }
+
+func TestDefraggerReusesPacketIDAndFragCount(t *testing.T) {
+	var d Defragger
+	for _, payload := range []string{"first-", "second"} {
+		f0 := &UDPMessage{PacketID: 42, FragID: 0, FragCount: 2, Addr: "example.com:53", Data: []byte(payload + "A")}
+		f1 := &UDPMessage{PacketID: 42, FragID: 1, FragCount: 2, Addr: "example.com:53", Data: []byte(payload + "B")}
+		if got := d.Feed(f0); got != nil {
+			t.Fatalf("expected nil after first fragment of %q, got %+v", payload, got)
+		}
+		got := d.Feed(f1)
+		if got == nil {
+			t.Fatalf("expected reassembled message for %q, got nil", payload)
+		}
+		want := payload + "A" + payload + "B"
+		if string(got.Data) != want {
+			t.Fatalf("got %q, want %q", string(got.Data), want)
+		}
+	}
+}
+

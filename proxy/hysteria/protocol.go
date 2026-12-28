@@ -324,6 +324,9 @@ func (d *Defragger) Feed(m *UDPMessage) *UDPMessage {
 			m.Data = data
 			m.FragID = 0
 			m.FragCount = 1
+			d.frags = nil
+			d.count = 0
+			d.size = 0
 			return m
 		}
 	}
