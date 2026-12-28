@@ -38,8 +38,9 @@ func CheckRoutes() (bool, bool) {
 	routeCache.RWMutex.RLock()
 	now := time.Now()
 	if routeCache.expire.After(now) {
+		ipv4, ipv6 := routeCache.ipv4, routeCache.ipv6
 		routeCache.RWMutex.RUnlock()
-		return routeCache.ipv4, routeCache.ipv6
+		return ipv4, ipv6
 	}
 	routeCache.RWMutex.RUnlock()
 
