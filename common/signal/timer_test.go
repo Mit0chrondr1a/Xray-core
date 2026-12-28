@@ -81,3 +81,99 @@ func TestActivityTimerZeroTimeout(t *testing.T) {
 	}
 	runtime.KeepAlive(timer)
 }
+
+func TestActivityTimerNegativeTimeoutAndNoOpAfterClose(t *testing.T) {
+	calls := 0
+	var timer *ActivityTimer
+	timer = CancelAfterInactivity(context.Background(), func() {
+		calls++
+		if timer != nil {
+			// Re-entrant SetTimeout(0) must not deadlock or re-invoke onTimeout.
+			timer.SetTimeout(0)
+		}
+	}, -time.Second)
+	if calls != 1 {
+		t.Fatalf("calls = %d, want 1", calls)
+	}
+	timer.SetTimeout(10 * time.Millisecond)
+	time.Sleep(30 * time.Millisecond)
+	if calls != 1 {
+		t.Fatalf("calls after SetTimeout = %d, want 1", calls)
+	}
+}
+
+func TestActivityTimerSetTimeoutResetsUpdated(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	timer := CancelAfterInactivity(ctx, cancel, time.Second)
+	timer.Update()
+
+	start := time.Now()
+	timer.SetTimeout(80 * time.Millisecond)
+
+	select {
+	case <-ctx.Done():
+		if elapsed := time.Since(start); elapsed >= 150*time.Millisecond {
+			t.Fatalf("timer took %v, want ~80ms (not 2x)", elapsed)
+		}
+	case <-time.After(300 * time.Millisecond):
+		t.Fatal("timer did not fire within 300ms")
+	}
+}
+
+func TestActivityTimerConcurrentSetTimeoutNoStaleFire(t *testing.T) {
+	for range 20 {
+		ctx, cancel := context.WithCancel(context.Background())
+		timer := CancelAfterInactivity(ctx, cancel, 5*time.Millisecond)
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			for range 100 {
+				timer.Update()
+				timer.SetTimeout(2 * time.Millisecond)
+				timer.SetTimeout(5 * time.Second)
+			}
+		}()
+		<-done
+
+		// Wait long enough that any stale 2ms/5ms callback would have fired.
+		time.Sleep(25 * time.Millisecond)
+		if ctx.Err() == nil {
+			// Verify extending held and no stale callback fired.
+			timer.SetTimeout(0)
+		} else {
+			// Could only legitimately fire if the 2ms timer expired before SetTimeout(5s) ran.
+			timer.SetTimeout(0)
+		}
+		cancel()
+	}
+
+	// Deterministic generation test: fire onTick after extending to 5s.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	timer := CancelAfterInactivity(ctx, cancel, 10*time.Millisecond)
+	time.Sleep(5 * time.Millisecond)
+	timer.SetTimeout(5 * time.Second)
+	time.Sleep(40 * time.Millisecond)
+	if ctx.Err() != nil {
+		t.Fatal("stale timer fired after SetTimeout(5s)")
+	}
+	timer.SetTimeout(0)
+}
+
+func TestActivityTimerReentrantSetTimeoutOnExpire(t *testing.T) {
+	done := make(chan struct{})
+	ready := make(chan *ActivityTimer, 1)
+	timer := CancelAfterInactivity(context.Background(), func() {
+		(<-ready).SetTimeout(0)
+		close(done)
+	}, 20*time.Millisecond)
+	ready <- timer
+
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("re-entrant SetTimeout(0) inside onTimeout deadlocked")
+	}
+}

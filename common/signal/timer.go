@@ -5,9 +5,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-
-	"github.com/xtls/xray-core/common"
-	"github.com/xtls/xray-core/common/task"
 )
 
 type ActivityUpdater interface {
@@ -15,12 +12,13 @@ type ActivityUpdater interface {
 }
 
 type ActivityTimer struct {
-	mu        sync.RWMutex
+	mu        sync.Mutex
+	timer     *time.Timer
+	timeout   time.Duration
+	gen       uint64
+	closed    bool
 	updated   atomic.Bool
-	checkTask *task.Periodic
 	onTimeout func()
-	consumed  atomic.Bool
-	once      sync.Once
 }
 
 func (t *ActivityTimer) Update() {
@@ -29,45 +27,63 @@ func (t *ActivityTimer) Update() {
 	}
 }
 
-func (t *ActivityTimer) check() error {
-	if !t.updated.Swap(false) {
-		t.finish()
-	}
-	return nil
-}
-
-func (t *ActivityTimer) finish() {
-	t.once.Do(func() {
-		t.consumed.Store(true)
-		t.mu.Lock()
-		common.CloseIfExists(t.checkTask)
+func (t *ActivityTimer) onTick(gen uint64) {
+	t.mu.Lock()
+	if t.closed || t.gen != gen {
 		t.mu.Unlock()
-		t.onTimeout()
-	})
+		return
+	}
+	if t.updated.Swap(false) {
+		t.timer.Reset(t.timeout)
+		t.mu.Unlock()
+		return
+	}
+	t.closed = true
+	if t.timer != nil {
+		t.timer.Stop()
+		t.timer = nil
+	}
+	onTimeout := t.onTimeout
+	t.mu.Unlock()
+
+	if onTimeout != nil {
+		onTimeout()
+	}
 }
 
 func (t *ActivityTimer) SetTimeout(timeout time.Duration) {
-	if t.consumed.Load() {
+	t.mu.Lock()
+	if t.closed {
+		t.mu.Unlock()
 		return
 	}
-	if timeout == 0 {
-		t.finish()
+	if timeout <= 0 {
+		t.closed = true
+		t.gen++
+		if t.timer != nil {
+			t.timer.Stop()
+			t.timer = nil
+		}
+		onTimeout := t.onTimeout
+		t.mu.Unlock()
+
+		if onTimeout != nil {
+			onTimeout()
+		}
 		return
 	}
 
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	// double check, just in case
-	if t.consumed.Load() {
-		return
+	t.gen++
+	t.timeout = timeout
+	t.updated.Store(false)
+	if t.timer != nil {
+		t.timer.Stop()
 	}
-	newCheckTask := &task.Periodic{
-		Interval: timeout,
-		Execute:  t.check,
-	}
-	common.CloseIfExists(t.checkTask)
-	t.checkTask = newCheckTask
-	common.Must(newCheckTask.Start())
+	gen := t.gen
+	t.timer = time.AfterFunc(timeout, func() {
+		t.onTick(gen)
+	})
+	t.mu.Unlock()
 }
 
 func CancelAfterInactivity(ctx context.Context, cancel context.CancelFunc, timeout time.Duration) *ActivityTimer {
