@@ -135,3 +135,109 @@ func TestListenXHClosesListenerOnInvalidH2Params(t *testing.T) {
 	}
 	_ = rebind.Close()
 }
+
+type closeCountingConn struct {
+	net.Conn
+	closed chan struct{}
+}
+
+func (c *closeCountingConn) Close() error {
+	select {
+	case <-c.closed:
+	default:
+		close(c.closed)
+	}
+	return c.Conn.Close()
+}
+
+func TestDefaultDialerClientH1PostPacketClosedDoesNotDial(t *testing.T) {
+	dialCalled := false
+	dc := &DefaultDialerClient{
+		transportConfig: &Config{},
+		httpVersion:     "1.1",
+		dialUploadConn: func(context.Context) (net.Conn, error) {
+			dialCalled = true
+			return nil, errors.New("should not dial")
+		},
+	}
+	_ = dc.Close()
+
+	b := buf.New()
+	_, _ = b.Write([]byte("hi"))
+	defer b.Release()
+
+	err := dc.PostPacket(context.Background(), "http://example.com/", "sess", "0", buf.MultiBuffer{b})
+	if !errors.Is(err, io.ErrClosedPipe) {
+		t.Fatalf("PostPacket on closed client err = %v, want io.ErrClosedPipe", err)
+	}
+	if dialCalled {
+		t.Fatal("dialUploadConn should not be called on closed client")
+	}
+}
+
+func TestDefaultDialerClientOpenStreamErrorDrainsH1Pool(t *testing.T) {
+	c1, c2 := gonet.Pipe()
+	defer c2.Close()
+	cc := &closeCountingConn{Conn: c1, closed: make(chan struct{})}
+
+	dc := &DefaultDialerClient{
+		transportConfig: &Config{},
+		httpVersion:     "1.1",
+		uploadRawPool:   []*H1Conn{NewH1Conn(cc)},
+		client: &http.Client{
+			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				return nil, errors.New("transport failed")
+			}),
+		},
+	}
+
+	rc, _, _, err := dc.OpenStream(context.Background(), "http://example.com/", "sess", nil, false)
+	if err != nil {
+		t.Fatalf("unexpected OpenStream err: %v", err)
+	}
+	if rc != nil {
+		_ = rc.Close()
+	}
+
+	select {
+	case <-cc.closed:
+	case <-time.After(time.Second):
+		t.Fatal("pooled H1 conn was not closed on OpenStream transport error")
+	}
+}
+
+func TestDefaultDialerClientH2PostPacketClosePolicy(t *testing.T) {
+	// Canceled caller ctx must NOT close the shared client.
+	ctx, cancel := context.WithCancel(context.Background())
+	dc := &DefaultDialerClient{
+		transportConfig: &Config{},
+		httpVersion:     "2",
+		client: &http.Client{
+			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				cancel()
+				return nil, req.Context().Err()
+			}),
+		},
+	}
+	b := buf.New()
+	_, _ = b.Write([]byte("hi"))
+	defer b.Release()
+
+	if err := dc.PostPacket(ctx, "https://example.com/", "sess", "0", buf.MultiBuffer{b}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, want context.Canceled", err)
+	}
+	if dc.IsClosed() {
+		t.Fatal("caller context cancellation must not close shared DefaultDialerClient")
+	}
+
+	// Transport error with live ctx MUST close the client.
+	dc.client.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		return nil, errors.New("connection reset")
+	})
+	if err := dc.PostPacket(context.Background(), "https://example.com/", "sess", "1", buf.MultiBuffer{b}); err == nil {
+		t.Fatal("expected transport error")
+	}
+	if !dc.IsClosed() {
+		t.Fatal("transport error with live ctx should close DefaultDialerClient")
+	}
+}

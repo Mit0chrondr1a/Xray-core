@@ -45,17 +45,20 @@ type DefaultDialerClient struct {
 	dialUploadConn func(ctxInner context.Context) (net.Conn, error)
 }
 
-func (c *DefaultDialerClient) popH1Conn() *H1Conn {
+func (c *DefaultDialerClient) popH1Conn() (*H1Conn, bool) {
 	c.uploadPoolMu.Lock()
 	defer c.uploadPoolMu.Unlock()
-	if c.closed.Load() || len(c.uploadRawPool) == 0 {
-		return nil
+	if c.closed.Load() {
+		return nil, true
+	}
+	if len(c.uploadRawPool) == 0 {
+		return nil, false
 	}
 	n := len(c.uploadRawPool) - 1
 	h1 := c.uploadRawPool[n]
 	c.uploadRawPool[n] = nil
 	c.uploadRawPool = c.uploadRawPool[:n]
-	return h1
+	return h1, false
 }
 
 func (c *DefaultDialerClient) putH1Conn(h1 *H1Conn) {
@@ -78,6 +81,10 @@ func (c *DefaultDialerClient) waitForPacketPostDispatch() bool {
 }
 
 func (c *DefaultDialerClient) OpenStream(ctx context.Context, url string, sessionId string, body io.Reader, uploadOnly bool) (wrc io.ReadCloser, remoteAddr, localAddr net.Addr, err error) {
+	if c.closed.Load() {
+		common.Close(body)
+		return nil, nil, nil, io.ErrClosedPipe
+	}
 	// this is done when the TCP/UDP connection to the server was established,
 	// and we can unblock the Dial function and print correct net addresses in
 	// logs
@@ -111,7 +118,7 @@ func (c *DefaultDialerClient) OpenStream(ctx context.Context, url string, sessio
 		resp, err := c.client.Do(req)
 		if err != nil {
 			if !uploadOnly { // stream-down is enough
-				c.closed.Store(true)
+				_ = c.Close()
 				errors.LogInfoInner(ctx, err, "failed to "+method+" "+url)
 			}
 			gotConnOnce.Do(func() { gotConn.Close() })
@@ -137,6 +144,9 @@ func (c *DefaultDialerClient) OpenStream(ctx context.Context, url string, sessio
 }
 
 func (c *DefaultDialerClient) PostPacket(ctx context.Context, url string, sessionId string, seqStr string, payload buf.MultiBuffer) error {
+	if c.closed.Load() {
+		return io.ErrClosedPipe
+	}
 	method := c.transportConfig.GetNormalizedUplinkHTTPMethod()
 	req, err := http.NewRequestWithContext(ctx, method, url, nil)
 	if err != nil {
@@ -147,7 +157,9 @@ func (c *DefaultDialerClient) PostPacket(ctx context.Context, url string, sessio
 	if c.httpVersion != "1.1" {
 		resp, err := c.client.Do(req)
 		if err != nil {
-			c.closed.Store(true)
+			if ctx.Err() == nil {
+				_ = c.Close()
+			}
 			return err
 		}
 
@@ -169,12 +181,20 @@ func (c *DefaultDialerClient) PostPacket(ctx context.Context, url string, sessio
 		var h1UploadConn *H1Conn
 
 		for {
-			h1UploadConn = c.popH1Conn()
+			var closed bool
+			h1UploadConn, closed = c.popH1Conn()
+			if closed {
+				return io.ErrClosedPipe
+			}
 			newConnection := h1UploadConn == nil
 			if newConnection {
 				newConn, err := c.dialUploadConn(ctx)
 				if err != nil {
 					return err
+				}
+				if c.closed.Load() {
+					_ = newConn.Close()
+					return io.ErrClosedPipe
 				}
 				h1UploadConn = NewH1Conn(newConn)
 			} else if h1UploadConn.UnreadedResponsesCount > 0 {
@@ -222,7 +242,9 @@ func (c *DefaultDialerClient) PostPacket(ctx context.Context, url string, sessio
 
 // Close closes pooled H1 sockets and any underlying HTTP/1, HTTP/2, or HTTP/3 transports.
 func (c *DefaultDialerClient) Close() error {
-	c.closed.Store(true)
+	if c.closed.Swap(true) {
+		return nil
+	}
 	c.uploadPoolMu.Lock()
 	pooled := c.uploadRawPool
 	c.uploadRawPool = nil

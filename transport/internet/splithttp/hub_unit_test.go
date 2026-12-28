@@ -277,8 +277,8 @@ func TestDefaultDialerClient_Close_ClosesPooledH1Conns(t *testing.T) {
 	if !c.IsClosed() {
 		t.Fatal("expected IsClosed() == true after Close()")
 	}
-	if c.popH1Conn() != nil {
-		t.Fatal("expected popH1Conn() == nil after Close()")
+	if conn, closed := c.popH1Conn(); conn != nil || !closed {
+		t.Fatalf("expected popH1Conn() == (nil, true) after Close(), got (%v, %v)", conn, closed)
 	}
 	if _, err := s1.Write([]byte("x")); err == nil {
 		t.Fatal("expected peer 1 to be closed")
