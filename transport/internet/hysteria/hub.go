@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/apernet/quic-go"
@@ -27,6 +28,10 @@ import (
 	"github.com/xtls/xray-core/transport/internet/tls"
 )
 
+type hysteriaAuthState struct {
+	user *protocol.MemoryUser
+}
+
 type httpHandler struct {
 	sync.Mutex
 
@@ -37,8 +42,7 @@ type httpHandler struct {
 	addConn     internet.ConnHandler
 	conn        *quic.Conn
 
-	auth bool
-	user *protocol.MemoryUser
+	authState atomic.Pointer[hysteriaAuthState]
 }
 
 func (h *httpHandler) AuthHTTP(w http.ResponseWriter, r *http.Request) bool {
@@ -46,7 +50,7 @@ func (h *httpHandler) AuthHTTP(w http.ResponseWriter, r *http.Request) bool {
 		h.Lock()
 		defer h.Unlock()
 
-		if h.auth {
+		if h.authState.Load() != nil {
 			w.Header().Set(ResponseHeaderUDPEnabled, strconv.FormatBool(h.validator != nil))
 			w.Header().Set(CommonHeaderCCRX, strconv.FormatUint(h.quicParams.BrutalDown, 10))
 			w.Header().Set(CommonHeaderPadding, AuthResponsePadding.String())
@@ -67,8 +71,7 @@ func (h *httpHandler) AuthHTTP(w http.ResponseWriter, r *http.Request) bool {
 		}
 
 		if user != nil || ok {
-			h.auth = true
-			h.user = user
+			h.authState.Store(&hysteriaAuthState{user: user})
 
 			conn := h.conn
 			quicParams := h.quicParams
@@ -98,7 +101,7 @@ func (h *httpHandler) AuthHTTP(w http.ResponseWriter, r *http.Request) bool {
 
 					addConn:        h.addConn,
 					udpIdleTimeout: time.Duration(h.config.UdpIdleTimeout) * time.Second,
-					user:           h.user,
+					user:           user,
 				}
 				go udpSM.clean()
 				go udpSM.run()
@@ -122,7 +125,8 @@ func (h *httpHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *httpHandler) StreamDispatcher(ft http3.FrameType, stream *quic.Stream, err error) (bool, error) {
-	if err != nil || !h.auth {
+	auth := h.authState.Load()
+	if err != nil || auth == nil {
 		return false, nil
 	}
 
@@ -137,7 +141,7 @@ func (h *httpHandler) StreamDispatcher(ft http3.FrameType, stream *quic.Stream, 
 			local:  h.conn.LocalAddr(),
 			remote: h.conn.RemoteAddr(),
 
-			user: h.user,
+			user: auth.user,
 			lock: make(chan struct{}, 1),
 		})
 		return true, nil

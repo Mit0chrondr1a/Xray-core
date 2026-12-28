@@ -6,13 +6,17 @@ import (
 	"crypto/x509"
 	"errors"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"runtime"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/apernet/quic-go"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/protocol/tls/cert"
+	"github.com/xtls/xray-core/transport/internet"
 )
 
 func TestDatagram(t *testing.T) {
@@ -163,3 +167,43 @@ func TestDatagram(t *testing.T) {
 
 	cancel()
 }
+
+func TestHTTPHandlerAuthRace(t *testing.T) {
+	h := &httpHandler{
+		config:     &Config{Auth: "secret"},
+		quicParams: &internet.QuicParams{Congestion: "reno"},
+	}
+
+	var wg sync.WaitGroup
+	stop := make(chan struct{})
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+					_, _ = h.StreamDispatcher(0, nil, nil)
+				}
+			}
+		}()
+	}
+
+	for range 20 {
+		req := httptest.NewRequest(http.MethodPost, "http://"+URLHost+URLPath, nil)
+		req.Host = URLHost
+		req.Header.Set(RequestHeaderAuth, "secret")
+		rec := httptest.NewRecorder()
+		if !h.AuthHTTP(rec, req) {
+			t.Fatal("expected AuthHTTP to succeed")
+		}
+	}
+	close(stop)
+	wg.Wait()
+	if got := h.authState.Load(); got == nil || got.user != nil {
+		t.Fatalf("expected non-nil authState with nil user, got %+v", got)
+	}
+}
+
