@@ -107,12 +107,13 @@ func (s *http2Stream) abort() {
 }
 
 type StreamBuffer struct {
-	mu       sync.Mutex
-	cond     sync.Cond
-	buf      []byte
-	closed   bool
-	err      error
-	deadline time.Time
+	mu            sync.Mutex
+	cond          sync.Cond
+	buf           []byte
+	closed        bool
+	err           error
+	deadline      time.Time
+	deadlineTimer *time.Timer
 }
 
 func NewStreamBuffer() *StreamBuffer {
@@ -159,9 +160,17 @@ func (b *StreamBuffer) Write(p []byte) (int, error) {
 	}
 }
 
+func (b *StreamBuffer) stopDeadlineTimerLocked() {
+	if b.deadlineTimer != nil {
+		b.deadlineTimer.Stop()
+		b.deadlineTimer = nil
+	}
+}
+
 func (b *StreamBuffer) Close() error {
 	b.mu.Lock()
 	b.closed = true
+	b.stopDeadlineTimerLocked()
 	b.cond.Broadcast()
 	b.mu.Unlock()
 	return nil
@@ -169,10 +178,11 @@ func (b *StreamBuffer) Close() error {
 
 func (b *StreamBuffer) CloseWithError(err error) {
 	b.mu.Lock()
-	if b.err == nil {
+	if !b.closed && b.err == nil {
 		b.err = err
 		b.buf = nil
 	}
+	b.stopDeadlineTimerLocked()
 	b.cond.Broadcast()
 	b.mu.Unlock()
 }
@@ -180,15 +190,18 @@ func (b *StreamBuffer) CloseWithError(err error) {
 func (b *StreamBuffer) SetWriteDeadline(t time.Time) error {
 	b.mu.Lock()
 	b.deadline = t
+	b.stopDeadlineTimerLocked()
+	if !b.closed && b.err == nil {
+		if d := time.Until(t); d > 0 {
+			b.deadlineTimer = time.AfterFunc(d, func() {
+				b.mu.Lock()
+				b.cond.Broadcast()
+				b.mu.Unlock()
+			})
+		}
+	}
 	b.cond.Broadcast()
 	b.mu.Unlock()
-	if d := time.Until(t); d > 0 {
-		time.AfterFunc(d, func() {
-			b.mu.Lock()
-			b.cond.Broadcast()
-			b.mu.Unlock()
-		})
-	}
 	return nil
 }
 

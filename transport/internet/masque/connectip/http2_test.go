@@ -575,6 +575,39 @@ func TestRequestBody(t *testing.T) {
 		_, err = b.Write([]byte("bar"))
 		require.ErrorIs(t, err, net.ErrClosed)
 	})
+
+	t.Run("close then close with error drains buffered bytes", func(t *testing.T) {
+		b := NewStreamBuffer()
+		_, err := b.Write([]byte("foo"))
+		require.NoError(t, err)
+		require.NoError(t, b.Close())
+		b.CloseWithError(net.ErrClosed)
+		data, err := io.ReadAll(b)
+		require.NoError(t, err)
+		require.Equal(t, "foo", string(data))
+	})
+
+	t.Run("set write deadline replaces timer and close clears it", func(t *testing.T) {
+		b := NewStreamBuffer()
+		require.NoError(t, b.SetWriteDeadline(time.Now().Add(time.Minute)))
+		b.mu.Lock()
+		first := b.deadlineTimer
+		b.mu.Unlock()
+		require.NotNil(t, first)
+
+		require.NoError(t, b.SetWriteDeadline(time.Now().Add(2*time.Minute)))
+		b.mu.Lock()
+		second := b.deadlineTimer
+		b.mu.Unlock()
+		require.NotNil(t, second)
+		require.NotSame(t, first, second)
+
+		require.NoError(t, b.Close())
+		b.mu.Lock()
+		afterClose := b.deadlineTimer
+		b.mu.Unlock()
+		require.Nil(t, afterClose)
+	})
 }
 
 func TestProxyNeedsAnHTTPStream(t *testing.T) {
