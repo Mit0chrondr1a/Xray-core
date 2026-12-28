@@ -30,6 +30,7 @@ type Listener struct {
 	config    *Config
 	reader    PacketReader
 	addConn   internet.ConnHandler
+	closed    bool
 }
 
 func NewListener(ctx context.Context, address net.Address, port net.Port, streamSettings *internet.MemoryStreamConfig, addConn internet.ConnHandler) (*Listener, error) {
@@ -97,6 +98,9 @@ func (l *Listener) OnReceive(payload *buf.Buffer, src net.Destination) {
 		l.Lock()
 		defer l.Unlock()
 
+		if l.closed {
+			return nil, false
+		}
 		conn, found := l.sessions[id]
 		if found {
 			return conn, false
@@ -149,15 +153,19 @@ func (l *Listener) Remove(id ConnectionID) {
 
 // Close stops listening on the UDP address. Already Accepted connections are not closed.
 func (l *Listener) Close() error {
-	l.hub.Close()
-
 	l.Lock()
+	if l.closed {
+		l.Unlock()
+		return nil
+	}
+	l.closed = true
 	conns := make([]*Connection, 0, len(l.sessions))
 	for _, conn := range l.sessions {
 		conns = append(conns, conn)
 	}
 	l.Unlock()
 
+	l.hub.Close()
 	for _, conn := range conns {
 		conn.SetState(StateTerminated)
 	}

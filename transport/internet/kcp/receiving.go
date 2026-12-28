@@ -139,6 +139,7 @@ type ReceivingWorker struct {
 	acklist    *AckList
 	nextNumber uint32
 	windowSize uint32
+	closed     bool
 }
 
 func NewReceivingWorker(kcp *Connection) *ReceivingWorker {
@@ -151,14 +152,19 @@ func NewReceivingWorker(kcp *Connection) *ReceivingWorker {
 	return worker
 }
 
-func (w *ReceivingWorker) Release() {
-	w.Lock()
+func (w *ReceivingWorker) closeLocked() {
+	w.closed = true
 	buf.ReleaseMulti(w.leftOver)
 	w.leftOver = nil
 	for _, seg := range w.window.cache {
 		seg.Release()
 	}
 	clear(w.window.cache)
+}
+
+func (w *ReceivingWorker) Release() {
+	w.Lock()
+	w.closeLocked()
 	w.Unlock()
 }
 
@@ -172,6 +178,11 @@ func (w *ReceivingWorker) ProcessSendingNext(number uint32) {
 func (w *ReceivingWorker) ProcessSegment(seg *DataSegment) {
 	w.Lock()
 	defer w.Unlock()
+
+	if w.closed {
+		seg.Release()
+		return
+	}
 
 	number := seg.Number
 	idx := number - w.nextNumber
@@ -261,7 +272,10 @@ func (w *ReceivingWorker) Write(seg Segment) error {
 	return w.conn.output.Write(ackSeg)
 }
 
-func (*ReceivingWorker) CloseRead() {
+func (w *ReceivingWorker) CloseRead() {
+	w.Lock()
+	w.closeLocked()
+	w.Unlock()
 }
 
 func (w *ReceivingWorker) UpdateNecessary() bool {

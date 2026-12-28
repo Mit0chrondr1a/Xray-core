@@ -32,6 +32,7 @@ func (sw *SendingWindow) Release() {
 		seg.Release()
 		sw.cache.Remove(sw.cache.Front())
 	}
+	sw.totalInFlightSize = 0
 }
 
 func (sw *SendingWindow) Len() uint32 {
@@ -59,6 +60,9 @@ func (sw *SendingWindow) Clear(una uint32) {
 		seg := sw.cache.Front().Value.(*DataSegment)
 		if seg.Number >= una {
 			break
+		}
+		if seg.transmit > 0 && sw.totalInFlightSize > 0 {
+			sw.totalInFlightSize--
 		}
 		seg.Release()
 		sw.cache.Remove(sw.cache.Front())
@@ -138,7 +142,7 @@ func (sw *SendingWindow) Remove(number uint32) bool {
 		if seg.Number > number {
 			return false
 		} else if seg.Number == number {
-			if sw.totalInFlightSize > 0 {
+			if seg.transmit > 0 && sw.totalInFlightSize > 0 {
 				sw.totalInFlightSize--
 			}
 			seg.Release()
@@ -344,6 +348,7 @@ func (w *SendingWorker) CloseWrite() {
 	w.Lock()
 	defer w.Unlock()
 
+	w.closed = true
 	w.window.Clear(0xFFFFFFFF)
 }
 

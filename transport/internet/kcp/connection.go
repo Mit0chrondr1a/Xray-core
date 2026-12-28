@@ -13,7 +13,6 @@ import (
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/signal"
-	"github.com/xtls/xray-core/common/signal/semaphore"
 )
 
 var (
@@ -121,52 +120,119 @@ func (info *RoundTripInfo) SmoothedTime() uint32 {
 }
 
 type Updater struct {
-	interval        int64
+	mu              sync.Mutex
+	running         bool
+	woken           bool
+	interval        time.Duration
+	wakeCh          chan struct{}
 	shouldContinue  func() bool
 	shouldTerminate func() bool
 	updateFunc      func()
-	notifier        *semaphore.Instance
 }
 
 func NewUpdater(interval uint32, shouldContinue func() bool, shouldTerminate func() bool, updateFunc func()) *Updater {
-	u := &Updater{
-		interval:        int64(time.Duration(interval) * time.Millisecond),
+	d := time.Duration(interval) * time.Millisecond
+	if d <= 0 {
+		d = time.Millisecond
+	}
+	return &Updater{
+		interval:        d,
+		wakeCh:          make(chan struct{}, 1),
 		shouldContinue:  shouldContinue,
 		shouldTerminate: shouldTerminate,
 		updateFunc:      updateFunc,
-		notifier:        semaphore.New(1),
 	}
-	return u
 }
 
-func (u *Updater) WakeUp() {
+func (u *Updater) signalWake() {
 	select {
-	case <-u.notifier.Wait():
-		go u.run()
+	case u.wakeCh <- struct{}{}:
 	default:
 	}
 }
 
-func (u *Updater) run() {
-	defer u.notifier.Signal()
-
-	if u.shouldTerminate() {
+func (u *Updater) WakeUp() {
+	u.mu.Lock()
+	if u.running {
+		u.woken = true
+		if u.shouldTerminate() {
+			u.signalWake()
+		}
+		u.mu.Unlock()
 		return
 	}
-	ticker := time.NewTicker(u.Interval())
-	for u.shouldContinue() {
-		u.updateFunc()
-		<-ticker.C
+	if u.shouldTerminate() {
+		u.mu.Unlock()
+		return
 	}
-	ticker.Stop()
+	u.running = true
+	u.woken = false
+	u.mu.Unlock()
+	go u.run()
+}
+
+func (u *Updater) run() {
+	curInterval := u.Interval()
+	ticker := time.NewTicker(curInterval)
+	defer ticker.Stop()
+
+	for {
+		if u.shouldTerminate() {
+			u.mu.Lock()
+			u.running = false
+			u.mu.Unlock()
+			return
+		}
+		if !u.shouldContinue() {
+			u.mu.Lock()
+			if u.woken {
+				u.woken = false
+				u.mu.Unlock()
+				continue
+			}
+			u.running = false
+			u.mu.Unlock()
+			return
+		}
+		u.updateFunc()
+		if next := u.Interval(); next != curInterval && next > 0 {
+			curInterval = next
+			ticker.Reset(curInterval)
+		}
+		select {
+		case <-ticker.C:
+		case <-u.wakeCh:
+			if next := u.Interval(); next != curInterval && next > 0 {
+				curInterval = next
+				ticker.Reset(curInterval)
+			}
+			if u.shouldTerminate() {
+				u.mu.Lock()
+				u.running = false
+				u.mu.Unlock()
+				return
+			}
+		}
+	}
 }
 
 func (u *Updater) Interval() time.Duration {
-	return time.Duration(atomic.LoadInt64(&u.interval))
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return u.interval
 }
 
 func (u *Updater) SetInterval(d time.Duration) {
-	atomic.StoreInt64(&u.interval, int64(d))
+	if d <= 0 {
+		d = time.Millisecond
+	}
+	u.mu.Lock()
+	changed := u.interval != d
+	u.interval = d
+	if changed {
+		u.signalWake()
+	}
+	u.mu.Unlock()
 }
 
 type ConnMetadata struct {
@@ -186,8 +252,11 @@ type Connection struct {
 	dataOutput *signal.Notifier
 	Config     *Config
 
-	state            State
+	stateMu          sync.Mutex
+	curState         State
+	state            atomic.Int32
 	stateBeginTime   uint32
+	flushMu          sync.Mutex
 	lastIncomingTime uint32
 	lastPingTime     uint32
 
@@ -349,6 +418,10 @@ func (c *Connection) Read(b []byte) (int, error) {
 			return nBytes, nil
 		}
 
+		if c.State() == StatePeerTerminating {
+			return 0, io.EOF
+		}
+
 		if err := c.waitForDataInput(); err != nil {
 			return 0, err
 		}
@@ -451,12 +524,36 @@ func (c *Connection) writeMultiBufferInternal(reader io.Reader) error {
 	}
 }
 
-func (c *Connection) SetState(state State) {
-	current := c.Elapsed()
-	atomic.StoreInt32((*int32)(&c.state), int32(state))
-	atomic.StoreUint32(&c.stateBeginTime, current)
-	errors.LogDebug(context.Background(), "#", c.meta.Conversation, " entering state ", state, " at ", current)
+func (c *Connection) stateSnapshot() (State, uint32) {
+	c.stateMu.Lock()
+	defer c.stateMu.Unlock()
+	return c.curState, c.stateBeginTime
+}
 
+func (c *Connection) transition(fn func(cur State, begin uint32) (State, bool)) (prev, next State, changed bool) {
+	c.stateMu.Lock()
+	prev = c.curState
+	if prev == StateTerminated {
+		c.stateMu.Unlock()
+		return prev, prev, false
+	}
+	candidate, ok := fn(prev, c.stateBeginTime)
+	if !ok || candidate == prev {
+		c.stateMu.Unlock()
+		return prev, prev, false
+	}
+	current := c.Elapsed()
+	c.curState = candidate
+	c.state.Store(int32(candidate))
+	c.stateBeginTime = current
+	c.stateMu.Unlock()
+
+	errors.LogDebug(context.Background(), "#", c.meta.Conversation, " entering state ", candidate, " at ", current)
+	c.onStateEntered(candidate, true)
+	return prev, candidate, true
+}
+
+func (c *Connection) onStateEntered(state State, spawnTerminate bool) {
 	switch state {
 	case StateReadyToClose:
 		c.receivingWorker.CloseRead()
@@ -475,8 +572,16 @@ func (c *Connection) SetState(state State) {
 		c.pingUpdater.SetInterval(time.Second)
 		c.dataUpdater.WakeUp()
 		c.pingUpdater.WakeUp()
-		go c.Terminate()
+		if spawnTerminate {
+			go c.Terminate()
+		}
 	}
+}
+
+func (c *Connection) SetState(state State) {
+	c.transition(func(cur State, _ uint32) (State, bool) {
+		return state, cur != StateTerminated && cur != state
+	})
 }
 
 // Close closes the connection.
@@ -488,15 +593,20 @@ func (c *Connection) Close() error {
 	c.dataInput.Signal()
 	c.dataOutput.Signal()
 
-	switch c.State() {
-	case StateReadyToClose, StateTerminating, StateTerminated:
+	_, _, changed := c.transition(func(cur State, _ uint32) (State, bool) {
+		switch cur {
+		case StateActive:
+			return StateReadyToClose, true
+		case StatePeerClosed:
+			return StateTerminating, true
+		case StatePeerTerminating:
+			return StateTerminated, true
+		default:
+			return cur, false
+		}
+	})
+	if !changed {
 		return ErrClosedConnection
-	case StateActive:
-		c.SetState(StateReadyToClose)
-	case StatePeerClosed:
-		c.SetState(StateTerminating)
-	case StatePeerTerminating:
-		c.SetState(StateTerminated)
 	}
 
 	errors.LogInfo(context.Background(), "#", c.meta.Conversation, " closing connection to ", c.meta.RemoteAddr)
@@ -557,7 +667,17 @@ func (c *Connection) Terminate() {
 	if c == nil {
 		return
 	}
-	atomic.StoreInt32((*int32)(&c.state), int32(StateTerminated))
+	c.stateMu.Lock()
+	entered := c.curState != StateTerminated
+	if entered {
+		c.curState = StateTerminated
+		c.state.Store(int32(StateTerminated))
+		c.stateBeginTime = c.Elapsed()
+	}
+	c.stateMu.Unlock()
+	if entered {
+		c.onStateEntered(StateTerminated, false)
+	}
 	c.terminateOnce.Do(func() {
 		errors.LogInfo(context.Background(), "#", c.meta.Conversation, " terminating connection to ", c.RemoteAddr())
 
@@ -582,12 +702,16 @@ func (c *Connection) HandleOption(opt SegmentOption) {
 }
 
 func (c *Connection) OnPeerClosed() {
-	switch c.State() {
-	case StateReadyToClose:
-		c.SetState(StateTerminating)
-	case StateActive:
-		c.SetState(StatePeerClosed)
-	}
+	c.transition(func(cur State, _ uint32) (State, bool) {
+		switch cur {
+		case StateReadyToClose:
+			return StateTerminating, true
+		case StateActive:
+			return StatePeerClosed, true
+		default:
+			return cur, false
+		}
+	})
 }
 
 // Input when you received a low level packet (eg. UDP packet), call it
@@ -619,14 +743,18 @@ func (c *Connection) Input(segments []Segment) {
 		case *CmdOnlySegment:
 			c.HandleOption(seg.Option)
 			if seg.Command() == CommandTerminate {
-				switch c.State() {
-				case StateActive, StatePeerClosed:
-					c.SetState(StatePeerTerminating)
-				case StateReadyToClose:
-					c.SetState(StateTerminating)
-				case StateTerminating:
-					c.SetState(StateTerminated)
-				}
+				c.transition(func(cur State, _ uint32) (State, bool) {
+					switch cur {
+					case StateActive, StatePeerClosed:
+						return StatePeerTerminating, true
+					case StateReadyToClose:
+						return StateTerminating, true
+					case StateTerminating:
+						return StateTerminated, true
+					default:
+						return cur, false
+					}
+				})
 			}
 			if seg.Option == SegmentOptionClose || seg.Command() == CommandTerminate {
 				c.dataInput.Signal()
@@ -642,33 +770,47 @@ func (c *Connection) Input(segments []Segment) {
 }
 
 func (c *Connection) flush() {
-	current := c.Elapsed()
+	c.flushMu.Lock()
+	defer c.flushMu.Unlock()
 
-	if c.State() == StateTerminated {
+	current := c.Elapsed()
+	state, begin := c.stateSnapshot()
+	if state == StateTerminated {
 		return
 	}
-	if c.State() == StateActive && current-atomic.LoadUint32(&c.lastIncomingTime) >= 30000 {
+	if state == StateActive && current-atomic.LoadUint32(&c.lastIncomingTime) >= 30000 {
 		c.Close()
+		state, begin = c.stateSnapshot()
 	}
-	if c.State() == StateReadyToClose && c.sendingWorker.IsEmpty() {
-		c.SetState(StateTerminating)
+	if state == StateReadyToClose && c.sendingWorker.IsEmpty() {
+		c.transition(func(cur State, _ uint32) (State, bool) {
+			return StateTerminating, cur == StateReadyToClose
+		})
+		state, begin = c.stateSnapshot()
 	}
 
-	if c.State() == StateTerminating {
+	if state == StateTerminating {
 		errors.LogDebug(context.Background(), "#", c.meta.Conversation, " sending terminating cmd.")
 		c.Ping(current, CommandTerminate)
 
-		if current-atomic.LoadUint32(&c.stateBeginTime) > 8000 {
-			c.SetState(StateTerminated)
+		if current-begin > 8000 {
+			c.transition(func(cur State, _ uint32) (State, bool) {
+				return StateTerminated, cur == StateTerminating
+			})
 		}
 		return
 	}
-	if c.State() == StatePeerTerminating && current-atomic.LoadUint32(&c.stateBeginTime) > 4000 {
-		c.SetState(StateTerminating)
+	if state == StatePeerTerminating && current-begin > 4000 {
+		c.transition(func(cur State, _ uint32) (State, bool) {
+			return StateTerminating, cur == StatePeerTerminating
+		})
+		state, begin = c.stateSnapshot()
 	}
 
-	if c.State() == StateReadyToClose && current-atomic.LoadUint32(&c.stateBeginTime) > 15000 {
-		c.SetState(StateTerminating)
+	if state == StateReadyToClose && current-begin > 15000 {
+		c.transition(func(cur State, _ uint32) (State, bool) {
+			return StateTerminating, cur == StateReadyToClose
+		})
 	}
 
 	// flush acknowledges
@@ -681,7 +823,7 @@ func (c *Connection) flush() {
 }
 
 func (c *Connection) State() State {
-	return State(atomic.LoadInt32((*int32)(&c.state)))
+	return State(c.state.Load())
 }
 
 func (c *Connection) Ping(current uint32, cmd Command) {
