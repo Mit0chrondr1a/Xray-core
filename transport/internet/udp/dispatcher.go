@@ -29,7 +29,10 @@ type connEntry struct {
 }
 
 func (c *connEntry) Close() error {
-	c.timer.SetTimeout(0)
+	c.terminate()
+	if c.timer != nil {
+		c.timer.SetTimeout(0)
+	}
 	return nil
 }
 
@@ -179,7 +182,8 @@ type dispatcherConn struct {
 	dispatcher *Dispatcher
 	cache      chan *udp.Packet
 	done       *done.Instance
-	closed     atomic.Bool
+	mu         sync.Mutex
+	closed     bool
 	ctx        context.Context
 }
 
@@ -193,21 +197,48 @@ func DialDispatcher(ctx context.Context, dispatcher routing.Dispatcher) (net.Pac
 	d := &Dispatcher{
 		dispatcher: dispatcher,
 		callback:   c.callback,
-		callClose:  c.Close,
+		callClose:  c.closeFromRemote,
 	}
 	c.dispatcher = d
 	return c, nil
 }
 
+func (c *dispatcherConn) drainCacheLocked() {
+	for {
+		select {
+		case packet := <-c.cache:
+			packet.Payload.Release()
+		default:
+			return
+		}
+	}
+}
+
+func (c *dispatcherConn) closeFromRemote() error {
+	c.mu.Lock()
+	c.closed = true
+	err := c.done.Close()
+	d := c.dispatcher
+	c.mu.Unlock()
+	if d != nil {
+		d.RemoveRay()
+	}
+	return err
+}
+
 func (c *dispatcherConn) callback(ctx context.Context, packet *udp.Packet) {
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		packet.Payload.Release()
+		return
+	}
 	select {
-	case <-c.done.Wait():
-		packet.Payload.Release()
-		return
 	case c.cache <- packet:
+		c.mu.Unlock()
 	default:
+		c.mu.Unlock()
 		packet.Payload.Release()
-		return
 	}
 }
 
@@ -248,9 +279,14 @@ func (c *dispatcherConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 }
 
 func (c *dispatcherConn) Close() error {
+	c.mu.Lock()
+	c.closed = true
 	err := c.done.Close()
-	if c.closed.CompareAndSwap(false, true) && c.dispatcher != nil {
-		c.dispatcher.RemoveRay()
+	c.drainCacheLocked()
+	d := c.dispatcher
+	c.mu.Unlock()
+	if d != nil {
+		d.RemoveRay()
 	}
 	return err
 }
