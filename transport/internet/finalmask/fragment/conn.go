@@ -2,6 +2,7 @@ package fragment
 
 import (
 	"net"
+	"sync/atomic"
 	"time"
 
 	"github.com/xtls/xray-core/common/crypto"
@@ -10,7 +11,7 @@ import (
 type fragmentConn struct {
 	net.Conn
 	config *Config
-	count  uint64
+	count  atomic.Uint64
 
 	server bool
 }
@@ -40,7 +41,10 @@ func (c *fragmentConn) Splice() bool {
 	if c.server {
 		return false
 	}
-	return true
+	if c.config.PacketsTo <= 0 {
+		return false
+	}
+	return c.count.Load() >= uint64(c.config.PacketsTo)
 }
 
 // lengthForSegment returns the length range (min, max) for the given segment index (0-based).
@@ -67,10 +71,11 @@ func (c *fragmentConn) mergeTlsHelloSegments() bool {
 }
 
 func (c *fragmentConn) Write(p []byte) (n int, err error) {
-	c.count++
+	count := c.count.Load() + 1
+	defer c.count.Store(count)
 
 	if c.config.PacketsFrom == 0 && c.config.PacketsTo == 1 {
-		if c.count != 1 || len(p) <= 5 || p[0] != 22 {
+		if count != 1 || len(p) <= 5 || p[0] != 22 {
 			return c.Conn.Write(p)
 		}
 		recordLen := 5 + ((int(p[3]) << 8) | int(p[4]))
@@ -129,7 +134,7 @@ func (c *fragmentConn) Write(p []byte) (n int, err error) {
 		}
 	}
 
-	if c.config.PacketsFrom != 0 && (c.count < uint64(c.config.PacketsFrom) || c.count > uint64(c.config.PacketsTo)) {
+	if c.config.PacketsFrom != 0 && (count < uint64(c.config.PacketsFrom) || count > uint64(c.config.PacketsTo)) {
 		return c.Conn.Write(p)
 	}
 	maxSplit := crypto.RandBetween(c.config.MaxSplitMin, c.config.MaxSplitMax)
