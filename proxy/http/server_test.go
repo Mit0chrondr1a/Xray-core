@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	gotls "crypto/tls"
+	"errors"
 	"io"
 	gonet "net"
 	"net/http"
@@ -245,3 +246,95 @@ func TestHTTP2TunnelSurvivesPastHandshakeTimeoutAndHTTP1EnforcesIt(t *testing.T)
 		t.Fatalf("HTTP/1.1 handshake took %v, expected <= 250ms timeout", elapsed)
 	}
 }
+
+func TestReadResponseAndHandle100ContinueMultipleAndWriteError(t *testing.T) {
+	payload := "HTTP/1.1 103 Early Hints\r\nLink: </a.css>; rel=preload\r\n\r\n" +
+		"HTTP/1.1 100 Continue\r\n\r\n" +
+		"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+	r := bufio.NewReader(bytes.NewReader([]byte(payload)))
+	req, _ := http.NewRequest("GET", "http://example.com/", nil)
+	var forwarded bytes.Buffer
+	resp, err := readResponseAndHandle100Continue(r, req, &forwarded)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if resp.StatusCode != 200 {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+	if !strings.Contains(forwarded.String(), "103 Early Hints") || !strings.Contains(forwarded.String(), "100 Continue") {
+		t.Fatalf("expected both 1xx responses forwarded, got %q", forwarded.String())
+	}
+
+	// Write error during 1xx forwarding must be returned.
+	r2 := bufio.NewReader(bytes.NewReader([]byte(payload)))
+	wantErr := errors.New("write failed")
+	if _, err := readResponseAndHandle100Continue(r2, req, errWriter{err: wantErr}); !errors.Is(err, wantErr) {
+		t.Fatalf("expected write error %v, got %v", wantErr, err)
+	}
+}
+
+type errWriter struct{ err error }
+
+func (w errWriter) Write([]byte) (int, error) { return 0, w.err }
+
+type errorLinkDispatcher struct{}
+
+func (errorLinkDispatcher) Type() interface{} { return nil }
+func (errorLinkDispatcher) Start() error      { return nil }
+func (errorLinkDispatcher) Close() error      { return nil }
+func (errorLinkDispatcher) Dispatch(context.Context, net.Destination) (*transport.Link, error) {
+	return &transport.Link{
+		Reader: buf.NewReader(bytes.NewReader(nil)), // Immediate EOF -> upstream read error -> 503
+		Writer: buf.Discard,
+	}, nil
+}
+func (errorLinkDispatcher) DispatchLink(context.Context, net.Destination, *transport.Link) error {
+	return nil
+}
+
+type fixedRespDispatcher struct{ resp string }
+
+func (fixedRespDispatcher) Type() interface{} { return nil }
+func (fixedRespDispatcher) Start() error      { return nil }
+func (fixedRespDispatcher) Close() error      { return nil }
+func (d fixedRespDispatcher) Dispatch(context.Context, net.Destination) (*transport.Link, error) {
+	return &transport.Link{
+		Reader: buf.NewReader(strings.NewReader(d.resp)),
+		Writer: buf.Discard,
+	}, nil
+}
+func (fixedRespDispatcher) DispatchLink(context.Context, net.Destination, *transport.Link) error {
+	return nil
+}
+
+func TestHandlePlainHTTP503AndKeepAliveHeaders(t *testing.T) {
+	pm, err := policy.New(context.Background(), &policy.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pm.Close()
+	s := &Server{config: &ServerConfig{}, policyManager: pm}
+	dest := net.TCPDestination(net.DomainAddress("example.com"), 80)
+
+	// 503 branch must return nil (not errWaitAnother).
+	req, _ := http.NewRequest("GET", "http://example.com/", nil)
+	var out503 bytes.Buffer
+	if err := s.handlePlainHTTP(context.Background(), req, &out503, dest, errorLinkDispatcher{}, true); err != nil {
+		t.Fatalf("503 handlePlainHTTP returned %v, want nil", err)
+	}
+	if !strings.Contains(out503.String(), "503 Service Unavailable") {
+		t.Fatalf("expected 503 response, got %q", out503.String())
+	}
+
+	// keepAlive=false must emit Connection: close / Proxy-Connection: close even when ContentLength >= 0.
+	req2, _ := http.NewRequest("GET", "http://example.com/", nil)
+	var outClose bytes.Buffer
+	disp := fixedRespDispatcher{resp: "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"}
+	if err := s.handlePlainHTTP(context.Background(), req2, &outClose, dest, disp, false); err != nil {
+		t.Fatalf("close handlePlainHTTP returned %v, want nil", err)
+	}
+	if !strings.Contains(outClose.String(), "Connection: close") || !strings.Contains(outClose.String(), "Proxy-Connection: close") {
+		t.Fatalf("expected close headers, got %q", outClose.String())
+	}
+}
+

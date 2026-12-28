@@ -158,7 +158,7 @@ Start:
 
 	keepAlive := (strings.TrimSpace(strings.ToLower(request.Header.Get("Proxy-Connection"))) == "keep-alive")
 
-	err = s.handlePlainHTTP(ctx, request, conn, dest, dispatcher)
+	err = s.handlePlainHTTP(ctx, request, conn, dest, dispatcher, keepAlive)
 	if err == errWaitAnother {
 		if keepAlive {
 			goto Start
@@ -201,7 +201,7 @@ func (s *Server) handleConnect(ctx context.Context, _ *http.Request, buffer *buf
 
 var errWaitAnother = errors.New("keep alive")
 
-func (s *Server) handlePlainHTTP(ctx context.Context, request *http.Request, writer io.Writer, dest net.Destination, dispatcher routing.Dispatcher) error {
+func (s *Server) handlePlainHTTP(ctx context.Context, request *http.Request, writer io.Writer, dest net.Destination, dispatcher routing.Dispatcher, keepAlive bool) error {
 	if !s.config.AllowTransparent && request.URL.Host == "" {
 		// RFC 2068 (HTTP/1.1) requires URL to be absolute URL in HTTP proxy.
 		response := &http.Response{
@@ -268,12 +268,14 @@ func (s *Server) handlePlainHTTP(ctx context.Context, request *http.Request, wri
 		response, err := readResponseAndHandle100Continue(responseReader, request, writer)
 		if err == nil {
 			http_proto.RemoveHopByHopHeaders(response.Header)
-			if response.ContentLength >= 0 {
+			if keepAlive && response.ContentLength >= 0 {
 				response.Header.Set("Proxy-Connection", "keep-alive")
 				response.Header.Set("Connection", "keep-alive")
 				response.Header.Set("Keep-Alive", "timeout=60")
 				response.Close = false
 			} else {
+				response.Header.Set("Proxy-Connection", "close")
+				response.Header.Set("Connection", "close")
 				response.Close = true
 				result = nil
 			}
@@ -293,6 +295,7 @@ func (s *Server) handlePlainHTTP(ctx context.Context, request *http.Request, wri
 			}
 			response.Header.Set("Connection", "close")
 			response.Header.Set("Proxy-Connection", "close")
+			result = nil
 		}
 		if err := response.Write(writer); err != nil {
 			return errors.New("failed to write response").Base(err)
@@ -312,31 +315,41 @@ func (s *Server) handlePlainHTTP(ctx context.Context, request *http.Request, wri
 // Sometimes, server might send 1xx response to client
 // it should not be processed by http proxy handler, just forward it to client
 func readResponseAndHandle100Continue(r *bufio.Reader, req *http.Request, writer io.Writer) (*http.Response, error) {
+	const maxInterimResponses = 8
 	// Wait for the HTTP/1.x status prefix before inspecting the buffered response.
-	r.Peek(12)
-	peekBytes, err := r.Peek(min(56, r.Buffered()))
-	if err == nil || err == bufio.ErrBufferFull {
+	for i := 0; ; i++ {
+		r.Peek(12)
+		peekBytes, err := r.Peek(min(56, r.Buffered()))
+		if err != nil && err != bufio.ErrBufferFull {
+			break
+		}
 		str := string(peekBytes)
 		ResponseLine := strings.Split(str, "\r\n")[0]
 		_, status, _ := strings.Cut(ResponseLine, " ")
-		// only handle 1xx response
-		if strings.HasPrefix(status, "1") {
-			ResponseHeader1xx := []byte{}
-			// read until \r\n\r\n (end of http response header)
-			for {
-				data, err := r.ReadSlice('\n')
-				if err != nil {
-					return nil, errors.New("failed to read http 1xx response").Base(err)
-				}
-				ResponseHeader1xx = append(ResponseHeader1xx, data...)
-				if len(ResponseHeader1xx) >= 4 && bytes.Equal(ResponseHeader1xx[len(ResponseHeader1xx)-4:], []byte{'\r', '\n', '\r', '\n'}) {
-					break
-				}
-				if len(ResponseHeader1xx) > 1024 {
-					return nil, errors.New("too big http 1xx response")
-				}
+		// Only forward interim 1xx responses (excluding 101 Switching Protocols).
+		if !strings.HasPrefix(status, "1") || strings.HasPrefix(status, "101") {
+			break
+		}
+		if i >= maxInterimResponses {
+			return nil, errors.New("too many http 1xx responses")
+		}
+		ResponseHeader1xx := []byte{}
+		// read until \r\n\r\n (end of http response header)
+		for {
+			data, err := r.ReadSlice('\n')
+			if err != nil {
+				return nil, errors.New("failed to read http 1xx response").Base(err)
 			}
-			writer.Write(ResponseHeader1xx)
+			ResponseHeader1xx = append(ResponseHeader1xx, data...)
+			if len(ResponseHeader1xx) >= 4 && bytes.Equal(ResponseHeader1xx[len(ResponseHeader1xx)-4:], []byte{'\r', '\n', '\r', '\n'}) {
+				break
+			}
+			if len(ResponseHeader1xx) > 1024 {
+				return nil, errors.New("too big http 1xx response")
+			}
+		}
+		if _, err := writer.Write(ResponseHeader1xx); err != nil {
+			return nil, errors.New("failed to write http 1xx response").Base(err)
 		}
 	}
 	return http.ReadResponse(r, req)
