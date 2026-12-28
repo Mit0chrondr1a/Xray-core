@@ -62,15 +62,18 @@ func NewCacheController(name string, disableCache bool, serveStale bool, serveEx
 
 // Close implements common.Closable.
 func (c *CacheController) Close() error {
-	c.closed.Store(true)
 	var errs []error
+	c.Lock()
+	c.closed.Store(true)
 	if c.cacheCleanup != nil {
 		if err := c.cacheCleanup.Close(); err != nil {
 			errs = append(errs, err)
 		}
 	}
-	if c.pub != nil {
-		if err := c.pub.Close(); err != nil {
+	pub := c.pub
+	c.Unlock()
+	if pub != nil {
+		if err := pub.Close(); err != nil {
 			errs = append(errs, err)
 		}
 	}
@@ -97,13 +100,13 @@ func (c *CacheController) collectExpiredKeys() ([]string, error) {
 	c.RLock()
 	defer c.RUnlock()
 
-	if len(c.ips) == 0 {
-		return nil, errors.New("nothing to do. stopping...")
-	}
-
 	// skip collection if a migration is in progress
 	if c.dirtyips != nil {
 		return nil, nil
+	}
+
+	if len(c.ips) == 0 {
+		return nil, errors.New("nothing to do. stopping...")
 	}
 
 	now := time.Now()
@@ -303,6 +306,7 @@ func (c *CacheController) updateRecord(req *dnsRequest, rep *IPRecord) {
 			newRec.AAAA = oldRec.AAAA
 			pubRecord = oldRec.AAAA
 		} else if dirtyRec != nil && dirtyRec.AAAA != nil {
+			newRec.AAAA = dirtyRec.AAAA
 			pubRecord = dirtyRec.AAAA
 		}
 		pubSuffix = "6"
@@ -312,12 +316,16 @@ func (c *CacheController) updateRecord(req *dnsRequest, rep *IPRecord) {
 			newRec.A = oldRec.A
 			pubRecord = oldRec.A
 		} else if dirtyRec != nil && dirtyRec.A != nil {
+			newRec.A = dirtyRec.A
 			pubRecord = dirtyRec.A
 		}
 		pubSuffix = "4"
 	}
 
 	c.ips[req.domain] = newRec
+	if (!c.serveStale || c.serveExpiredTTL != 0) && !c.closed.Load() {
+		common.Must(c.cacheCleanup.Start())
+	}
 	c.Unlock()
 
 	if pubRecord != nil {
@@ -328,10 +336,6 @@ func (c *CacheController) updateRecord(req *dnsRequest, rep *IPRecord) {
 	}
 
 	errors.LogInfo(context.Background(), c.name, " got answer: ", req.domain, " ", req.reqType, " -> ", rep.IP, ", rtt: ", rtt, ", lock: ", lockWait)
-
-	if (!c.serveStale || c.serveExpiredTTL != 0) && !c.closed.Load() {
-		common.Must(c.cacheCleanup.Start())
-	}
 }
 
 func (c *CacheController) findRecords(domain string) *record {
