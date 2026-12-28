@@ -19,7 +19,9 @@ type Manager struct {
 	defaultHandler   outbound.Handler
 	taggedHandler    map[string]outbound.Handler
 	untaggedHandlers []outbound.Handler
+	starting         map[string]struct{}
 	running          bool
+	closed           bool
 	tagsCache        *sync.Map
 }
 
@@ -27,6 +29,7 @@ type Manager struct {
 func New(ctx context.Context, config *proxyman.OutboundConfig) (*Manager, error) {
 	m := &Manager{
 		taggedHandler: make(map[string]outbound.Handler),
+		starting:      make(map[string]struct{}),
 		tagsCache:     &sync.Map{},
 	}
 	return m, nil
@@ -42,20 +45,37 @@ func (m *Manager) Start() error {
 	m.access.Lock()
 	defer m.access.Unlock()
 
-	m.running = true
+	if m.closed {
+		return errors.New("outbound manager is closed")
+	}
+	if m.running {
+		return nil
+	}
+
+	started := make([]outbound.Handler, 0, len(m.taggedHandler)+len(m.untaggedHandlers))
+	rollback := func() {
+		for i := len(started) - 1; i >= 0; i-- {
+			_ = started[i].Close()
+		}
+	}
 
 	for _, h := range m.taggedHandler {
 		if err := h.Start(); err != nil {
+			rollback()
 			return err
 		}
+		started = append(started, h)
 	}
 
 	for _, h := range m.untaggedHandlers {
 		if err := h.Start(); err != nil {
+			rollback()
 			return err
 		}
+		started = append(started, h)
 	}
 
+	m.running = true
 	return nil
 }
 
@@ -64,6 +84,7 @@ func (m *Manager) Close() error {
 	m.access.Lock()
 	defer m.access.Unlock()
 
+	m.closed = true
 	m.running = false
 
 	var errs []error
@@ -102,6 +123,10 @@ func (m *Manager) GetHandler(tag string) outbound.Handler {
 // AddHandler implements outbound.Manager.
 func (m *Manager) AddHandler(ctx context.Context, handler outbound.Handler) error {
 	m.access.Lock()
+	if m.closed {
+		m.access.Unlock()
+		return errors.New("outbound manager is closed")
+	}
 
 	tag := handler.Tag()
 	if len(tag) > 0 {
@@ -109,43 +134,65 @@ func (m *Manager) AddHandler(ctx context.Context, handler outbound.Handler) erro
 			m.access.Unlock()
 			return errors.New("existing tag found: " + tag)
 		}
+		if _, starting := m.starting[tag]; starting {
+			m.access.Unlock()
+			return errors.New("existing tag found: " + tag)
+		}
+	}
+
+	if !m.running {
+		if len(tag) > 0 {
+			m.taggedHandler[tag] = handler
+		} else {
+			m.untaggedHandlers = append(m.untaggedHandlers, handler)
+		}
+		if m.defaultHandler == nil {
+			m.defaultHandler = handler
+		}
+		m.tagsCache.Clear()
+		m.access.Unlock()
+		return nil
+	}
+
+	if len(tag) > 0 {
+		if m.starting == nil {
+			m.starting = make(map[string]struct{})
+		}
+		m.starting[tag] = struct{}{}
+	}
+	m.access.Unlock()
+
+	startErr := handler.Start()
+
+	m.access.Lock()
+	if len(tag) > 0 {
+		delete(m.starting, tag)
+	}
+	if startErr != nil {
+		m.access.Unlock()
+		_ = common.Close(handler)
+		return startErr
+	}
+	if m.closed || !m.running {
+		m.access.Unlock()
+		_ = common.Close(handler)
+		return errors.New("outbound manager is closed")
+	}
+	if len(tag) > 0 {
+		if _, found := m.taggedHandler[tag]; found {
+			m.access.Unlock()
+			_ = common.Close(handler)
+			return errors.New("existing tag found: " + tag)
+		}
 		m.taggedHandler[tag] = handler
 	} else {
 		m.untaggedHandlers = append(m.untaggedHandlers, handler)
 	}
-
 	if m.defaultHandler == nil {
 		m.defaultHandler = handler
 	}
 	m.tagsCache.Clear()
-	running := m.running
 	m.access.Unlock()
-
-	if running {
-		if err := handler.Start(); err != nil {
-			m.access.Lock()
-			if len(tag) > 0 {
-				if m.taggedHandler[tag] == handler {
-					delete(m.taggedHandler, tag)
-				}
-			} else {
-				for i, h := range m.untaggedHandlers {
-					if h == handler {
-						m.untaggedHandlers = append(m.untaggedHandlers[:i], m.untaggedHandlers[i+1:]...)
-						break
-					}
-				}
-			}
-			if m.defaultHandler == handler {
-				m.defaultHandler = nil
-			}
-			m.tagsCache.Clear()
-			m.access.Unlock()
-			_ = common.Close(handler)
-			return err
-		}
-	}
-
 	return nil
 }
 

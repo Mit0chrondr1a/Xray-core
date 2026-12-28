@@ -19,6 +19,7 @@ type Manager struct {
 	untaggedHandlers []inbound.Handler
 	taggedHandlers   map[string]inbound.Handler
 	running          bool
+	closed           bool
 	connSemaphore    chan struct{}
 }
 
@@ -47,6 +48,10 @@ func (*Manager) Type() interface{} {
 func (m *Manager) AddHandler(ctx context.Context, handler inbound.Handler) error {
 	m.access.Lock()
 	defer m.access.Unlock()
+
+	if m.closed {
+		return errors.New("inbound manager is closed")
+	}
 
 	tag := handler.Tag()
 	if len(tag) > 0 {
@@ -133,19 +138,36 @@ func (m *Manager) Start() error {
 	m.access.Lock()
 	defer m.access.Unlock()
 
-	m.running = true
+	if m.closed {
+		return errors.New("inbound manager is closed")
+	}
+	if m.running {
+		return nil
+	}
+
+	started := make([]inbound.Handler, 0, len(m.taggedHandlers)+len(m.untaggedHandlers))
+	rollback := func() {
+		for i := len(started) - 1; i >= 0; i-- {
+			_ = started[i].Close()
+		}
+	}
 
 	for _, handler := range m.taggedHandlers {
 		if err := handler.Start(); err != nil {
+			rollback()
 			return err
 		}
+		started = append(started, handler)
 	}
 
 	for _, handler := range m.untaggedHandlers {
 		if err := handler.Start(); err != nil {
+			rollback()
 			return err
 		}
+		started = append(started, handler)
 	}
+	m.running = true
 	return nil
 }
 
@@ -154,6 +176,7 @@ func (m *Manager) Close() error {
 	m.access.Lock()
 	defer m.access.Unlock()
 
+	m.closed = true
 	m.running = false
 
 	var errs []interface{}

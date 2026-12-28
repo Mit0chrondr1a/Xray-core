@@ -2,6 +2,7 @@ package outbound_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"sync/atomic"
@@ -18,6 +19,7 @@ import (
 	core "github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/features/outbound"
 	"github.com/xtls/xray-core/proxy/freedom"
+	"github.com/xtls/xray-core/transport"
 	"github.com/xtls/xray-core/transport/internet/stat"
 )
 
@@ -173,5 +175,95 @@ func TestTagsCache(t *testing.T) {
 
 	if counter.Load() == 0 {
 		t.Fatal("expected at least one handler add attempt")
+	}
+}
+
+type lifecycleStubHandler struct {
+	tag      string
+	startFn  func() error
+	starts   atomic.Int32
+	closes   atomic.Int32
+	startErr error
+}
+
+func (h *lifecycleStubHandler) Tag() string                                 { return h.tag }
+func (h *lifecycleStubHandler) Dispatch(context.Context, *transport.Link)   {}
+func (h *lifecycleStubHandler) SenderSettings() *serial.TypedMessage        { return nil }
+func (h *lifecycleStubHandler) ProxySettings() *serial.TypedMessage         { return nil }
+func (h *lifecycleStubHandler) Start() error {
+	h.starts.Add(1)
+	if h.startFn != nil {
+		return h.startFn()
+	}
+	return h.startErr
+}
+func (h *lifecycleStubHandler) Close() error {
+	h.closes.Add(1)
+	return nil
+}
+
+func TestManagerAddHandlerStartsBeforePublishAndRejectsCloseRace(t *testing.T) {
+	m, err := New(context.Background(), &proxyman.OutboundConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Start(); err != nil {
+		t.Fatal(err)
+	}
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	h1 := &lifecycleStubHandler{
+		tag: "dyn",
+		startFn: func() error {
+			close(entered)
+			<-release
+			return nil
+		},
+	}
+
+	addErr := make(chan error, 1)
+	go func() {
+		addErr <- m.AddHandler(context.Background(), h1)
+	}()
+
+	<-entered
+	if got := m.GetHandler("dyn"); got != nil {
+		t.Fatal("handler exposed via GetHandler before Start returned")
+	}
+	if err := m.AddHandler(context.Background(), &lifecycleStubHandler{tag: "dyn"}); err == nil {
+		t.Fatal("expected duplicate tag rejection while first handler is starting")
+	}
+
+	// Close manager while handler is still starting.
+	_ = m.Close()
+	close(release)
+
+	if err := <-addErr; err == nil {
+		t.Fatal("expected AddHandler error after manager Close")
+	}
+	if h1.closes.Load() != 1 {
+		t.Fatalf("h1.Close calls = %d, want 1", h1.closes.Load())
+	}
+}
+
+func TestManagerStartRollbackLeavesNotRunning(t *testing.T) {
+	m, err := New(context.Background(), &proxyman.OutboundConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h1 := &lifecycleStubHandler{tag: "a"}
+	h2 := &lifecycleStubHandler{tag: "b", startErr: errors.New("boom")}
+	if err := m.AddHandler(context.Background(), h1); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.AddHandler(context.Background(), h2); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Start(); err == nil {
+		t.Fatal("expected Start failure")
+	}
+	if h1.starts.Load() == 1 && h1.closes.Load() != 1 {
+		t.Fatalf("started handler h1 was not rolled back: closes=%d", h1.closes.Load())
 	}
 }
