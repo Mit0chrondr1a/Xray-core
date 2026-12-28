@@ -540,8 +540,8 @@ func (c *UConn) VerifyPeerCertificate(rawCerts [][]byte, verifiedChains [][]*x50
 				if len(certs[0].Extensions) > 0 {
 					h.Write(c.HandshakeState.Hello.Raw)
 					h.Write(c.HandshakeState.ServerHello.Raw)
-					verify, _ := mldsa.NewPublicKey(mldsa.MLDSA65(), c.Config.Mldsa65Verify)
-					if mldsa.Verify(verify, h.Sum(nil), certs[0].Extensions[0].Value, nil) == nil {
+					if verify, err := mldsa.NewPublicKey(mldsa.MLDSA65(), c.Config.Mldsa65Verify); err == nil &&
+						mldsa.Verify(verify, h.Sum(nil), certs[0].Extensions[0].Value, nil) == nil {
 						c.Verified = true
 						return nil
 					}
@@ -664,12 +664,7 @@ func UClient(c net.Conn, config *Config, ctx context.Context, dest net.Destinati
 			client := &http.Client{
 				Timeout: spiderSessionTimeout,
 				Transport: &http2.Transport{
-					DialTLSContext: func(ctx context.Context, network, addr string, cfg *gotls.Config) (net.Conn, error) {
-						if config.Show {
-							errors.LogDebug(ctx, "REALITY localAddr: ", localAddr, "\tDialTLSContext")
-						}
-						return uConn, nil
-					},
+					DialTLSContext: newSpiderDialTLSContext(uConn, uConn.ServerName, config.Show, localAddr),
 				},
 			}
 			prefix := []byte("https://" + uConn.ServerName)
@@ -681,7 +676,6 @@ func UClient(c net.Conn, config *Config, ctx context.Context, dest net.Destinati
 			if paths == nil {
 				if len(maps.maps) >= maxRealitySpiderSNIs {
 					maps.Unlock()
-					uConn.Close()
 					return
 				}
 				paths = make(map[string]struct{})
@@ -747,12 +741,17 @@ func UClient(c net.Conn, config *Config, ctx context.Context, dest net.Destinati
 				}
 			}
 			// Gate initial crawl through global thread semaphore.
+			ranFirst := false
 			select {
 			case spiderThreadSem <- struct{}{}:
+				ranFirst = true
 				get(true)
 				<-spiderThreadSem
 			default:
 				// Global thread limit reached; skip initial crawl.
+			}
+			if !ranFirst {
+				return
 			}
 			concurrency := int(crypto.RandBetween(config.SpiderY[2], config.SpiderY[3]))
 			if concurrency > maxSpiderConcurrency {
@@ -778,6 +777,32 @@ func UClient(c net.Conn, config *Config, ctx context.Context, dest net.Destinati
 		return nil, errors.New("REALITY: processed invalid connection")
 	}
 	return uConn, nil
+}
+
+func newSpiderDialTLSContext(uConn net.Conn, serverName string, show bool, localAddr string) func(context.Context, string, string, *gotls.Config) (net.Conn, error) {
+	var dialOnce sync.Once
+	expectedHost := strings.Trim(serverName, "[]")
+	return func(ctx context.Context, network, addr string, cfg *gotls.Config) (net.Conn, error) {
+		if show {
+			errors.LogDebug(ctx, "REALITY localAddr: ", localAddr, "\tDialTLSContext")
+		}
+		host, _, splitErr := net.SplitHostPort(addr)
+		if splitErr != nil {
+			host = addr
+		}
+		host = strings.Trim(host, "[]")
+		if !strings.EqualFold(host, expectedHost) {
+			return nil, errors.New("REALITY spider: refusing cross-host dial to ", addr)
+		}
+		var claimed net.Conn
+		dialOnce.Do(func() {
+			claimed = uConn
+		})
+		if claimed == nil {
+			return nil, errors.New("REALITY spider: connection already claimed")
+		}
+		return claimed, nil
+	}
 }
 
 var (
