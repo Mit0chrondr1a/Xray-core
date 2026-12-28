@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/iotest"
 	"time"
@@ -24,6 +25,7 @@ import (
 	"github.com/xtls/xray-core/transport"
 	"github.com/xtls/xray-core/transport/internet/stat"
 	"github.com/xtls/xray-core/transport/internet/tls"
+	"golang.org/x/net/http2"
 )
 
 // A malformed upstream response containing a bare '\n' before the real
@@ -335,6 +337,242 @@ func TestHandlePlainHTTP503AndKeepAliveHeaders(t *testing.T) {
 	}
 	if !strings.Contains(outClose.String(), "Connection: close") || !strings.Contains(outClose.String(), "Proxy-Connection: close") {
 		t.Fatalf("expected close headers, got %q", outClose.String())
+	}
+}
+
+type trackingConn struct {
+	gonet.Conn
+	closed    atomic.Bool
+	closeOnce sync.Once
+	closedCh  chan struct{}
+}
+
+func (c *trackingConn) Close() error {
+	c.closeOnce.Do(func() {
+		c.closed.Store(true)
+		close(c.closedCh)
+	})
+	return c.Conn.Close()
+}
+
+type trackingH2Dialer struct {
+	tlsCfg *gotls.Config
+	delay  time.Duration
+	dials  atomic.Int32
+	mu     sync.Mutex
+	conns  []*trackingConn
+}
+
+func (d *trackingH2Dialer) Dial(ctx context.Context, dest net.Destination) (stat.Connection, error) {
+	d.dials.Add(1)
+	if d.delay > 0 {
+		time.Sleep(d.delay)
+	}
+	raw, err := (&gonet.Dialer{}).DialContext(ctx, "tcp", dest.NetAddr())
+	if err != nil {
+		return nil, err
+	}
+	tc := &trackingConn{Conn: raw, closedCh: make(chan struct{})}
+	d.mu.Lock()
+	d.conns = append(d.conns, tc)
+	d.mu.Unlock()
+	return tls.Client(tc, d.tlsCfg), nil
+}
+func (d *trackingH2Dialer) DestIpAddress() net.IP                      { return nil }
+func (d *trackingH2Dialer) SetOutboundGateway(context.Context, *session.Outbound) {}
+
+func TestHTTP2ConnDeadlinesDoNotAffectSiblingStream(t *testing.T) {
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		w.(http.Flusher).Flush()
+		_, _ = io.Copy(flushWriter{w}, r.Body)
+	}))
+	srv.EnableHTTP2 = true
+	srv.StartTLS()
+	defer srv.Close()
+
+	cliTLS := &gotls.Config{InsecureSkipVerify: true, NextProtos: []string{"h2"}, ServerName: "example.com"}
+	addr := srv.Listener.Addr().(*gonet.TCPAddr)
+	dest := net.TCPDestination(net.IPAddress(addr.IP), net.Port(addr.Port))
+	client := &Client{server: &protocol.ServerSpec{Destination: dest}}
+	defer client.Close()
+	dialer := &h2TestDialer{tlsCfg: cliTLS}
+
+	c1, err := client.setUpHTTPTunnel(context.Background(), dest, "s1.example:443", nil, dialer, nil, []byte("a"), 0)
+	if err != nil {
+		t.Fatalf("c1 error = %v", err)
+	}
+	defer c1.Close()
+
+	c2, err := client.setUpHTTPTunnel(context.Background(), dest, "s2.example:443", nil, dialer, nil, []byte("b"), 0)
+	if err != nil {
+		t.Fatalf("c2 error = %v", err)
+	}
+	defer c2.Close()
+
+	past := time.Now().Add(-time.Second)
+	_ = c1.SetDeadline(past)
+	_ = c1.SetReadDeadline(past)
+	_ = c1.SetWriteDeadline(past)
+
+	if _, err := c2.Write([]byte("hello")); err != nil {
+		t.Fatalf("c2.Write failed after c1 deadlines: %v", err)
+	}
+	got := make([]byte, 6)
+	if _, err := io.ReadFull(c2, got); err != nil {
+		t.Fatalf("c2.Read failed after c1 deadlines: %v", err)
+	}
+	if string(got) != "bhello" {
+		t.Fatalf("c2 reply = %q, want bhello", string(got))
+	}
+}
+
+type flushWriter struct{ http.ResponseWriter }
+
+func (fw flushWriter) Write(p []byte) (int, error) {
+	n, err := fw.ResponseWriter.Write(p)
+	fw.ResponseWriter.(http.Flusher).Flush()
+	return n, err
+}
+
+func TestHTTP2ConcurrentColdDialsCoalesceAndCloseCleansAll(t *testing.T) {
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		w.(http.Flusher).Flush()
+		b := make([]byte, 4)
+		_, _ = io.ReadFull(r.Body, b)
+		_, _ = w.Write(b)
+		w.(http.Flusher).Flush()
+	}))
+	srv.EnableHTTP2 = true
+	srv.StartTLS()
+	defer srv.Close()
+
+	cliTLS := &gotls.Config{InsecureSkipVerify: true, NextProtos: []string{"h2"}, ServerName: "example.com"}
+	addr := srv.Listener.Addr().(*gonet.TCPAddr)
+	dest := net.TCPDestination(net.IPAddress(addr.IP), net.Port(addr.Port))
+	client := &Client{server: &protocol.ServerSpec{Destination: dest}}
+	dialer := &trackingH2Dialer{tlsCfg: cliTLS, delay: 25 * time.Millisecond}
+
+	const n = 8
+	conns := make([]gonet.Conn, n)
+	errs := make([]error, n)
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for i := range n {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			conns[idx], errs[idx] = client.setUpHTTPTunnel(context.Background(), dest, "coal.example:443", nil, dialer, nil, []byte("ping"), 0)
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	for i, err := range errs {
+		if err != nil {
+			t.Fatalf("tunnel[%d] error = %v", i, err)
+		}
+		reply := make([]byte, 4)
+		if _, err := io.ReadFull(conns[i], reply); err != nil {
+			t.Fatalf("tunnel[%d] read error = %v", i, err)
+		}
+		if string(reply) != "ping" {
+			t.Fatalf("tunnel[%d] reply = %q, want ping", i, string(reply))
+		}
+		_ = conns[i].Close()
+	}
+
+	if got := dialer.dials.Load(); got != 1 {
+		t.Fatalf("cold concurrent dials = %d, want 1", got)
+	}
+	if err := client.Close(); err != nil {
+		t.Fatalf("client.Close error = %v", err)
+	}
+	dialer.mu.Lock()
+	tracked := append([]*trackingConn(nil), dialer.conns...)
+	dialer.mu.Unlock()
+	for i, tc := range tracked {
+		select {
+		case <-tc.closedCh:
+		case <-time.After(time.Second):
+			t.Fatalf("tracked conn[%d] was not closed by client.Close()", i)
+		}
+	}
+}
+
+func TestHTTP2MaxConcurrentStreamsReplacementKeepsActiveAndClosesOnDrain(t *testing.T) {
+	release1 := make(chan struct{})
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		w.(http.Flusher).Flush()
+		if r.Host == "first.example:443" {
+			<-release1
+			_, _ = w.Write([]byte("one"))
+			w.(http.Flusher).Flush()
+			return
+		}
+		_, _ = w.Write([]byte("two"))
+		w.(http.Flusher).Flush()
+	}))
+	if err := http2.ConfigureServer(srv.Config, &http2.Server{MaxConcurrentStreams: 1}); err != nil {
+		t.Fatal(err)
+	}
+	srv.EnableHTTP2 = true
+	srv.StartTLS()
+	defer srv.Close()
+
+	cliTLS := &gotls.Config{InsecureSkipVerify: true, NextProtos: []string{"h2"}, ServerName: "example.com"}
+	addr := srv.Listener.Addr().(*gonet.TCPAddr)
+	dest := net.TCPDestination(net.IPAddress(addr.IP), net.Port(addr.Port))
+	client := &Client{server: &protocol.ServerSpec{Destination: dest}}
+	defer client.Close()
+	dialer := &trackingH2Dialer{tlsCfg: cliTLS}
+
+	c1, err := client.setUpHTTPTunnel(context.Background(), dest, "first.example:443", nil, dialer, nil, []byte("1"), 0)
+	if err != nil {
+		t.Fatalf("c1 error = %v", err)
+	}
+
+	// Wait briefly for the server SETTINGS frame (MaxConcurrentStreams=1) to reach the client.
+	time.Sleep(30 * time.Millisecond)
+
+	c2, err := client.setUpHTTPTunnel(context.Background(), dest, "second.example:443", nil, dialer, nil, []byte("2"), 0)
+	if err != nil {
+		t.Fatalf("c2 error = %v", err)
+	}
+	defer c2.Close()
+
+	r2 := make([]byte, 3)
+	if _, err := io.ReadFull(c2, r2); err != nil || string(r2) != "two" {
+		t.Fatalf("c2 read = (%q, %v), want (two, nil)", string(r2), err)
+	}
+
+	// c1 must remain open and finish cleanly even though conn #1 was retired and replaced.
+	close(release1)
+	r1 := make([]byte, 3)
+	if _, err := io.ReadFull(c1, r1); err != nil || string(r1) != "one" {
+		t.Fatalf("c1 read = (%q, %v), want (one, nil)", string(r1), err)
+	}
+
+	dialer.mu.Lock()
+	var firstConn *trackingConn
+	if len(dialer.conns) > 0 {
+		firstConn = dialer.conns[0]
+	}
+	dialer.mu.Unlock()
+	if firstConn == nil {
+		t.Fatal("expected at least one dialed connection")
+	}
+
+	_ = c1.Close()
+	if dialer.dials.Load() >= 2 {
+		select {
+		case <-firstConn.closedCh:
+		case <-time.After(time.Second):
+			t.Fatal("retired conn #1 was not closed after its last active stream drained")
+		}
 	}
 }
 

@@ -38,43 +38,68 @@ type Client struct {
 	header        []*Header
 
 	cachedH2Mutex sync.Mutex
-	cachedH2Conns map[net.Destination]h2Conn
+	cachedH2Conns map[net.Destination]*h2PoolConn
+	h2Conns       map[*h2PoolConn]struct{}
+	dialingH2     map[net.Destination]*h2DialFlight
+	nonH2Dests    map[net.Destination]struct{}
 	closed        bool
 }
 
-type h2Conn struct {
+type h2PoolConn struct {
 	rawConn net.Conn
 	h2Conn  *http2.ClientConn
+	dest    net.Destination
+	active  int
+	retired bool
+	closed  bool
+}
+
+type h2DialFlight struct {
+	done           chan struct{}
+	err            error
+	callerCanceled bool
 }
 
 func (c *Client) Close() error {
 	c.cachedH2Mutex.Lock()
 	c.closed = true
-	conns := c.cachedH2Conns
+	conns := c.h2Conns
+	c.h2Conns = nil
 	c.cachedH2Conns = nil
+	c.dialingH2 = nil
+	for pc := range conns {
+		pc.retired = true
+		pc.closed = true
+	}
 	c.cachedH2Mutex.Unlock()
-	for _, h2 := range conns {
-		_ = h2.rawConn.Close()
+	for pc := range conns {
+		_ = pc.h2Conn.Close()
+		_ = pc.rawConn.Close()
 	}
 	return nil
 }
 
-func (c *Client) evictH2Conn(dest net.Destination, target *http2.ClientConn) {
+func (c *Client) releaseH2Conn(pc *h2PoolConn, failed bool) {
+	var toClose *h2PoolConn
 	c.cachedH2Mutex.Lock()
-	if cur, ok := c.cachedH2Conns[dest]; ok && cur.h2Conn == target {
-		delete(c.cachedH2Conns, dest)
+	if pc.active > 0 {
+		pc.active--
+	}
+	if failed && !pc.h2Conn.CanTakeNewRequest() {
+		if c.cachedH2Conns[pc.dest] == pc {
+			delete(c.cachedH2Conns, pc.dest)
+		}
+		pc.retired = true
+	}
+	if pc.retired && pc.active == 0 && !pc.closed {
+		pc.closed = true
+		delete(c.h2Conns, pc)
+		toClose = pc
 	}
 	c.cachedH2Mutex.Unlock()
-}
-
-func (c *Client) cleanupFailedH2(dest net.Destination, rawConn net.Conn, h2clientConn *http2.ClientConn, isShared bool) {
-	if !isShared {
-		_ = rawConn.Close()
-		return
-	}
-	if !h2clientConn.CanTakeNewRequest() {
-		c.evictH2Conn(dest, h2clientConn)
-		_ = rawConn.Close()
+	if toClose != nil {
+		_ = toClose.h2Conn.Close()
+		_ = toClose.rawConn.Close()
 	}
 }
 
@@ -303,7 +328,7 @@ func (c *Client) setUpHTTPTunnel(ctx context.Context, dest net.Destination, targ
 		return rawConn, nil
 	}
 
-	connectHTTP2 := func(rawConn net.Conn, h2clientConn *http2.ClientConn, isShared bool) (net.Conn, error) {
+	connectHTTP2 := func(pc *h2PoolConn) (net.Conn, error) {
 		streamCtx, streamCancel := context.WithCancel(ctx)
 		pr, pw := io.Pipe()
 		h2Req := req.WithContext(streamCtx)
@@ -323,7 +348,7 @@ func (c *Client) setUpHTTPTunnel(ctx context.Context, dest net.Destination, targ
 			_, pErr = pw.Write(firstPayload)
 		}()
 
-		resp, err := h2clientConn.RoundTrip(h2Req)
+		resp, err := pc.h2Conn.RoundTrip(h2Req)
 		if err != nil {
 			if hsTimer != nil {
 				hsTimer.Stop()
@@ -332,7 +357,7 @@ func (c *Client) setUpHTTPTunnel(ctx context.Context, dest net.Destination, targ
 			_ = pw.Close()
 			streamCancel()
 			wg.Wait()
-			c.cleanupFailedH2(dest, rawConn, h2clientConn, isShared)
+			c.releaseH2Conn(pc, true)
 			return nil, err
 		}
 
@@ -345,7 +370,7 @@ func (c *Client) setUpHTTPTunnel(ctx context.Context, dest net.Destination, targ
 			_ = resp.Body.Close()
 			streamCancel()
 			wg.Wait()
-			c.cleanupFailedH2(dest, rawConn, h2clientConn, isShared)
+			c.releaseH2Conn(pc, true)
 			return nil, errors.New("Proxy responded with non 200 code: " + resp.Status)
 		}
 
@@ -357,39 +382,89 @@ func (c *Client) setUpHTTPTunnel(ctx context.Context, dest net.Destination, targ
 			_ = pw.Close()
 			_ = resp.Body.Close()
 			streamCancel()
-			c.cleanupFailedH2(dest, rawConn, h2clientConn, isShared)
+			c.releaseH2Conn(pc, true)
 			return nil, pErr
 		}
 		if hsTimer != nil && !hsTimer.Stop() {
 			_ = pw.Close()
 			_ = resp.Body.Close()
 			streamCancel()
-			c.cleanupFailedH2(dest, rawConn, h2clientConn, isShared)
+			c.releaseH2Conn(pc, true)
 			return nil, context.DeadlineExceeded
 		}
 
-		return newHTTP2Conn(rawConn, pw, resp.Body, streamCancel), nil
+		return newHTTP2Conn(pc.rawConn, pw, resp.Body, streamCancel, func() { c.releaseH2Conn(pc, false) }), nil
 	}
 
-	c.cachedH2Mutex.Lock()
-	if c.closed {
-		c.cachedH2Mutex.Unlock()
-		return nil, io.ErrClosedPipe
-	}
-	cachedConn, cachedConnFound := c.cachedH2Conns[dest]
-	c.cachedH2Mutex.Unlock()
-
-	if cachedConnFound {
-		rc, cc := cachedConn.rawConn, cachedConn.h2Conn
-		if cc.CanTakeNewRequest() {
-			proxyConn, err := connectHTTP2(rc, cc, true)
-			if err != nil {
-				return nil, err
-			}
-
-			return proxyConn, nil
+	var flight *h2DialFlight
+	for {
+		c.cachedH2Mutex.Lock()
+		if c.closed {
+			c.cachedH2Mutex.Unlock()
+			return nil, io.ErrClosedPipe
 		}
+		if pc := c.cachedH2Conns[dest]; pc != nil {
+			if pc.h2Conn.ReserveNewRequest() {
+				pc.active++
+				c.cachedH2Mutex.Unlock()
+				return connectHTTP2(pc)
+			}
+			delete(c.cachedH2Conns, dest)
+			pc.retired = true
+			var toClose *h2PoolConn
+			if pc.active == 0 && !pc.closed {
+				pc.closed = true
+				delete(c.h2Conns, pc)
+				toClose = pc
+			}
+			c.cachedH2Mutex.Unlock()
+			if toClose != nil {
+				_ = toClose.h2Conn.Close()
+				_ = toClose.rawConn.Close()
+			}
+			continue
+		}
+		if _, isNonH2 := c.nonH2Dests[dest]; !isNonH2 {
+			if f := c.dialingH2[dest]; f != nil {
+				c.cachedH2Mutex.Unlock()
+				select {
+				case <-f.done:
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+				if f.err != nil && !f.callerCanceled {
+					return nil, f.err
+				}
+				continue
+			}
+			if c.dialingH2 == nil {
+				c.dialingH2 = make(map[net.Destination]*h2DialFlight)
+			}
+			flight = &h2DialFlight{done: make(chan struct{})}
+			c.dialingH2[dest] = flight
+		}
+		c.cachedH2Mutex.Unlock()
+		break
 	}
+
+	finishFlight := func(err error, callerCanceled bool) {
+		if flight == nil {
+			return
+		}
+		f := flight
+		flight = nil
+		c.cachedH2Mutex.Lock()
+		f.err = err
+		f.callerCanceled = callerCanceled
+		if c.dialingH2[dest] == f {
+			delete(c.dialingH2, dest)
+		}
+		close(f.done)
+		c.cachedH2Mutex.Unlock()
+	}
+	defer func() {
+		finishFlight(nil, ctx.Err() != nil)
+	}()
 
 	dialCtx := ctx
 	if handshakeTimeout > 0 {
@@ -400,6 +475,7 @@ func (c *Client) setUpHTTPTunnel(ctx context.Context, dest net.Destination, targ
 
 	rawConn, err := dialer.Dial(dialCtx, dest)
 	if err != nil {
+		finishFlight(err, ctx.Err() != nil)
 		return nil, err
 	}
 
@@ -409,12 +485,14 @@ func (c *Client) setUpHTTPTunnel(ctx context.Context, dest net.Destination, targ
 	if tlsConn, ok := iConn.(*tls.Conn); ok {
 		if err := tlsConn.HandshakeContext(dialCtx); err != nil {
 			rawConn.Close()
+			finishFlight(err, ctx.Err() != nil)
 			return nil, err
 		}
 		nextProto = tlsConn.ConnectionState().NegotiatedProtocol
 	} else if tlsConn, ok := iConn.(*tls.UConn); ok {
 		if err := tlsConn.HandshakeContext(dialCtx); err != nil {
 			rawConn.Close()
+			finishFlight(err, ctx.Err() != nil)
 			return nil, err
 		}
 		nextProto = tlsConn.ConnectionState().NegotiatedProtocol
@@ -422,55 +500,104 @@ func (c *Client) setUpHTTPTunnel(ctx context.Context, dest net.Destination, targ
 
 	switch nextProto {
 	case "", "http/1.1":
+		c.cachedH2Mutex.Lock()
+		if c.nonH2Dests == nil {
+			c.nonH2Dests = make(map[net.Destination]struct{})
+		}
+		c.nonH2Dests[dest] = struct{}{}
+		c.cachedH2Mutex.Unlock()
+		finishFlight(nil, false)
 		return connectHTTP1(rawConn)
 	case "h2":
 		t := http2.Transport{}
 		h2clientConn, err := t.NewClientConn(rawConn)
 		if err != nil {
 			rawConn.Close()
+			finishFlight(err, ctx.Err() != nil)
+			return nil, err
+		}
+		if !h2clientConn.ReserveNewRequest() {
+			_ = h2clientConn.Close()
+			_ = rawConn.Close()
+			err := errors.New("new HTTP/2 client connection cannot accept requests")
+			finishFlight(err, false)
 			return nil, err
 		}
 
-		proxyConn, err := connectHTTP2(rawConn, h2clientConn, false)
-		if err != nil {
-			return nil, err
-		}
-
+		var oldToClose *h2PoolConn
 		c.cachedH2Mutex.Lock()
 		if c.closed {
 			c.cachedH2Mutex.Unlock()
-			_ = proxyConn.Close()
 			_ = h2clientConn.Close()
 			_ = rawConn.Close()
+			finishFlight(io.ErrClosedPipe, false)
 			return nil, io.ErrClosedPipe
 		}
 		if c.cachedH2Conns == nil {
-			c.cachedH2Conns = make(map[net.Destination]h2Conn)
+			c.cachedH2Conns = make(map[net.Destination]*h2PoolConn)
 		}
-
-		c.cachedH2Conns[dest] = h2Conn{
+		if c.h2Conns == nil {
+			c.h2Conns = make(map[*h2PoolConn]struct{})
+		}
+		pc := &h2PoolConn{
 			rawConn: rawConn,
 			h2Conn:  h2clientConn,
+			dest:    dest,
+			active:  1,
+		}
+		if old := c.cachedH2Conns[dest]; old != nil {
+			old.retired = true
+			if old.active == 0 && !old.closed {
+				old.closed = true
+				delete(c.h2Conns, old)
+				oldToClose = old
+			}
+		}
+		c.cachedH2Conns[dest] = pc
+		c.h2Conns[pc] = struct{}{}
+		if f := flight; f != nil {
+			flight = nil
+			if c.dialingH2[dest] == f {
+				delete(c.dialingH2, dest)
+			}
+			close(f.done)
 		}
 		c.cachedH2Mutex.Unlock()
 
-		return proxyConn, nil
+		if oldToClose != nil {
+			_ = oldToClose.h2Conn.Close()
+			_ = oldToClose.rawConn.Close()
+		}
+
+		return connectHTTP2(pc)
 	default:
 		_ = rawConn.Close()
-		return nil, errors.New("negotiated unsupported application layer protocol: " + nextProto)
+		err := errors.New("negotiated unsupported application layer protocol: " + nextProto)
+		finishFlight(err, false)
+		return nil, err
 	}
 }
 
-func newHTTP2Conn(c net.Conn, pipedReqBody *io.PipeWriter, respBody io.ReadCloser, cancel context.CancelFunc) net.Conn {
-	return &http2Conn{Conn: c, in: pipedReqBody, out: respBody, cancel: cancel}
+func newHTTP2Conn(c net.Conn, pipedReqBody *io.PipeWriter, respBody io.ReadCloser, cancel context.CancelFunc, onClose func()) net.Conn {
+	return &http2Conn{
+		localAddr:  c.LocalAddr(),
+		remoteAddr: c.RemoteAddr(),
+		in:         pipedReqBody,
+		out:        respBody,
+		cancel:     cancel,
+		onClose:    onClose,
+	}
 }
 
 type http2Conn struct {
-	net.Conn
+	localAddr  net.Addr
+	remoteAddr net.Addr
 	in         *io.PipeWriter
 	out        io.ReadCloser
 	cancel     context.CancelFunc
-	cancelOnce sync.Once
+	onClose    func()
+	closeOnce  sync.Once
+	closeErr   error
 }
 
 func (h *http2Conn) Read(p []byte) (n int, err error) {
@@ -482,14 +609,24 @@ func (h *http2Conn) Write(p []byte) (n int, err error) {
 }
 
 func (h *http2Conn) Close() error {
-	h.cancelOnce.Do(func() {
+	h.closeOnce.Do(func() {
 		if h.cancel != nil {
 			h.cancel()
 		}
+		_ = h.in.Close()
+		h.closeErr = h.out.Close()
+		if h.onClose != nil {
+			h.onClose()
+		}
 	})
-	h.in.Close()
-	return h.out.Close()
+	return h.closeErr
 }
+
+func (h *http2Conn) LocalAddr() net.Addr                { return h.localAddr }
+func (h *http2Conn) RemoteAddr() net.Addr               { return h.remoteAddr }
+func (h *http2Conn) SetDeadline(t time.Time) error      { return nil }
+func (h *http2Conn) SetReadDeadline(t time.Time) error  { return nil }
+func (h *http2Conn) SetWriteDeadline(t time.Time) error { return nil }
 
 // earlyDataConn returns the bytes read ahead together with the CONNECT response before reading from Conn.
 type earlyDataConn struct {
