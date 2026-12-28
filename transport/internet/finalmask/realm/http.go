@@ -13,11 +13,15 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 
 	"github.com/xtls/xray-core/transport/internet/tls"
 )
 
-const maxErrorBodySize = 64 * 1024
+const (
+	maxErrorBodySize      = 64 * 1024
+	defaultRequestTimeout = 15 * time.Second
+)
 
 const (
 	PunchNonceSize   = 16
@@ -170,6 +174,11 @@ type addressRequest struct {
 }
 
 func (c *Client) doJSON(ctx context.Context, method, realmID, subPath, token string, in any, expectedStatus int, out any) error {
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, defaultRequestTimeout)
+		defer cancel()
+	}
 	var body io.Reader
 	if in != nil {
 		bs, err := json.Marshal(in)
