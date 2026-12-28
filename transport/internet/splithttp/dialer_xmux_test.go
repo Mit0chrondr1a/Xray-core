@@ -47,6 +47,7 @@ func TestDialPacketUpValidationErrorReleasesXmuxUsage(t *testing.T) {
 	xmuxClient := &XmuxClient{XmuxConn: dialerXmuxConnStub{}}
 
 	getHTTPClientFn = func(context.Context, xnet.Destination, *internet.MemoryStreamConfig) (DialerClient, *XmuxClient) {
+		xmuxClient.AddRunning()
 		return stubClient, xmuxClient
 	}
 
@@ -120,6 +121,7 @@ func TestDialPacketUpSurvivesDialContextCancel(t *testing.T) {
 	stub := &dialerPacketCaptureStub{postCh: make(chan struct{}, 4)}
 	xmuxClient := &XmuxClient{XmuxConn: dialerXmuxConnStub{}}
 	getHTTPClientFn = func(context.Context, xnet.Destination, *internet.MemoryStreamConfig) (DialerClient, *XmuxClient) {
+		xmuxClient.AddRunning()
 		return stub, xmuxClient
 	}
 
@@ -189,6 +191,7 @@ func TestDialPacketUpPumpFailureInterruptsBlockedWriter(t *testing.T) {
 	}
 	xmuxClient := &XmuxClient{XmuxConn: dialerXmuxConnStub{}}
 	getHTTPClientFn = func(context.Context, xnet.Destination, *internet.MemoryStreamConfig) (DialerClient, *XmuxClient) {
+		xmuxClient.AddRunning()
 		return stub, xmuxClient
 	}
 

@@ -23,6 +23,7 @@ type XmuxClient struct {
 	LeftRequests atomic.Int32
 	UnreusableAt time.Time
 	NotUsed      atomic.Bool
+	closed       atomic.Bool
 }
 
 func (c *XmuxClient) AddRunning() {
@@ -37,7 +38,9 @@ func (c *XmuxClient) DoneRunning() {
 // close the XmuxConn if it is not used and has no running requests
 func (c *XmuxClient) maybeClose() {
 	if c.NotUsed.Load() && c.Running.Load() <= 0 {
-		common.Close(c.XmuxConn)
+		if c.closed.CompareAndSwap(false, true) {
+			common.Close(c.XmuxConn)
+		}
 	}
 }
 
@@ -87,6 +90,14 @@ func (m *XmuxManager) newXmuxClient() *XmuxClient {
 	}
 	m.xmuxClients = append(m.xmuxClients, xmuxClient)
 	return xmuxClient
+}
+
+// AcquireXmuxClient selects or creates an XmuxClient and increments Running before returning.
+// Caller must hold the lock protecting XmuxManager.
+func (m *XmuxManager) AcquireXmuxClient(ctx context.Context) *XmuxClient {
+	c := m.getXmuxClient(ctx, true)
+	c.AddRunning()
+	return c
 }
 
 func (m *XmuxManager) GetXmuxClient(ctx context.Context) *XmuxClient { // when locking

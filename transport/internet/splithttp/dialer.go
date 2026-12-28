@@ -102,7 +102,7 @@ func getHTTPClient(ctx context.Context, dest net.Destination, streamSettings *in
 		globalDialerMap[key] = entry
 	}
 
-	xmuxClient := entry.xmux.GetXmuxClient(ctx)
+	xmuxClient := entry.xmux.AcquireXmuxClient(ctx)
 	return xmuxClient.XmuxConn.(DialerClient), xmuxClient
 }
 
@@ -390,6 +390,7 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
 	requestURL2 := requestURL
 	httpClient2 := httpClient
 	xmuxClient2 := xmuxClient
+	hasDownloadLease := false
 	if transportConfiguration.DownloadSettings != nil {
 		globalDialerAccess.Lock()
 		if streamSettings.DownloadSettings == nil {
@@ -432,15 +433,10 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
 		requestURL2.Path = config2.GetNormalizedPath()
 		requestURL2.RawQuery = config2.GetNormalizedQuery()
 		httpClient2, xmuxClient2 = getClient(ctx, dest2, memory2)
+		hasDownloadLease = true
 		errors.LogInfo(ctx, fmt.Sprintf("XHTTP is downloading from %s, mode %s, HTTP version %s, host %s", dest2, "stream-down", httpVersion2, requestURL2.Host))
 	}
 
-	if xmuxClient != nil {
-		xmuxClient.AddRunning()
-	}
-	if xmuxClient2 != nil && xmuxClient2 != xmuxClient {
-		xmuxClient2.AddRunning()
-	}
 	xmuxUsageReleased := false
 	releaseXmuxUsage := func() {
 		if xmuxUsageReleased {
@@ -450,7 +446,7 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
 		if xmuxClient != nil {
 			xmuxClient.DoneRunning()
 		}
-		if xmuxClient2 != nil && xmuxClient2 != xmuxClient {
+		if hasDownloadLease && xmuxClient2 != nil {
 			xmuxClient2.DoneRunning()
 		}
 	}
@@ -532,14 +528,25 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
 	uploadPipeReader, uploadPipeWriter := newUploadPipe(maxUploadSize)
 	conn.writer = uploadPipeWriter
 
+	var pumpXmux *XmuxClient
+	if xmuxClient != nil {
+		xmuxClient.AddRunning()
+		pumpXmux = xmuxClient
+	}
+
 	go func() {
-		defer uploadPipeReader.Interrupt()
+		defer func() {
+			if pumpXmux != nil {
+				pumpXmux.DoneRunning()
+			}
+			uploadPipeReader.Interrupt()
+		}()
 		var seq int64
 		var lastWrite time.Time
 		inFlight := make(chan struct{}, xhttpMaxInFlightPacketPosts)
 
 		dynamicHTTPClient := httpClient
-		dynamicXmuxClient := xmuxClient
+		dynamicXmuxClient := pumpXmux
 		var uploadFailed atomic.Bool
 		for !uploadFailed.Load() {
 			// by offloading the uploads into a buffered pipe, multiple conn.Write
@@ -584,7 +591,13 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
 
 				if dynamicXmuxClient != nil && (dynamicXmuxClient.LeftRequests.Add(-1) <= 0 ||
 					(dynamicXmuxClient.UnreusableAt != time.Time{} && lastWrite.After(dynamicXmuxClient.UnreusableAt))) {
-					dynamicHTTPClient, dynamicXmuxClient = getClient(chunkCtx, dest, streamSettings)
+					nextHTTPClient, nextXmuxClient := getClient(chunkCtx, dest, streamSettings)
+					if pumpXmux != nil {
+						pumpXmux.DoneRunning()
+					}
+					dynamicHTTPClient = nextHTTPClient
+					dynamicXmuxClient = nextXmuxClient
+					pumpXmux = nextXmuxClient
 				}
 
 				client := dynamicHTTPClient

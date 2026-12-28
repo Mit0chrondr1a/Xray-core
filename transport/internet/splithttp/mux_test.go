@@ -2,6 +2,8 @@ package splithttp_test
 
 import (
 	"context"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	. "github.com/xtls/xray-core/transport/internet/splithttp"
@@ -107,6 +109,80 @@ func TestGetExistingXmuxClient(t *testing.T) {
 	for i := 0; i < 4; i++ {
 		if xmuxManager.GetExistingXmuxClient(context.Background()) != xmuxClient {
 			t.Error("did not reuse the existing client")
+		}
+	}
+}
+
+type closeTrackingXmuxConn struct {
+	closed     atomic.Bool
+	closeCalls atomic.Int32
+}
+
+func (c *closeTrackingXmuxConn) IsClosed() bool {
+	return c.closed.Load()
+}
+
+func (c *closeTrackingXmuxConn) Close() error {
+	c.closed.Store(true)
+	c.closeCalls.Add(1)
+	return nil
+}
+
+func TestAcquireXmuxClientPreventsEvictionBeforeUse(t *testing.T) {
+	xmuxConfig := &XmuxConfig{
+		CMaxReuseTimes: &RangeConfig{From: 1, To: 1},
+	}
+	var conns []*closeTrackingXmuxConn
+	xmuxManager := NewXmuxManager(xmuxConfig, func() XmuxConn {
+		c := &closeTrackingXmuxConn{}
+		conns = append(conns, c)
+		return c
+	})
+
+	c1 := xmuxManager.AcquireXmuxClient(context.Background())
+	c2 := xmuxManager.AcquireXmuxClient(context.Background())
+	if c1 == c2 {
+		t.Fatal("expected distinct clients for CMaxReuseTimes == 1")
+	}
+	conn1 := c1.XmuxConn.(*closeTrackingXmuxConn)
+	if conn1.closeCalls.Load() != 0 {
+		t.Fatalf("first conn closed while still leased: closeCalls=%d", conn1.closeCalls.Load())
+	}
+
+	c1.DoneRunning()
+	if conn1.closeCalls.Load() != 1 {
+		t.Fatalf("first conn closeCalls = %d, want 1", conn1.closeCalls.Load())
+	}
+	c2.DoneRunning()
+	xmuxManager.CloseAll()
+	if conn1.closeCalls.Load() != 1 {
+		t.Fatalf("first conn closeCalls after CloseAll = %d, want 1", conn1.closeCalls.Load())
+	}
+	if c2.XmuxConn.(*closeTrackingXmuxConn).closeCalls.Load() != 1 {
+		t.Fatalf("second conn closeCalls = %d, want 1", c2.XmuxConn.(*closeTrackingXmuxConn).closeCalls.Load())
+	}
+}
+
+func TestXmuxClientConcurrentDoneRunningAndCloseAllSingleClose(t *testing.T) {
+	for range 50 {
+		conn := &closeTrackingXmuxConn{}
+		mgr := NewXmuxManager(&XmuxConfig{}, func() XmuxConn { return conn })
+		c := mgr.AcquireXmuxClient(context.Background())
+
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			c.DoneRunning()
+		}()
+		go func() {
+			defer wg.Done()
+			mgr.CloseAll()
+		}()
+		wg.Wait()
+
+		if got := conn.closeCalls.Load(); got != 1 {
+			t.Fatalf("closeCalls = %d, want 1", got)
 		}
 	}
 }
