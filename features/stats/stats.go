@@ -52,8 +52,16 @@ type Channel interface {
 	Unsubscribe(chan interface{}) error
 }
 
+type atomicRunnableChannel interface {
+	SubscribeAndStart() (chan interface{}, error)
+	UnsubscribeAndCloseIfEmpty(chan interface{}) error
+}
+
 // SubscribeRunnableChannel subscribes the channel and starts it if there is first subscriber coming.
 func SubscribeRunnableChannel(c Channel) (chan interface{}, error) {
+	if ac, ok := c.(atomicRunnableChannel); ok {
+		return ac.SubscribeAndStart()
+	}
 	if len(c.Subscribers()) == 0 {
 		if err := c.Start(); err != nil {
 			return nil, err
@@ -64,6 +72,9 @@ func SubscribeRunnableChannel(c Channel) (chan interface{}, error) {
 
 // UnsubscribeClosableChannel unsubscribes the channel and close it if there is no more subscriber.
 func UnsubscribeClosableChannel(c Channel, sub chan interface{}) error {
+	if ac, ok := c.(atomicRunnableChannel); ok {
+		return ac.UnsubscribeAndCloseIfEmpty(sub)
+	}
 	if err := c.Unsubscribe(sub); err != nil {
 		return err
 	}

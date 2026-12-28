@@ -8,6 +8,7 @@ import (
 
 	. "github.com/xtls/xray-core/app/stats"
 	"github.com/xtls/xray-core/common"
+	"github.com/xtls/xray-core/features/stats"
 )
 
 // TestChannelPublishSemaphoreLimit verifies that the non-blocking publish
@@ -270,4 +271,47 @@ func TestChannelConcurrentPublishStartCloseRace(t *testing.T) {
 	}
 	wg.Wait()
 	_ = c.Close()
+}
+
+func TestChannelSubscribeAfterCloseRejected(t *testing.T) {
+	c := NewChannel(&ChannelConfig{BufferSize: 1, Blocking: false})
+	common.Must(c.Start())
+	common.Must(c.Close())
+	if _, err := c.Subscribe(); err == nil {
+		t.Fatal("expected Subscribe after Close to return an error")
+	}
+}
+
+func TestChannelAtomicSubscribeStartAndUnsubscribeClose(t *testing.T) {
+	c := NewChannel(&ChannelConfig{BufferSize: 4, Blocking: false})
+	var wg sync.WaitGroup
+	for g := range 6 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := range 20 {
+				sub, err := stats.SubscribeRunnableChannel(c)
+				if err != nil {
+					t.Errorf("SubscribeRunnableChannel err = %v", err)
+					return
+				}
+				c.Publish(context.Background(), id*100+i)
+				if err := stats.UnsubscribeClosableChannel(c, sub); err != nil {
+					t.Errorf("UnsubscribeClosableChannel err = %v", err)
+					return
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+
+	// After all subscribers leave, channel must stop.
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		if !c.Running() {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatal("expected Channel to stop after last subscriber unsubscribed")
 }

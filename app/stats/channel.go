@@ -4,7 +4,6 @@ import (
 	"context"
 	"sync"
 
-	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/errors"
 )
 
@@ -49,6 +48,9 @@ func (c *Channel) Subscribers() []chan interface{} {
 func (c *Channel) Subscribe() (chan interface{}, error) {
 	c.access.Lock()
 	defer c.access.Unlock()
+	if c.closed != nil && !c.runningLocked() {
+		return nil, errors.New("channel is closed")
+	}
 	if c.subsLimit > 0 && len(c.subscribers) >= c.subsLimit {
 		return nil, errors.New("Number of subscribers has reached limit")
 	}
@@ -57,10 +59,31 @@ func (c *Channel) Subscribe() (chan interface{}, error) {
 	return subscriber, nil
 }
 
-// Unsubscribe implements stats.Channel.
-func (c *Channel) Unsubscribe(subscriber chan interface{}) error {
+// SubscribeAndStart atomically starts the channel if stopped and subscribes a new listener.
+func (c *Channel) SubscribeAndStart() (chan interface{}, error) {
 	c.access.Lock()
 	defer c.access.Unlock()
+	for !c.runningLocked() && c.done != nil {
+		prevDone := c.done
+		c.access.Unlock()
+		<-prevDone
+		c.access.Lock()
+		if c.done == prevDone {
+			c.done = nil
+		}
+	}
+	if c.subsLimit > 0 && len(c.subscribers) >= c.subsLimit {
+		return nil, errors.New("Number of subscribers has reached limit")
+	}
+	if !c.runningLocked() {
+		c.startLocked()
+	}
+	subscriber := make(chan interface{}, c.bufferSize)
+	c.subscribers = append(c.subscribers, subscriber)
+	return subscriber, nil
+}
+
+func (c *Channel) unsubscribeLocked(subscriber chan interface{}) {
 	for i, s := range c.subscribers {
 		if s == subscriber {
 			// Copy to new memory block to prevent modifying original data
@@ -68,8 +91,26 @@ func (c *Channel) Unsubscribe(subscriber chan interface{}) error {
 			copy(subscribers[:i], c.subscribers[:i])
 			copy(subscribers[i:], c.subscribers[i+1:])
 			c.subscribers = subscribers
-			return nil
+			return
 		}
+	}
+}
+
+// Unsubscribe implements stats.Channel.
+func (c *Channel) Unsubscribe(subscriber chan interface{}) error {
+	c.access.Lock()
+	defer c.access.Unlock()
+	c.unsubscribeLocked(subscriber)
+	return nil
+}
+
+// UnsubscribeAndCloseIfEmpty atomically unsubscribes and closes the channel when the last subscriber leaves.
+func (c *Channel) UnsubscribeAndCloseIfEmpty(subscriber chan interface{}) error {
+	c.access.Lock()
+	defer c.access.Unlock()
+	c.unsubscribeLocked(subscriber)
+	if len(c.subscribers) == 0 && c.runningLocked() {
+		close(c.closed)
 	}
 	return nil
 }
@@ -79,12 +120,13 @@ func (c *Channel) Publish(ctx context.Context, msg interface{}) {
 	c.access.RLock()
 	closed := c.closed
 	c.access.RUnlock()
-	if closed != nil {
-		select { // Early exit if channel closed
-		case <-closed:
-			return
-		default:
-		}
+	if closed == nil {
+		return
+	}
+	select { // Early exit if channel closed
+	case <-closed:
+		return
+	default:
 	}
 	pub := channelMessage{context: ctx, message: msg}
 	if c.blocking {
@@ -113,27 +155,11 @@ func (c *Channel) Running() bool {
 	return c.runningLocked()
 }
 
-// Start implements common.Runnable.
-func (c *Channel) Start() error {
-	c.access.Lock()
-	for !c.runningLocked() && c.done != nil {
-		prevDone := c.done
-		c.access.Unlock()
-		<-prevDone
-		c.access.Lock()
-		if c.done == prevDone {
-			c.done = nil
-		}
-	}
-	if c.runningLocked() {
-		c.access.Unlock()
-		return nil
-	}
+func (c *Channel) startLocked() {
 	closed := make(chan struct{}) // Reset close signal
 	done := make(chan struct{})
 	c.closed = closed
 	c.done = done
-	c.access.Unlock()
 
 	go func() {
 		defer close(done)
@@ -150,14 +176,44 @@ func (c *Channel) Start() error {
 				}
 			case <-closed: // Channel closed
 				broadcastWG.Wait()
-				for _, sub := range c.Subscribers() { // Remove all subscribers
-					common.Must(c.Unsubscribe(sub))
+				for {
+					select {
+					case <-c.channel:
+					default:
+						goto drained
+					}
+				}
+			drained:
+				c.access.Lock()
+				subs := c.subscribers
+				c.subscribers = nil
+				c.access.Unlock()
+				for _, sub := range subs {
 					close(sub)
 				}
 				return
 			}
 		}
 	}()
+}
+
+// Start implements common.Runnable.
+func (c *Channel) Start() error {
+	c.access.Lock()
+	defer c.access.Unlock()
+	for !c.runningLocked() && c.done != nil {
+		prevDone := c.done
+		c.access.Unlock()
+		<-prevDone
+		c.access.Lock()
+		if c.done == prevDone {
+			c.done = nil
+		}
+	}
+	if c.runningLocked() {
+		return nil
+	}
+	c.startLocked()
 	return nil
 }
 
