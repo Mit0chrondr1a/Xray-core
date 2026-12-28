@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -17,6 +18,7 @@ import (
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/protocol/tls/cert"
 	"github.com/xtls/xray-core/transport/internet"
+	"github.com/xtls/xray-core/transport/internet/stat"
 )
 
 func TestDatagram(t *testing.T) {
@@ -204,6 +206,99 @@ func TestHTTPHandlerAuthRace(t *testing.T) {
 	wg.Wait()
 	if got := h.authState.Load(); got == nil || got.user != nil {
 		t.Fatalf("expected non-nil authState with nil user, got %+v", got)
+	}
+}
+
+func TestUDPSessionManagerFeedAddConnReentrancy(t *testing.T) {
+	var accepted *InterConn
+	m := &udpSessionManager{
+		m: make(map[uint32]*InterConn),
+		addConn: func(conn stat.Connection) {
+			accepted = conn.(*InterConn)
+			_ = conn.Close()
+		},
+		udpIdleTimeout: time.Minute,
+	}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		m.feed(7, []byte{0, 0, 0, 7, 'a'})
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("feed deadlocked when addConn synchronously closed the connection")
+	}
+
+	if accepted == nil {
+		t.Fatal("expected addConn to be invoked")
+	}
+	m.RLock()
+	_, exists := m.m[7]
+	m.RUnlock()
+	if exists {
+		t.Fatal("expected session 7 to be removed after synchronous Close")
+	}
+	if _, err := accepted.Write([]byte{0, 0, 0, 0, 'x'}); !errors.Is(err, io.ErrClosedPipe) {
+		t.Fatalf("Write after Close = %v, want io.ErrClosedPipe", err)
+	}
+}
+
+func TestUDPSessionManagerClosedRaces(t *testing.T) {
+	m := &udpSessionManager{
+		m:               make(map[uint32]*InterConn),
+		udpIdleTimeout:  time.Hour,
+		cleanupInterval: 5 * time.Millisecond,
+	}
+	c := &InterConn{
+		id:    1,
+		ch:    make(chan []byte, 4),
+		time:  time.Now(),
+		write: func([]byte) error { return nil },
+	}
+	c.close = func() {
+		m.Lock()
+		m.close(c)
+		m.Unlock()
+	}
+	m.m[1] = c
+
+	cleanDone := make(chan struct{})
+	go func() {
+		defer close(cleanDone)
+		m.clean()
+	}()
+
+	stopWrite := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		pkt := make([]byte, 8)
+		for {
+			select {
+			case <-stopWrite:
+				return
+			default:
+				_, _ = c.Write(pkt)
+			}
+		}
+	}()
+
+	time.Sleep(15 * time.Millisecond)
+	_ = c.Close()
+	m.Lock()
+	m.closed.Store(true)
+	m.Unlock()
+	close(stopWrite)
+	wg.Wait()
+
+	select {
+	case <-cleanDone:
+	case <-time.After(time.Second):
+		t.Fatal("clean() did not exit promptly after m.closed was set")
 	}
 }
 

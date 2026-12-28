@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"io"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/apernet/quic-go"
@@ -95,7 +96,7 @@ type InterConn struct {
 	ch     chan []byte
 	time   time.Time
 	mutex  sync.Mutex
-	closed bool
+	closed atomic.Bool
 
 	write func(p []byte) error
 	close func()
@@ -129,7 +130,7 @@ func (c *InterConn) Read(p []byte) (int, error) {
 }
 
 func (c *InterConn) Write(p []byte) (int, error) {
-	if c.closed {
+	if c.closed.Load() {
 		return 0, io.ErrClosedPipe
 	}
 	binary.BigEndian.PutUint32(p, c.id)
@@ -171,27 +172,33 @@ type udpSessionManager struct {
 	conn   *quic.Conn
 	m      map[uint32]*InterConn
 	next   uint32
-	closed bool
+	closed atomic.Bool
 
-	addConn        internet.ConnHandler
-	udpIdleTimeout time.Duration
-	user           *protocol.MemoryUser
+	addConn         internet.ConnHandler
+	udpIdleTimeout  time.Duration
+	cleanupInterval time.Duration
+	user            *protocol.MemoryUser
 }
 
 func (m *udpSessionManager) close(udpConn *InterConn) {
-	if !udpConn.closed {
-		udpConn.closed = true
+	if udpConn.closed.CompareAndSwap(false, true) {
 		close(udpConn.ch)
-		delete(m.m, udpConn.id)
+		if cur, ok := m.m[udpConn.id]; ok && cur == udpConn {
+			delete(m.m, udpConn.id)
+		}
 	}
 }
 
 func (m *udpSessionManager) clean() {
-	ticker := time.NewTicker(idleCleanupInterval)
+	interval := m.cleanupInterval
+	if interval <= 0 {
+		interval = idleCleanupInterval
+	}
+	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
 	for range ticker.C {
-		if m.closed {
+		if m.closed.Load() {
 			return
 		}
 
@@ -231,7 +238,7 @@ func (m *udpSessionManager) run() {
 	m.Lock()
 	defer m.Unlock()
 
-	m.closed = true
+	m.closed.Store(true)
 
 	for _, udpConn := range m.m {
 		m.close(udpConn)
@@ -242,7 +249,7 @@ func (m *udpSessionManager) udp() (*InterConn, error) {
 	m.Lock()
 	defer m.Unlock()
 
-	if m.closed {
+	if m.closed.Load() {
 		return nil, errors.New("closed")
 	}
 
@@ -267,6 +274,10 @@ func (m *udpSessionManager) udp() (*InterConn, error) {
 
 func (m *udpSessionManager) feed(id uint32, d []byte) {
 	m.RLock()
+	if m.closed.Load() {
+		m.RUnlock()
+		return
+	}
 	udpConn, ok := m.m[id]
 	if ok {
 		select {
@@ -283,19 +294,30 @@ func (m *udpSessionManager) feed(id uint32, d []byte) {
 	}
 
 	m.Lock()
-	defer m.Unlock()
+	if m.closed.Load() {
+		m.Unlock()
+		return
+	}
 
+	created := false
 	udpConn, ok = m.m[id]
 	if !ok {
+		var local, remote net.Addr
+		var writeFn func([]byte) error
+		if m.conn != nil {
+			local = m.conn.LocalAddr()
+			remote = m.conn.RemoteAddr()
+			writeFn = m.conn.SendDatagram
+		}
 		udpConn = &InterConn{
-			local:  m.conn.LocalAddr(),
-			remote: m.conn.RemoteAddr(),
+			local:  local,
+			remote: remote,
 
 			id:   id,
 			ch:   make(chan []byte, udpMessageChanSize),
 			time: time.Now(),
 		}
-		udpConn.write = m.conn.SendDatagram
+		udpConn.write = writeFn
 		udpConn.close = func() {
 			m.Lock()
 			m.close(udpConn)
@@ -303,11 +325,16 @@ func (m *udpSessionManager) feed(id uint32, d []byte) {
 		}
 		udpConn.user = m.user
 		m.m[id] = udpConn
-		m.addConn(udpConn)
+		created = true
 	}
 
 	select {
 	case udpConn.ch <- d:
 	default:
+	}
+	m.Unlock()
+
+	if created {
+		m.addConn(udpConn)
 	}
 }
