@@ -33,6 +33,7 @@ import (
 const (
 	establishTimeout = 10 * time.Second
 	retryInterval    = time.Second
+	ptbQueueSize     = 16
 )
 
 type Client struct {
@@ -45,8 +46,9 @@ type Client struct {
 
 	mu        sync.Mutex
 	xmux      *splithttp.XmuxManager
-	dialCtx   context.Context
-	dialer    internet.Dialer
+	dialFn    func(context.Context, internet.Dialer) (*tunnel, error)
+	dialing   bool
+	dialDone  chan struct{}
 	lastErr   error
 	lastErrAt time.Time
 
@@ -93,7 +95,8 @@ func NewClient(ctx context.Context, config *ClientConfig) (*Client, error) {
 		remoteDNS:     remoteDNS,
 		tunnels:       make(map[*tunnel]struct{}),
 	}
-	c.xmux = splithttp.NewXmuxManager(transportConfig.Xmux, c.newXmuxConn)
+	c.xmux = splithttp.NewXmuxManager(transportConfig.Xmux, nil)
+	c.dialFn = c.establish
 	c.ctx, c.cancel = context.WithCancel(context.Background())
 	return c, nil
 }
@@ -200,56 +203,112 @@ func (c *Client) Process(ctx context.Context, link *transport.Link, dialer inter
 }
 
 func (c *Client) getTunnel(ctx context.Context, dialer internet.Dialer) (*splithttp.XmuxClient, *tunnel, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.ctx.Err() != nil {
-		return nil, nil, errors.New("closed")
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, nil, err
-	}
-	var xmuxClient *splithttp.XmuxClient
-	if c.lastErr != nil && time.Since(c.lastErrAt) < retryInterval {
-		if xmuxClient = c.xmux.GetExistingXmuxClient(ctx); xmuxClient == nil {
-			return nil, nil, c.lastErr
+	for {
+		c.mu.Lock()
+		if c.ctx.Err() != nil {
+			c.mu.Unlock()
+			return nil, nil, errors.New("closed")
 		}
-	} else {
-		c.dialCtx, c.dialer = ctx, dialer
-		xmuxClient = c.xmux.GetXmuxClient(ctx)
-		c.dialCtx, c.dialer = nil, nil
-		if err := xmuxClient.XmuxConn.(*tunnel).err; err != nil {
-			if xmuxClient = c.xmux.GetExistingXmuxClient(ctx); xmuxClient == nil {
-				return nil, nil, err
+		if err := ctx.Err(); err != nil {
+			c.mu.Unlock()
+			return nil, nil, err
+		}
+		if c.dialing {
+			if xmuxClient := c.xmux.GetExistingXmuxClient(ctx); xmuxClient != nil {
+				xmuxClient.AddRunning()
+				t := xmuxClient.XmuxConn.(*tunnel)
+				c.mu.Unlock()
+				return xmuxClient, t, nil
+			}
+			wait := c.dialDone
+			c.mu.Unlock()
+			select {
+			case <-wait:
+				continue
+			case <-c.ctx.Done():
+				return nil, nil, errors.New("closed")
+			case <-ctx.Done():
+				return nil, nil, ctx.Err()
 			}
 		}
-	}
-	t := xmuxClient.XmuxConn.(*tunnel)
-	if c.ctx.Err() != nil {
-		return nil, nil, errors.New("closed")
-	}
-	xmuxClient.AddRunning()
-	return xmuxClient, t, nil
-}
+		if c.lastErr != nil && time.Since(c.lastErrAt) < retryInterval {
+			xmuxClient := c.xmux.GetExistingXmuxClient(ctx)
+			if xmuxClient == nil {
+				err := c.lastErr
+				c.mu.Unlock()
+				return nil, nil, err
+			}
+			xmuxClient.AddRunning()
+			t := xmuxClient.XmuxConn.(*tunnel)
+			c.mu.Unlock()
+			return xmuxClient, t, nil
+		}
+		xmuxClient, needCreate := c.xmux.SelectXmuxClient(ctx)
+		if !needCreate {
+			xmuxClient.AddRunning()
+			t := xmuxClient.XmuxConn.(*tunnel)
+			c.mu.Unlock()
+			return xmuxClient, t, nil
+		}
+		dialDone := make(chan struct{})
+		c.dialing = true
+		c.dialDone = dialDone
+		dial := c.dialFn
+		if dial == nil {
+			dial = c.establish
+		}
+		c.mu.Unlock()
 
-func (c *Client) newXmuxConn() splithttp.XmuxConn {
-	t, err := c.establish(c.dialCtx, c.dialer)
-	if err != nil {
-		c.lastErr, c.lastErrAt = err, time.Now()
-		return failedTunnel(err)
-	}
-	c.lastErr = nil
-	c.tunnelsMu.Lock()
-	if c.tunnels == nil {
+		t, err := dial(ctx, dialer)
+
+		c.mu.Lock()
+		c.dialing = false
+		close(dialDone)
+		if err != nil {
+			c.lastErr, c.lastErrAt = err, time.Now()
+			xmuxClient = c.xmux.GetExistingXmuxClient(ctx)
+			if xmuxClient == nil {
+				c.mu.Unlock()
+				return nil, nil, err
+			}
+			if c.ctx.Err() != nil {
+				c.mu.Unlock()
+				return nil, nil, errors.New("closed")
+			}
+			xmuxClient.AddRunning()
+			existing := xmuxClient.XmuxConn.(*tunnel)
+			c.mu.Unlock()
+			return xmuxClient, existing, nil
+		}
+		c.lastErr = nil
+		c.tunnelsMu.Lock()
+		closed := c.ctx.Err() != nil || c.tunnels == nil
+		if !closed {
+			c.tunnels[t] = struct{}{}
+		}
 		c.tunnelsMu.Unlock()
-		t.close()
-		return failedTunnel(errors.New("closed"))
+		if closed {
+			c.mu.Unlock()
+			t.close()
+			return nil, nil, errors.New("closed")
+		}
+		if t.IsClosed() {
+			c.removeTunnel(t)
+			xmuxClient = c.xmux.GetExistingXmuxClient(ctx)
+			if xmuxClient == nil {
+				c.mu.Unlock()
+				return nil, nil, errors.New("tunnel closed during setup")
+			}
+			xmuxClient.AddRunning()
+			existing := xmuxClient.XmuxConn.(*tunnel)
+			c.mu.Unlock()
+			return xmuxClient, existing, nil
+		}
+		xmuxClient = c.xmux.AddXmuxClient(t)
+		xmuxClient.AddRunning()
+		c.mu.Unlock()
+		return xmuxClient, t, nil
 	}
-	c.tunnels[t] = struct{}{}
-	c.tunnelsMu.Unlock()
-	if t.IsClosed() {
-		c.removeTunnel(t)
-	}
-	return t
 }
 
 func (c *Client) removeTunnel(t *tunnel) {
@@ -296,16 +355,10 @@ type tunnel struct {
 	conn      stat.Connection
 	dev       tun.Device
 	tnet      *wireguard.Net
+	ptbCh     chan []byte
 	done      chan struct{}
 	closeOnce sync.Once
 	onClose   func(*tunnel)
-	err       error
-}
-
-func failedTunnel(err error) *tunnel {
-	t := &tunnel{err: err, done: make(chan struct{})}
-	t.close()
-	return t
 }
 
 func (t *tunnel) IsClosed() bool {
@@ -342,11 +395,13 @@ func newTunnel(conn stat.Connection, local []netip.Addr, remoteDNS []netip.Addr,
 		conn:    conn,
 		dev:     dev,
 		tnet:    tnet,
+		ptbCh:   make(chan []byte, ptbQueueSize),
 		done:    make(chan struct{}),
 		onClose: onClose,
 	}
 	go t.readFromTunnel()
 	go t.writeToTunnel()
+	go t.writePTB()
 	return t, nil
 }
 
@@ -367,6 +422,7 @@ func (t *tunnel) readFromTunnel() {
 }
 
 func (t *tunnel) writeToTunnel() {
+	defer t.close()
 	bufs := [][]byte{make([]byte, masque.MinPacketSize)}
 	sizes := []int{0}
 	for {
@@ -376,8 +432,27 @@ func (t *tunnel) writeToTunnel() {
 		if _, err := t.conn.Write(bufs[0][:sizes[0]]); err != nil {
 			var ptb *masque.PacketTooBigError
 			if go_errors.As(err, &ptb) {
-				go t.dev.Write([][]byte{ptb.ICMP}, 0)
+				if t.ptbCh != nil {
+					select {
+					case t.ptbCh <- ptb.ICMP:
+					default:
+					}
+				}
+				continue
 			}
+			errors.LogInfoInner(context.Background(), err, "MASQUE: tunnel write failed")
+			return
+		}
+	}
+}
+
+func (t *tunnel) writePTB() {
+	for {
+		select {
+		case icmp := <-t.ptbCh:
+			t.dev.Write([][]byte{icmp}, 0)
+		case <-t.done:
+			return
 		}
 	}
 }

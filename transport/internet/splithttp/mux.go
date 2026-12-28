@@ -73,9 +73,10 @@ func (m *XmuxManager) CloseAll() {
 	m.xmuxClients = nil
 }
 
-func (m *XmuxManager) newXmuxClient() *XmuxClient {
+// AddXmuxClient wraps conn in an XmuxClient, initializes its reuse limits, and adds it to the pool.
+func (m *XmuxManager) AddXmuxClient(conn XmuxConn) *XmuxClient {
 	xmuxClient := &XmuxClient{
-		XmuxConn:  m.newConnFunc(),
+		XmuxConn:  conn,
 		leftUsage: -1,
 	}
 	if x := m.xmuxConfig.GetNormalizedCMaxReuseTimes().rand(); x > 0 {
@@ -90,6 +91,10 @@ func (m *XmuxManager) newXmuxClient() *XmuxClient {
 	}
 	m.xmuxClients = append(m.xmuxClients, xmuxClient)
 	return xmuxClient
+}
+
+func (m *XmuxManager) newXmuxClient() *XmuxClient {
+	return m.AddXmuxClient(m.newConnFunc())
 }
 
 // AcquireXmuxClient selects or creates an XmuxClient and increments Running before returning.
@@ -108,7 +113,41 @@ func (m *XmuxManager) GetExistingXmuxClient(ctx context.Context) *XmuxClient {
 	return m.getXmuxClient(ctx, false)
 }
 
+// SelectXmuxClient chooses a reusable XmuxClient or reports needCreate when a new connection should be added.
+func (m *XmuxManager) SelectXmuxClient(ctx context.Context) (*XmuxClient, bool) {
+	m.prune(ctx)
+	if len(m.xmuxClients) == 0 {
+		errors.LogDebug(ctx, "XMUX: creating xmuxClient because xmuxClients is empty")
+		return nil, true
+	}
+	if m.connections > 0 && len(m.xmuxClients) < int(m.connections) {
+		errors.LogDebug(ctx, "XMUX: creating xmuxClient because maxConnections was not hit, xmuxClients = ", len(m.xmuxClients))
+		return nil, true
+	}
+	c, needCreate := m.pickExisting()
+	if needCreate {
+		errors.LogDebug(ctx, "XMUX: creating xmuxClient because maxConcurrency was hit, xmuxClients = ", len(m.xmuxClients))
+	}
+	return c, needCreate
+}
+
 func (m *XmuxManager) getXmuxClient(ctx context.Context, create bool) *XmuxClient {
+	if create {
+		c, needCreate := m.SelectXmuxClient(ctx)
+		if needCreate {
+			return m.newXmuxClient()
+		}
+		return c
+	}
+	m.prune(ctx)
+	if len(m.xmuxClients) == 0 {
+		return nil
+	}
+	c, _ := m.pickExisting()
+	return c
+}
+
+func (m *XmuxManager) prune(ctx context.Context) {
 	for i := 0; i < len(m.xmuxClients); {
 		xmuxClient := m.xmuxClients[i]
 		if xmuxClient.XmuxConn.IsClosed() ||
@@ -127,20 +166,9 @@ func (m *XmuxManager) getXmuxClient(ctx context.Context, create bool) *XmuxClien
 			i++
 		}
 	}
+}
 
-	if len(m.xmuxClients) == 0 {
-		if !create {
-			return nil
-		}
-		errors.LogDebug(ctx, "XMUX: creating xmuxClient because xmuxClients is empty")
-		return m.newXmuxClient()
-	}
-
-	if create && m.connections > 0 && len(m.xmuxClients) < int(m.connections) {
-		errors.LogDebug(ctx, "XMUX: creating xmuxClient because maxConnections was not hit, xmuxClients = ", len(m.xmuxClients))
-		return m.newXmuxClient()
-	}
-
+func (m *XmuxManager) pickExisting() (*XmuxClient, bool) {
 	xmuxClients := make([]*XmuxClient, 0)
 	if m.concurrency > 0 {
 		for _, xmuxClient := range m.xmuxClients {
@@ -153,11 +181,7 @@ func (m *XmuxManager) getXmuxClient(ctx context.Context, create bool) *XmuxClien
 	}
 
 	if len(xmuxClients) == 0 {
-		if !create {
-			return nil
-		}
-		errors.LogDebug(ctx, "XMUX: creating xmuxClient because maxConcurrency was hit, xmuxClients = ", len(m.xmuxClients))
-		return m.newXmuxClient()
+		return nil, true
 	}
 
 	i, _ := rand.Int(rand.Reader, big.NewInt(int64(len(xmuxClients))))
@@ -165,5 +189,5 @@ func (m *XmuxManager) getXmuxClient(ctx context.Context, create bool) *XmuxClien
 	if xmuxClient.leftUsage > 0 {
 		xmuxClient.leftUsage -= 1
 	}
-	return xmuxClient
+	return xmuxClient, false
 }

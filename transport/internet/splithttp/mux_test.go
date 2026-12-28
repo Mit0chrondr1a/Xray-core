@@ -186,3 +186,34 @@ func TestXmuxClientConcurrentDoneRunningAndCloseAllSingleClose(t *testing.T) {
 		}
 	}
 }
+
+func TestSelectAndAddXmuxClient(t *testing.T) {
+	mgr := NewXmuxManager(&XmuxConfig{
+		MaxConnections: &RangeConfig{From: 2, To: 2},
+		MaxConcurrency: &RangeConfig{From: 1, To: 1},
+	}, nil)
+
+	c, needCreate := mgr.SelectXmuxClient(context.Background())
+	if !needCreate || c != nil {
+		t.Fatalf("empty pool: got (%v, %v), want (nil, true)", c, needCreate)
+	}
+
+	first := mgr.AddXmuxClient(&fakeRoundTripper{})
+	c, needCreate = mgr.SelectXmuxClient(context.Background())
+	if !needCreate || c != nil {
+		t.Fatalf("below maxConnections: got (%v, %v), want (nil, true)", c, needCreate)
+	}
+
+	second := mgr.AddXmuxClient(&fakeRoundTripper{})
+	c, needCreate = mgr.SelectXmuxClient(context.Background())
+	if needCreate || (c != first && c != second) {
+		t.Fatalf("at maxConnections: got (%v, %v), want existing client", c, needCreate)
+	}
+
+	first.AddRunning()
+	second.AddRunning()
+	c, needCreate = mgr.SelectXmuxClient(context.Background())
+	if !needCreate || c != nil {
+		t.Fatalf("concurrency hit: got (%v, %v), want (nil, true)", c, needCreate)
+	}
+}
