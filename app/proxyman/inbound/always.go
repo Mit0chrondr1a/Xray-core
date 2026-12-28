@@ -199,13 +199,21 @@ func (h *AlwaysOnInboundHandler) setConnSemaphore(sem chan struct{}) {
 // Start implements common.Runnable.
 func (h *AlwaysOnInboundHandler) Start() error {
 	// for inbound without worker (TUN)
+	startedProxy := false
 	if run, ok := h.proxy.(common.Runnable); ok {
 		if err := run.Start(); err != nil {
 			return errors.New("failed to start proxy").Base(err)
 		}
+		startedProxy = true
 	}
-	for _, worker := range h.workers {
+	for i, worker := range h.workers {
 		if err := worker.Start(); err != nil {
+			for j := 0; j < i; j++ {
+				_ = h.workers[j].Close()
+			}
+			if startedProxy {
+				_ = common.Close(h.proxy)
+			}
 			return err
 		}
 	}

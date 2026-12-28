@@ -89,7 +89,7 @@ func (w *tcpWorker) callback(conn stat.Connection) {
 					isLoopBack = true
 				}
 			} else {
-				if w.hub.Addr().String() == dest.NetAddr() {
+				if dest.Port == w.port && ((w.address.Family().IsIP() && dest.Address.Family().IsIP() && w.address.IP().Equal(dest.Address.IP())) || w.address == dest.Address) {
 					isLoopBack = true
 				}
 			}
