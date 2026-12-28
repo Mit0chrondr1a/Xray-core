@@ -485,3 +485,99 @@ func TestHTTP2ClientKeepAlive(t *testing.T) {
 		})
 	}
 }
+
+func TestHTTP2ClientRejectsDataBeforeResponseHeaders(t *testing.T) {
+	cc, p := newHTTP2Peer(t, http2.Setting{ID: http2.SettingEnableConnectProtocol, Val: 1})
+	errs := make(chan error, 1)
+	go func() {
+		_, err := cc.RoundTrip(connectRequest(t, context.Background(), nil))
+		errs <- err
+	}()
+	p.readFrame()
+	p.readFrame()
+	require.NoError(t, p.fr.WriteData(http2StreamID, false, []byte("early")))
+	select {
+	case <-cc.done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("connection accepted DATA before response HEADERS")
+	}
+	require.ErrorIs(t, cc.connErr(), http2.ConnectionError(http2.ErrCodeProtocol))
+	require.ErrorIs(t, <-errs, http2.ConnectionError(http2.ErrCodeProtocol))
+}
+
+func TestHTTP2ClientRejectsExtraHeadersWithoutEndStream(t *testing.T) {
+	cc, p := newHTTP2Peer(t, http2.Setting{ID: http2.SettingEnableConnectProtocol, Val: 1})
+	rsps := make(chan *http.Response, 1)
+	go func() {
+		rsp, err := cc.RoundTrip(connectRequest(t, context.Background(), nil))
+		if err == nil {
+			rsps <- rsp
+		}
+	}()
+	p.readFrame()
+	p.writeHeaders(false, ":status", "200")
+	<-rsps
+	p.writeHeaders(false, "x-extra", "bad")
+	select {
+	case <-cc.done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("connection accepted extra non-END_STREAM HEADERS")
+	}
+	require.ErrorIs(t, cc.connErr(), http2.ConnectionError(http2.ErrCodeProtocol))
+}
+
+func TestHTTP2ClientNoDataAfterReset(t *testing.T) {
+	for range 20 {
+		cc, p := newHTTP2Peer(t, http2.Setting{ID: http2.SettingEnableConnectProtocol, Val: 1})
+		ctx, cancel := context.WithCancel(context.Background())
+		pr, pw := io.Pipe()
+		rsps := make(chan *http.Response, 1)
+		go func() {
+			rsp, err := cc.RoundTrip(connectRequest(t, ctx, pr))
+			if err == nil {
+				rsps <- rsp
+			}
+		}()
+		p.readFrame()
+		p.writeHeaders(false, ":status", "200")
+		<-rsps
+
+		writerDone := make(chan struct{})
+		go func() {
+			defer close(writerDone)
+			defer pw.Close()
+			payload := bytes.Repeat([]byte("a"), 1024)
+			for {
+				if _, err := pw.Write(payload); err != nil {
+					return
+				}
+			}
+		}()
+
+		time.Sleep(time.Millisecond)
+		cancel()
+
+		sawReset := false
+		for {
+			p.conn.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+			f, err := p.fr.ReadFrame()
+			if err != nil {
+				break
+			}
+			switch f := f.(type) {
+			case *http2.RSTStreamFrame:
+				if f.StreamID == http2StreamID {
+					sawReset = true
+				}
+			case *http2.DataFrame:
+				if sawReset && f.StreamID == http2StreamID {
+					t.Fatal("received DATA frame after RST_STREAM")
+				}
+			}
+		}
+		require.True(t, sawReset, "expected RST_STREAM on cancel")
+		<-writerDone
+		cc.Close()
+		p.conn.Close()
+	}
+}
