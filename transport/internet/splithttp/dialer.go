@@ -457,7 +457,11 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
 	uploadCtx, cancelUpload := context.WithCancel(context.WithoutCancel(ctx))
 	var closed atomic.Int32
 
-	reader, writer := io.Pipe()
+	var reader *io.PipeReader
+	var writer *io.PipeWriter
+	if mode == "stream-one" || mode == "stream-up" {
+		reader, writer = io.Pipe()
+	}
 	conn := splitConn{
 		writer: writer,
 		onClose: func() {
@@ -471,8 +475,12 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
 	cleanupDialError := func() {
 		cancelUpload()
 		releaseXmuxUsage()
-		_ = reader.Close()
-		_ = writer.Close()
+		if reader != nil {
+			_ = reader.Close()
+		}
+		if writer != nil {
+			_ = writer.Close()
+		}
 		if conn.reader != nil {
 			_ = conn.reader.Close()
 		}
@@ -532,7 +540,8 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
 
 		dynamicHTTPClient := httpClient
 		dynamicXmuxClient := xmuxClient
-		for {
+		var uploadFailed atomic.Bool
+		for !uploadFailed.Load() {
 			// by offloading the uploads into a buffered pipe, multiple conn.Write
 			// calls get automatically batched together into larger POST requests.
 			// without batching, bandwidth is extremely limited.
@@ -541,8 +550,7 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
 				break
 			}
 
-			doSplit := atomic.Bool{}
-			for doSplit.Store(true); doSplit.Load(); {
+			for !uploadFailed.Load() {
 				var chunk buf.MultiBuffer
 				remainder, chunk = buf.SplitSize(remainder, maxUploadSize)
 				if chunk.IsEmpty() {
@@ -604,8 +612,9 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
 					wroteRequest.Close()
 					if err != nil {
 						errors.LogInfoInner(chunkCtx, err, "failed to send upload")
+						uploadFailed.Store(true)
+						cancelUpload()
 						uploadPipeReader.Interrupt()
-						doSplit.Store(false)
 					}
 				}(client, curXmux, chunkCtx, chunk, chunkURL, sessionId, seqStr)
 

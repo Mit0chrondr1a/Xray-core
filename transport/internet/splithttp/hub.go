@@ -385,7 +385,7 @@ func (h *requestHandler) ServeHTTP(writer http.ResponseWriter, request *http.Req
 		writer.WriteHeader(http.StatusOK)
 	} else if request.Method == "GET" || sessionId == "" { // stream-down, stream-one
 		if sessionId != "" {
-			if !currentSession.connected.CompareAndSwap(false, true) {
+			if currentSession.released.Load() || !currentSession.connected.CompareAndSwap(false, true) {
 				writer.WriteHeader(http.StatusConflict)
 				return
 			}
@@ -491,11 +491,15 @@ func (c *httpServerConn) SetReadDeadline(t time.Time) error {
 }
 
 func (c *httpServerConn) SetWriteDeadline(t time.Time) error {
+	c.Lock()
+	defer c.Unlock()
+	if c.Done() {
+		return io.ErrClosedPipe
+	}
 	return http.NewResponseController(c.ResponseWriter).SetWriteDeadline(t)
 }
 
 type Listener struct {
-	sync.Mutex
 	server     http.Server
 	h3server   *http3.Server
 	listener   net.Listener
@@ -568,6 +572,8 @@ func ListenXH(ctx context.Context, address net.Address, port net.Port, streamSet
 
 		l.h3listener, err = tr.ListenEarly(tlsConfig, quicConfig)
 		if err != nil {
+			_ = tr.Close()
+			_ = pktConn.Close()
 			return nil, errors.New("failed to listen QUIC for XHTTP/3 on ", address, ":", port).Base(err)
 		}
 		l.h3listener = &QListener{
@@ -628,6 +634,7 @@ func ListenXH(ctx context.Context, address net.Address, port net.Port, streamSet
 		if len(l.config.H2Params) > 0 {
 			http2Config = new(http.HTTP2Config)
 			if err := json.Unmarshal(l.config.H2Params, http2Config); err != nil {
+				_ = l.listener.Close()
 				return nil, errors.New("failed to parse HTTP2Config").Base(err)
 			}
 		}
