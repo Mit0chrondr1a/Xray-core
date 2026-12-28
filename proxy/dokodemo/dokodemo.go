@@ -301,6 +301,9 @@ func (w *PacketWriter) getOrCreateConn(dest net.Destination) (net.PacketConn, er
 }
 
 func (w *PacketWriter) dropConn(dest net.Destination, target net.PacketConn) {
+	if target == nil || target == w.conn {
+		return
+	}
 	w.mu.Lock()
 	if w.conns[dest] == target {
 		delete(w.conns, dest)
@@ -330,6 +333,10 @@ func (w *PacketWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 			if err != nil {
 				errors.LogInfo(context.Background(), err.Error())
 				b.Release()
+				if err == io.ErrClosedPipe {
+					buf.ReleaseMulti(mb)
+					return err
+				}
 				continue
 			}
 			_, err = conn.WriteTo(b.Bytes(), w.back)
