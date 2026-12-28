@@ -2,13 +2,16 @@ package router_test
 
 import (
 	"context"
+	"sync"
 	"testing"
 
 	. "github.com/xtls/xray-core/app/router"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/geodata"
 	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/serial"
 	"github.com/xtls/xray-core/common/session"
+	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/features/dns"
 	"github.com/xtls/xray-core/features/outbound"
 	routing_session "github.com/xtls/xray-core/features/routing/session"
@@ -273,4 +276,135 @@ func TestIPIfNonMatchIP(t *testing.T) {
 	if tag := route.GetOutboundTag(); tag != "test" {
 		t.Error("expect tag 'test', bug actually ", tag)
 	}
+}
+
+func TestRouterReloadRulesReturnsErrorWithoutObservatoryAndPreservesSnapshot(t *testing.T) {
+	inst, err := core.New(&core.Config{})
+	common.Must(err)
+	common.Must(inst.Start())
+	defer inst.Close()
+
+	mockCtl := gomock.NewController(t)
+	defer mockCtl.Finish()
+	mockDNS := mocks.NewDNSClient(mockCtl)
+	mockOhm := mocks.NewOutboundManager(mockCtl)
+	mockHs := mocks.NewOutboundHandlerSelector(mockCtl)
+
+	ctx := context.WithValue(context.Background(), core.XrayKey(1), inst)
+	r := new(Router)
+	initial := &Config{
+		Rule: []*RoutingRule{
+			{
+				TargetTag: &RoutingRule_Tag{Tag: "keep"},
+				RuleTag:   "keep-rule",
+				Networks:  []net.Network{net.Network_TCP},
+			},
+		},
+	}
+	common.Must(r.Init(ctx, initial, mockDNS, &mockOutboundManager{Manager: mockOhm, HandlerSelector: mockHs}, nil))
+
+	for _, tc := range []struct {
+		name string
+		rule *BalancingRule
+	}{
+		{name: "roundRobin+fallback", rule: &BalancingRule{Tag: "b1", Strategy: "roundRobin", FallbackTag: "keep"}},
+		{name: "random+fallback", rule: &BalancingRule{Tag: "b2", Strategy: "random", FallbackTag: "keep"}},
+		{name: "leastPing", rule: &BalancingRule{Tag: "b3", Strategy: "leastPing"}},
+		{name: "leastLoad", rule: &BalancingRule{Tag: "b4", Strategy: "leastLoad", StrategySettings: serial.ToTypedMessage(&StrategyLeastLoadConfig{})}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := r.ReloadRules(&Config{
+				BalancingRule: []*BalancingRule{tc.rule},
+				Rule: []*RoutingRule{
+					{TargetTag: &RoutingRule_BalancingTag{BalancingTag: tc.rule.Tag}, RuleTag: "new-rule"},
+				},
+			}, false)
+			if err == nil {
+				t.Fatalf("ReloadRules(%s) = nil, want missing observatory error", tc.name)
+			}
+
+			rctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{
+				Target: net.TCPDestination(net.DomainAddress("example.com"), 80),
+			}})
+			route, perr := r.PickRoute(routing_session.AsRoutingContext(rctx))
+			if perr != nil || route.GetOutboundTag() != "keep" {
+				t.Fatalf("after failed reload PickRoute = (%v, %v), want tag 'keep'", route, perr)
+			}
+		})
+	}
+
+	if err := r.Close(); err != nil {
+		t.Fatalf("Close() err = %v", err)
+	}
+	if err := r.ReloadRules(initial, false); err == nil {
+		t.Fatal("ReloadRules after Close() = nil, want error")
+	}
+}
+
+func TestRouterConcurrentReloadAndPickRouteSnapshot(t *testing.T) {
+	mockCtl := gomock.NewController(t)
+	defer mockCtl.Finish()
+	mockDNS := mocks.NewDNSClient(mockCtl)
+	mockOhm := mocks.NewOutboundManager(mockCtl)
+	mockHs := mocks.NewOutboundHandlerSelector(mockCtl)
+	mockHs.EXPECT().Select(gomock.Any()).Return([]string{"out"}).AnyTimes()
+
+	r := new(Router)
+	cfg := func(btag string) *Config {
+		return &Config{
+			BalancingRule: []*BalancingRule{{Tag: btag, OutboundSelector: []string{"out"}}},
+			Rule: []*RoutingRule{
+				{
+					TargetTag: &RoutingRule_BalancingTag{BalancingTag: btag},
+					RuleTag:   "r-" + btag,
+					Networks:  []net.Network{net.Network_TCP},
+				},
+			},
+		}
+	}
+	common.Must(r.Init(context.Background(), cfg("b0"), mockDNS, &mockOutboundManager{Manager: mockOhm, HandlerSelector: mockHs}, nil))
+
+	var wg sync.WaitGroup
+	stop := make(chan struct{})
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				rctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{
+					Target: net.TCPDestination(net.DomainAddress("example.com"), 80),
+				}})
+				_, _ = r.PickRoute(routing_session.AsRoutingContext(rctx))
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				_ = r.SetOverrideTarget("b0", "out")
+				_, _ = r.GetOverrideTarget("b0")
+			}
+		}
+	}()
+
+	for i := range 20 {
+		tag := "b0"
+		if i%2 == 1 {
+			tag = "b1"
+		}
+		if err := r.ReloadRules(cfg(tag), false); err != nil {
+			close(stop)
+			wg.Wait()
+			t.Fatalf("ReloadRules err = %v", err)
+		}
+	}
+	close(stop)
+	wg.Wait()
 }

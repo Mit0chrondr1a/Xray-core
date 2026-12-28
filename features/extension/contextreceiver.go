@@ -3,5 +3,5 @@ package extension
 import "context"
 
 type ContextReceiver interface {
-	InjectContext(ctx context.Context)
+	InjectContext(ctx context.Context) error
 }

@@ -16,18 +16,32 @@ import (
 	routing_dns "github.com/xtls/xray-core/features/routing/dns"
 )
 
+type routerSnapshot struct {
+	rules     []*Rule
+	balancers map[string]*Balancer
+}
+
+var emptyRouterSnapshot = &routerSnapshot{}
+
 // Router is an implementation of routing.Router.
 type Router struct {
 	domainStrategy Config_DomainStrategy
-	rules          atomic.Pointer[[]*Rule]
+	snapshot       atomic.Pointer[routerSnapshot]
 	script         *scriptEngine
-	balancers      atomic.Pointer[map[string]*Balancer]
 	dns            dns.Client
 
 	ctx        context.Context
 	ohm        outbound.Manager
 	dispatcher routing.Dispatcher
 	mu         sync.Mutex
+	closed     bool
+}
+
+func (r *Router) loadSnapshot() *routerSnapshot {
+	if snap := r.snapshot.Load(); snap != nil {
+		return snap
+	}
+	return emptyRouterSnapshot
 }
 
 // Route is an implementation of routing.Route.
@@ -54,8 +68,7 @@ func (r *Router) Init(ctx context.Context, config *Config, d dns.Client, ohm out
 		r.script = script
 	}
 
-	r.rules.Store(new([]*Rule))
-	r.balancers.Store(&map[string]*Balancer{})
+	r.snapshot.Store(&routerSnapshot{balancers: make(map[string]*Balancer)})
 	return r.ReloadRules(config, false)
 }
 
@@ -94,17 +107,24 @@ func (r *Router) AddRule(config *serial.TypedMessage, shouldAppend bool) error {
 
 func (r *Router) ReloadRules(config *Config, shouldAppend bool) error {
 	var oldToClose []*Rule
+	var failedToClose []*Rule
 
 	err := func() error {
 		r.mu.Lock()
 		defer r.mu.Unlock()
 
-		oldRules := *r.rules.Load()
-		oldBalancers := *r.balancers.Load()
+		if r.closed {
+			return errors.New("router is closed")
+		}
+
+		oldSnap := r.loadSnapshot()
+		oldRules := oldSnap.rules
+		oldBalancers := oldSnap.balancers
 
 		var newRules []*Rule
 		newBalancers := make(map[string]*Balancer)
 		addedBalancers := make([]*Balancer, 0, len(config.BalancingRule))
+		addedRules := make([]*Rule, 0, len(config.Rule))
 		existTags := make(map[string]bool, len(oldRules)+len(config.Rule))
 		if shouldAppend {
 			newRules = append(newRules, oldRules...)
@@ -113,6 +133,13 @@ func (r *Router) ReloadRules(config *Config, shouldAppend bool) error {
 				existTags[rule.RuleTag] = true
 			}
 		}
+
+		cleanup := true
+		defer func() {
+			if cleanup {
+				failedToClose = addedRules
+			}
+		}()
 
 		for _, rule := range config.BalancingRule {
 			if _, found := newBalancers[rule.Tag]; found {
@@ -156,19 +183,28 @@ func (r *Router) ReloadRules(config *Config, shouldAppend bool) error {
 				rr.Balancer = brule
 			}
 			newRules = append(newRules, rr)
+			addedRules = append(addedRules, rr)
 		}
 
 		for _, balancer := range addedBalancers {
-			balancer.InjectContext(r.ctx)
+			if err := balancer.InjectContext(r.ctx); err != nil {
+				return err
+			}
 		}
 
-		r.balancers.Store(&newBalancers)
-		r.rules.Store(&newRules)
+		cleanup = false
+		r.snapshot.Store(&routerSnapshot{
+			rules:     newRules,
+			balancers: newBalancers,
+		})
 		if !shouldAppend {
 			oldToClose = oldRules
 		}
 		return nil
 	}()
+	if len(failedToClose) > 0 {
+		closeWebhooks(failedToClose)
+	}
 	if err != nil {
 		return err
 	}
@@ -185,7 +221,8 @@ func (r *Router) RemoveRule(tag string) error {
 	}
 
 	r.mu.Lock()
-	oldRules := *r.rules.Load()
+	oldSnap := r.loadSnapshot()
+	oldRules := oldSnap.rules
 	newRules := make([]*Rule, 0, len(oldRules))
 	var removed []*Rule
 	for _, rule := range oldRules {
@@ -195,7 +232,10 @@ func (r *Router) RemoveRule(tag string) error {
 			removed = append(removed, rule)
 		}
 	}
-	r.rules.Store(&newRules)
+	r.snapshot.Store(&routerSnapshot{
+		rules:     newRules,
+		balancers: oldSnap.balancers,
+	})
 	r.mu.Unlock()
 	if len(removed) > 0 {
 		closeWebhooks(removed)
@@ -205,7 +245,7 @@ func (r *Router) RemoveRule(tag string) error {
 
 // ListRule implements routing.Router
 func (r *Router) ListRule() []routing.Route {
-	rules := *r.rules.Load()
+	rules := r.loadSnapshot().rules
 	ruleList := make([]routing.Route, 0, len(rules))
 	for _, rule := range rules {
 		ruleList = append(ruleList, &Route{
@@ -226,7 +266,7 @@ func (r *Router) pickRouteInternal(ctx routing.Context) (*Rule, routing.Context,
 		ctx = routing_dns.ContextWithDNSClient(ctx, r.dns)
 	}
 
-	rules := *r.rules.Load()
+	rules := r.loadSnapshot().rules
 
 	for _, rule := range rules {
 		if rule.Apply(ctx) {
@@ -277,9 +317,11 @@ func (r *Router) Close() error {
 		r.script.close()
 	}
 	r.mu.Lock()
-	rules := *r.rules.Load()
+	r.closed = true
+	oldSnap := r.loadSnapshot()
+	r.snapshot.Store(emptyRouterSnapshot)
 	r.mu.Unlock()
-	closeWebhooks(rules)
+	closeWebhooks(oldSnap.rules)
 	return nil
 }
 

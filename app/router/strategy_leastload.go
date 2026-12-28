@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"github.com/xtls/xray-core/app/observatory"
-	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/dice"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/core"
@@ -59,12 +58,12 @@ type node struct {
 	RTTDeviationCost time.Duration
 }
 
-func (s *LeastLoadStrategy) InjectContext(ctx context.Context) {
+func (s *LeastLoadStrategy) InjectContext(ctx context.Context) error {
 	s.ctx = ctx
-	common.Must(core.RequireFeatures(s.ctx, func(observatory extension.Observatory) error {
+	return core.RequireFeatures(s.ctx, func(observatory extension.Observatory) error {
 		s.observer = observatory
 		return nil
-	}))
+	})
 }
 
 func (s *LeastLoadStrategy) PickOutbound(candidates []string) string {
