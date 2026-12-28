@@ -6,6 +6,7 @@ import (
 	"hash/crc64"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/xtls/xray-core/common/dice"
 	"github.com/xtls/xray-core/common/errors"
@@ -19,7 +20,7 @@ type TimedUserValidator struct {
 	users []*protocol.MemoryUser
 
 	behaviorSeed  uint64
-	behaviorFused bool
+	behaviorFused atomic.Bool
 
 	aeadDecoderHolder *aead.AuthIDDecoderHolder
 }
@@ -37,16 +38,9 @@ func (v *TimedUserValidator) Add(u *protocol.MemoryUser) error {
 	v.Lock()
 	defer v.Unlock()
 
-	v.users = append(v.users, u)
-
 	account, ok := u.Account.(*MemoryAccount)
 	if !ok {
 		return errors.New("account type is incorrect")
-	}
-	if !v.behaviorFused {
-		hashkdf := hmac.New(sha256.New, []byte("VMESSBSKDF"))
-		hashkdf.Write(account.ID.Bytes())
-		v.behaviorSeed = crc64.Update(v.behaviorSeed, crc64.MakeTable(crc64.ECMA), hashkdf.Sum(nil))
 	}
 
 	var cmdkeyfl [16]byte
@@ -54,6 +48,13 @@ func (v *TimedUserValidator) Add(u *protocol.MemoryUser) error {
 	if err := v.aeadDecoderHolder.AddUser(cmdkeyfl, u); err != nil {
 		return errors.New("failed to add user to AEAD decoder").Base(err)
 	}
+
+	if !v.behaviorFused.Load() {
+		hashkdf := hmac.New(sha256.New, []byte("VMESSBSKDF"))
+		hashkdf.Write(account.ID.Bytes())
+		v.behaviorSeed = crc64.Update(v.behaviorSeed, crc64.MakeTable(crc64.ECMA), hashkdf.Sum(nil))
+	}
+	v.users = append(v.users, u)
 
 	return nil
 }
@@ -114,12 +115,17 @@ func (v *TimedUserValidator) Remove(email string) bool {
 }
 
 func (v *TimedUserValidator) GetBehaviorSeed() uint64 {
+	if v.behaviorFused.Load() {
+		return v.behaviorSeed
+	}
 	v.Lock()
 	defer v.Unlock()
 
-	v.behaviorFused = true
-	if v.behaviorSeed == 0 {
-		v.behaviorSeed = dice.RollUint64()
+	if !v.behaviorFused.Load() {
+		if v.behaviorSeed == 0 {
+			v.behaviorSeed = dice.RollUint64()
+		}
+		v.behaviorFused.Store(true)
 	}
 	return v.behaviorSeed
 }
