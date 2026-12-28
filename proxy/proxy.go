@@ -116,6 +116,12 @@ type TrafficState struct {
 	IsTLS                  bool
 	Cipher                 uint16
 	RemainingServerHello   int32
+	serverHelloLen         int32
+	serverHelloHdr         [79]byte
+	serverHelloHdrLen      int
+	serverHelloTail        [5]byte
+	serverHelloTailLen     int
+	serverHelloCipherDone  bool
 	Inbound                InboundState
 	Outbound               OutboundState
 }
@@ -894,23 +900,16 @@ func xtlsFilterTls(buffer buf.MultiBuffer, trafficState *TrafficState, ctx conte
 			continue
 		}
 		*packetBudget--
-		if allowServerHello && b.Len() >= 6 {
+		if allowServerHello && trafficState.RemainingServerHello <= 0 && b.Len() >= 6 {
 			startsBytes := b.BytesTo(6)
 			if bytes.Equal(TlsServerHandShakeStart, startsBytes[:3]) && startsBytes[5] == TlsHandshakeTypeServerHello {
-				trafficState.RemainingServerHello = (int32(startsBytes[3])<<8 | int32(startsBytes[4])) + 5
+				trafficState.serverHelloLen = (int32(startsBytes[3])<<8 | int32(startsBytes[4])) + 5
+				trafficState.RemainingServerHello = trafficState.serverHelloLen
 				trafficState.IsTLS12orAbove = true
 				trafficState.IsTLS = true
-				if b.Len() >= 79 && trafficState.RemainingServerHello >= 79 {
-					sessionIdLen := int32(b.Byte(43))
-					if sessionIdLen > 32 || 43+sessionIdLen+3 > b.Len() {
-						errors.LogDebug(ctx, "XtlsFilterTls invalid sessionIdLen, skipping cipher suite parse")
-					} else {
-						cipherSuite := b.BytesRange(43+sessionIdLen+1, 43+sessionIdLen+3)
-						trafficState.Cipher = uint16(cipherSuite[0])<<8 | uint16(cipherSuite[1])
-					}
-				} else {
-					errors.LogDebug(ctx, "XtlsFilterTls short server hello, tls 1.2 or older? ", b.Len(), " ", trafficState.RemainingServerHello)
-				}
+				trafficState.serverHelloHdrLen = 0
+				trafficState.serverHelloTailLen = 0
+				trafficState.serverHelloCipherDone = false
 			} else if bytes.Equal(TlsClientHandShakeStart, startsBytes[:2]) && startsBytes[5] == TlsHandshakeTypeClientHello {
 				trafficState.IsTLS = true
 				errors.LogDebug(ctx, "XtlsFilterTls found tls client hello! ", buffer.Len())
@@ -927,8 +926,42 @@ func xtlsFilterTls(buffer buf.MultiBuffer, trafficState *TrafficState, ctx conte
 			if end > b.Len() {
 				end = b.Len()
 			}
+			chunk := b.BytesTo(end)
 			trafficState.RemainingServerHello -= b.Len()
-			if bytes.Contains(b.BytesTo(end), Tls13SupportedVersions) {
+			if !trafficState.serverHelloCipherDone && trafficState.serverHelloLen >= 79 {
+				if trafficState.serverHelloHdrLen < len(trafficState.serverHelloHdr) {
+					trafficState.serverHelloHdrLen += copy(trafficState.serverHelloHdr[trafficState.serverHelloHdrLen:], chunk)
+				}
+				if trafficState.serverHelloHdrLen >= 44 {
+					sessionIdLen := int(trafficState.serverHelloHdr[43])
+					if sessionIdLen > 32 {
+						errors.LogDebug(ctx, "XtlsFilterTls invalid sessionIdLen, skipping cipher suite parse")
+						trafficState.serverHelloCipherDone = true
+					} else if trafficState.serverHelloHdrLen >= 43+sessionIdLen+3 {
+						trafficState.Cipher = uint16(trafficState.serverHelloHdr[43+sessionIdLen+1])<<8 | uint16(trafficState.serverHelloHdr[43+sessionIdLen+2])
+						trafficState.serverHelloCipherDone = true
+					}
+				}
+			}
+			foundTLS13 := bytes.Contains(chunk, Tls13SupportedVersions)
+			if !foundTLS13 && trafficState.serverHelloTailLen > 0 {
+				var boundary [10]byte
+				n := copy(boundary[:], trafficState.serverHelloTail[:trafficState.serverHelloTailLen])
+				n += copy(boundary[n:], chunk[:min(len(chunk), len(Tls13SupportedVersions)-1)])
+				foundTLS13 = bytes.Contains(boundary[:n], Tls13SupportedVersions)
+			}
+			if len(chunk) >= len(trafficState.serverHelloTail) {
+				copy(trafficState.serverHelloTail[:], chunk[len(chunk)-len(trafficState.serverHelloTail):])
+				trafficState.serverHelloTailLen = len(trafficState.serverHelloTail)
+			} else if len(chunk) > 0 {
+				var combined [10]byte
+				n := copy(combined[:], trafficState.serverHelloTail[:trafficState.serverHelloTailLen])
+				n += copy(combined[n:], chunk)
+				keep := min(n, len(trafficState.serverHelloTail))
+				copy(trafficState.serverHelloTail[:], combined[n-keep:n])
+				trafficState.serverHelloTailLen = keep
+			}
+			if foundTLS13 {
 				v, ok := Tls13CipherSuiteDic[trafficState.Cipher]
 				if !ok {
 					v = "Old cipher: " + strconv.FormatUint(uint64(trafficState.Cipher), 16)

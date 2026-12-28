@@ -349,6 +349,79 @@ func TestXtlsFilterTlsServerHelloMalformedSessionIDLen(t *testing.T) {
 	}
 }
 
+func TestXtlsFilterTlsFragmentedServerHello(t *testing.T) {
+	makeTLS13ServerHello := func(sessionIDLen, cipherLo byte, extOffset int) []byte {
+		data := make([]byte, max(extOffset+len(Tls13SupportedVersions)+4, 90))
+		data[0] = 0x16
+		data[1] = 0x03
+		data[2] = 0x03
+		data[3] = byte((len(data) - 5) >> 8)
+		data[4] = byte(len(data) - 5)
+		data[5] = 0x02
+		data[43] = sessionIDLen
+		if sessionIDLen <= 32 {
+			data[43+int(sessionIDLen)+1] = 0x13
+			data[43+int(sessionIDLen)+2] = cipherLo
+		}
+		copy(data[extOffset:], Tls13SupportedVersions)
+		return data
+	}
+
+	feedChunks := func(chunks ...[]byte) *TrafficState {
+		ts := NewTrafficState(nil)
+		for _, ch := range chunks {
+			b := buf.New()
+			b.Write(ch)
+			XtlsFilterTls(buf.MultiBuffer{b}, ts, context.Background())
+			b.Release()
+		}
+		return ts
+	}
+
+	t.Run("short_initial_chunks_sessionId_0", func(t *testing.T) {
+		raw := makeTLS13ServerHello(0, 0x01, 80)
+		ts := feedChunks(raw[:20], raw[20:50], raw[50:])
+		if ts.Cipher != 0x1301 || !ts.EnableXtls || ts.NumberOfPacketToFilter != 0 {
+			t.Fatalf("got cipher=0x%04x enable=%v budget=%d", ts.Cipher, ts.EnableXtls, ts.NumberOfPacketToFilter)
+		}
+	})
+
+	t.Run("short_initial_chunks_sessionId_32", func(t *testing.T) {
+		raw := makeTLS13ServerHello(32, 0x01, 82)
+		ts := feedChunks(raw[:16], raw[16:77], raw[77:])
+		if ts.Cipher != 0x1301 || !ts.EnableXtls || ts.NumberOfPacketToFilter != 0 {
+			t.Fatalf("got cipher=0x%04x enable=%v budget=%d", ts.Cipher, ts.EnableXtls, ts.NumberOfPacketToFilter)
+		}
+	})
+
+	for split := 1; split < len(Tls13SupportedVersions); split++ {
+		t.Run("split_supported_versions_"+string(rune('0'+split)), func(t *testing.T) {
+			raw := makeTLS13ServerHello(0, 0x01, 80)
+			cut := 80 + split
+			ts := feedChunks(raw[:cut], raw[cut:])
+			if ts.Cipher != 0x1301 || !ts.EnableXtls || ts.NumberOfPacketToFilter != 0 {
+				t.Fatalf("split=%d: got cipher=0x%04x enable=%v budget=%d", split, ts.Cipher, ts.EnableXtls, ts.NumberOfPacketToFilter)
+			}
+		})
+	}
+
+	t.Run("fragmented_ccm8_disabled", func(t *testing.T) {
+		raw := makeTLS13ServerHello(0, 0x05, 80)
+		ts := feedChunks(raw[:30], raw[30:83], raw[83:])
+		if ts.Cipher != 0x1305 || ts.EnableXtls || ts.NumberOfPacketToFilter != 0 {
+			t.Fatalf("got cipher=0x%04x enable=%v budget=%d", ts.Cipher, ts.EnableXtls, ts.NumberOfPacketToFilter)
+		}
+	})
+
+	t.Run("fragmented_malformed_sessionId_33", func(t *testing.T) {
+		raw := makeTLS13ServerHello(33, 0x01, 82)
+		ts := feedChunks(raw[:40], raw[40:85], raw[85:])
+		if ts.Cipher != 0 || ts.EnableXtls || ts.NumberOfPacketToFilter != 0 {
+			t.Fatalf("got cipher=0x%04x enable=%v budget=%d", ts.Cipher, ts.EnableXtls, ts.NumberOfPacketToFilter)
+		}
+	})
+}
+
 // --- UnwrapRawConn ---
 
 func TestUnwrapRawConnNil(t *testing.T) {
