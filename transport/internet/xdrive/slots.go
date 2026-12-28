@@ -232,6 +232,7 @@ type slotWriter struct {
 	held     int
 	closed   bool
 	err      error
+	failed   chan struct{}
 	first    chan []byte
 
 	// ackMu is held while the watermark is read, which other uploads wait for
@@ -251,6 +252,7 @@ func newSlotWriter(ctx context.Context, store slotStore, table slotTable, p para
 		size:     min(slotInlineLimit, p.segmentBytes),
 		acked:    -1,
 		progress: time.Now(),
+		failed:   make(chan struct{}),
 	}
 	go w.flushLoop()
 	return w
@@ -283,6 +285,8 @@ func (w *slotWriter) flushLoop() {
 	for {
 		select {
 		case <-w.ctx.Done():
+			return
+		case <-w.failed:
 			return
 		case <-ticker.C:
 			w.mu.Lock()
@@ -438,6 +442,12 @@ func (w *slotWriter) await(seq int64) error {
 	start := time.Now()
 	wait := slotAckRetry
 	for {
+		w.mu.Lock()
+		failErr := w.err
+		w.mu.Unlock()
+		if failErr != nil {
+			return failErr
+		}
 		ok, err := w.drained(seq)
 		if ok {
 			return nil
@@ -460,6 +470,11 @@ func (w *slotWriter) await(seq int64) error {
 		select {
 		case <-w.ctx.Done():
 			return w.ctx.Err()
+		case <-w.failed:
+			w.mu.Lock()
+			failErr := w.err
+			w.mu.Unlock()
+			return failErr
 		case <-time.After(wait):
 		}
 	}
@@ -470,6 +485,9 @@ func (w *slotWriter) fail(err error) {
 	defer w.mu.Unlock()
 	if w.err == nil {
 		w.err = err
+		if w.failed != nil {
+			close(w.failed)
+		}
 	}
 }
 

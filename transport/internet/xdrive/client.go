@@ -388,6 +388,16 @@ func (c *poolConn) IsClosed() bool {
 	return c.closing
 }
 
+func (c *poolConn) tryAcquire() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closing {
+		return false
+	}
+	c.inflight++
+	return true
+}
+
 func (c *poolConn) Close() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -453,26 +463,31 @@ func (t *sessionTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 		t.mu.Unlock()
 		return nil, errSessionClosed
 	}
-	client := t.client
-	if client == nil || client.XmuxConn.IsClosed() || client.LeftRequests.Add(-1) < 0 || !client.UnreusableAt.IsZero() && time.Now().After(client.UnreusableAt) {
-		t.pool.mu.Lock()
-		t.client = t.pool.xmux.GetXmuxClient(r.Context())
-		t.pool.mu.Unlock()
-		t.client.AddRunning()
-		t.client.LeftRequests.Add(-1)
-		if client != nil {
-			client.DoneRunning()
-			t.movedAt = time.Now()
-		}
+	var client *splithttp.XmuxClient
+	var conn *poolConn
+	for {
 		client = t.client
-		t.takenAt, t.served = time.Now(), false
+		if client == nil || client.XmuxConn.IsClosed() || client.LeftRequests.Add(-1) < 0 || (!client.UnreusableAt.IsZero() && time.Now().After(client.UnreusableAt)) {
+			t.pool.mu.Lock()
+			next := t.pool.xmux.GetXmuxClient(r.Context())
+			next.AddRunning()
+			t.pool.mu.Unlock()
+			next.LeftRequests.Add(-1)
+			if client != nil {
+				client.DoneRunning()
+				t.movedAt = time.Now()
+			}
+			t.client = next
+			client = next
+			t.takenAt, t.served, t.slowAt = time.Now(), false, time.Time{}
+		}
+		// counted under mu, or another request of the session that moves on could
+		// close the connection before this one is sent
+		conn = client.XmuxConn.(*poolConn)
+		if conn.tryAcquire() {
+			break
+		}
 	}
-	// counted under mu, or another request of the session that moves on could
-	// close the connection before this one is sent
-	conn := client.XmuxConn.(*poolConn)
-	conn.mu.Lock()
-	conn.inflight++
-	conn.mu.Unlock()
 	t.mu.Unlock()
 	resp, err := conn.roundTrip(r)
 	if err == nil {

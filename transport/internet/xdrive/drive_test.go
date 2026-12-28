@@ -803,7 +803,7 @@ func TestDriveLargeAnnouncement(t *testing.T) {
 		active:         make(map[string]bool),
 		handled:        make(map[string]time.Time),
 		idleSince:      make(map[string]time.Time),
-		announceWarned: make(map[string]bool),
+		announceWarned: make(map[string]time.Time),
 	}
 	accepted, err := l.acceptPending(ctx)
 	if err != nil || !accepted {

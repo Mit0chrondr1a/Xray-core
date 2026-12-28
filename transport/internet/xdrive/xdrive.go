@@ -288,7 +288,7 @@ type Listener struct {
 	active         map[string]bool
 	handled        map[string]time.Time
 	idleSince      map[string]time.Time
-	announceWarned map[string]bool
+	announceWarned map[string]time.Time
 	firstSeen      map[string]time.Time
 }
 
@@ -313,7 +313,7 @@ func Serve(ctx context.Context, address net.Address, port net.Port, streamSettin
 		active:         make(map[string]bool),
 		handled:        make(map[string]time.Time),
 		idleSince:      make(map[string]time.Time),
-		announceWarned: make(map[string]bool),
+		announceWarned: make(map[string]time.Time),
 		firstSeen:      make(map[string]time.Time),
 	}
 
@@ -413,10 +413,15 @@ func (l *Listener) acceptPending(logCtx context.Context) (bool, error) {
 					l.mu.Lock()
 					delete(l.active, session)
 					delete(l.handled, session)
-					warn := !l.announceWarned[session]
-					l.announceWarned[session] = true
+					if l.announceWarned == nil {
+						l.announceWarned = make(map[string]time.Time)
+					}
+					_, warned := l.announceWarned[session]
+					if !warned {
+						l.announceWarned[session] = time.Now()
+					}
 					l.mu.Unlock()
-					if warn {
+					if !warned {
 						errors.LogWarningInner(logCtx, err, "failed to read the announcement of session ", session)
 					}
 					continue
@@ -453,6 +458,9 @@ func (l *Listener) newSessionConn(logCtx context.Context, session string, announ
 		storage.Close()
 		l.mu.Lock()
 		delete(l.active, session)
+		if l.handled != nil {
+			l.handled[session] = time.Now()
+		}
 		l.mu.Unlock()
 	}
 	if slots, ok := storage.(slotStore); ok {
@@ -515,6 +523,11 @@ func (l *Listener) collect() error {
 	for session, at := range l.handled {
 		if !l.active[session] && now.Sub(at) >= l.sessionTTL {
 			delete(l.handled, session)
+		}
+	}
+	for session, at := range l.announceWarned {
+		if now.Sub(at) >= l.sessionTTL {
+			delete(l.announceWarned, session)
 		}
 	}
 	l.mu.Unlock()
