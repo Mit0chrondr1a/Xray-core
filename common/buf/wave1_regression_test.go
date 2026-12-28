@@ -232,3 +232,89 @@ func TestBufferedWriterLazyAllocAndInterrupt(t *testing.T) {
 		t.Fatalf("Close() error = %v", err)
 	}
 }
+
+type nonInterruptibleBlockingReader struct {
+	unblock chan struct{}
+}
+
+func (r *nonInterruptibleBlockingReader) ReadMultiBuffer() (MultiBuffer, error) {
+	<-r.unblock
+	return nil, io.EOF
+}
+
+func TestTimeoutWrapperReaderInterruptUnblocksNonInterruptibleReader(t *testing.T) {
+	inner := &nonInterruptibleBlockingReader{unblock: make(chan struct{})}
+	defer close(inner.unblock)
+
+	tw := &TimeoutWrapperReader{Reader: inner}
+	if _, err := tw.ReadMultiBufferTimeout(10 * time.Millisecond); !errors.Is(err, ErrReadTimeout) {
+		t.Fatalf("ReadMultiBufferTimeout = %v, want ErrReadTimeout", err)
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := tw.ReadMultiBuffer()
+		errCh <- err
+	}()
+	time.Sleep(10 * time.Millisecond)
+	tw.Interrupt()
+
+	select {
+	case err := <-errCh:
+		if !errors.Is(err, io.ErrClosedPipe) {
+			t.Fatalf("ReadMultiBuffer err = %v, want io.ErrClosedPipe", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("ReadMultiBuffer hung after Interrupt on non-interruptible reader")
+	}
+
+	if _, err := tw.ReadMultiBuffer(); !errors.Is(err, io.ErrClosedPipe) {
+		t.Fatalf("subsequent ReadMultiBuffer err = %v, want io.ErrClosedPipe", err)
+	}
+	if _, err := tw.ReadMultiBufferTimeout(10 * time.Millisecond); !errors.Is(err, io.ErrClosedPipe) {
+		t.Fatalf("subsequent ReadMultiBufferTimeout err = %v, want io.ErrClosedPipe", err)
+	}
+}
+
+func TestTimeoutWrapperReaderForwardsInterruptToSingleAndPacketReader(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		wrap func(io.Reader) Reader
+	}{
+		{name: "SingleReader", wrap: func(r io.Reader) Reader { return &SingleReader{Reader: r} }},
+		{name: "PacketReader", wrap: func(r io.Reader) Reader { return &PacketReader{Reader: r} }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pr, pw := gonet.Pipe()
+			defer pw.Close()
+
+			tw := &TimeoutWrapperReader{Reader: tc.wrap(pr)}
+			if _, err := tw.ReadMultiBufferTimeout(10 * time.Millisecond); !errors.Is(err, ErrReadTimeout) {
+				t.Fatalf("ReadMultiBufferTimeout = %v, want ErrReadTimeout", err)
+			}
+
+			errCh := make(chan error, 1)
+			go func() {
+				_, err := tw.ReadMultiBuffer()
+				errCh <- err
+			}()
+			time.Sleep(10 * time.Millisecond)
+			tw.Interrupt()
+
+			select {
+			case err := <-errCh:
+				if !errors.Is(err, io.ErrClosedPipe) {
+					t.Fatalf("ReadMultiBuffer err = %v, want io.ErrClosedPipe", err)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("ReadMultiBuffer hung after Interrupt")
+			}
+
+			// Verify underlying pipe was closed by Interrupt forwarding.
+			_ = pw.SetWriteDeadline(time.Now().Add(200 * time.Millisecond))
+			if _, err := pw.Write([]byte("x")); err == nil {
+				t.Fatal("expected write to interrupted pipe to fail")
+			}
+		})
+	}
+}

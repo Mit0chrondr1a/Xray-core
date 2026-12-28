@@ -37,28 +37,74 @@ type TimeoutWrapperReader struct {
 	mb        MultiBuffer
 	err       error
 	done      chan struct{}
+	closedCh  chan struct{}
 	abandoned bool
+}
+
+func (r *TimeoutWrapperReader) closedChanLocked() <-chan struct{} {
+	if r.closedCh == nil {
+		r.closedCh = make(chan struct{})
+		if r.abandoned {
+			close(r.closedCh)
+		}
+	}
+	return r.closedCh
+}
+
+func (r *TimeoutWrapperReader) abandon() {
+	r.mu.Lock()
+	if !r.abandoned {
+		r.abandoned = true
+		if r.err == nil {
+			r.err = io.ErrClosedPipe
+		}
+		if r.closedCh != nil {
+			close(r.closedCh)
+		}
+	}
+	mb := r.mb
+	r.mb = nil
+	r.mu.Unlock()
+	ReleaseMulti(mb)
 }
 
 func (r *TimeoutWrapperReader) ReadMultiBuffer() (MultiBuffer, error) {
 	r.mu.Lock()
-	if r.abandoned && r.done == nil {
+	if r.abandoned {
 		r.mu.Unlock()
 		return nil, io.ErrClosedPipe
 	}
 	done := r.done
+	var closedCh <-chan struct{}
+	if done != nil {
+		closedCh = r.closedChanLocked()
+	}
 	r.mu.Unlock()
 
 	if done != nil {
-		<-done
-		r.mu.Lock()
-		mb, err := r.mb, r.err
-		if r.abandoned && err == nil {
-			err = io.ErrClosedPipe
+		select {
+		case <-done:
+		case <-closedCh:
+			return nil, io.ErrClosedPipe
 		}
+		r.mu.Lock()
+		if r.abandoned {
+			mb := r.mb
+			r.mb = nil
+			r.err = io.ErrClosedPipe
+			if r.done == done {
+				r.done = nil
+			}
+			r.mu.Unlock()
+			ReleaseMulti(mb)
+			return nil, io.ErrClosedPipe
+		}
+		mb, err := r.mb, r.err
 		r.mb = nil
 		r.err = nil
-		r.done = nil
+		if r.done == done {
+			r.done = nil
+		}
 		r.mu.Unlock()
 		if r.Counter != nil {
 			if n := mb.Len(); n > 0 {
@@ -78,8 +124,9 @@ func (r *TimeoutWrapperReader) ReadMultiBuffer() (MultiBuffer, error) {
 
 func (r *TimeoutWrapperReader) ReadMultiBufferTimeout(duration time.Duration) (MultiBuffer, error) {
 	var done chan struct{}
+	var closedCh <-chan struct{}
 	r.mu.Lock()
-	if r.abandoned && r.done == nil {
+	if r.abandoned {
 		r.mu.Unlock()
 		return nil, io.ErrClosedPipe
 	}
@@ -96,12 +143,16 @@ func (r *TimeoutWrapperReader) ReadMultiBufferTimeout(duration time.Duration) (M
 		}
 		done = make(chan struct{})
 		r.done = done
+		closedCh = r.closedChanLocked()
 		r.mu.Unlock()
 		go func() {
 			mb, err := r.Reader.ReadMultiBuffer()
 			r.mu.Lock()
 			if r.abandoned {
 				r.err = io.ErrClosedPipe
+				if r.done == done {
+					r.done = nil
+				}
 				r.mu.Unlock()
 				ReleaseMulti(mb)
 				close(done)
@@ -114,6 +165,7 @@ func (r *TimeoutWrapperReader) ReadMultiBufferTimeout(duration time.Duration) (M
 		}()
 	} else {
 		done = r.done
+		closedCh = r.closedChanLocked()
 		r.mu.Unlock()
 	}
 
@@ -122,13 +174,23 @@ func (r *TimeoutWrapperReader) ReadMultiBufferTimeout(duration time.Duration) (M
 	select {
 	case <-done:
 		r.mu.Lock()
-		mb, err := r.mb, r.err
-		if r.abandoned && err == nil {
-			err = io.ErrClosedPipe
+		if r.abandoned {
+			mb := r.mb
+			r.mb = nil
+			r.err = io.ErrClosedPipe
+			if r.done == done {
+				r.done = nil
+			}
+			r.mu.Unlock()
+			ReleaseMulti(mb)
+			return nil, io.ErrClosedPipe
 		}
+		mb, err := r.mb, r.err
 		r.mb = nil
 		r.err = nil
-		r.done = nil
+		if r.done == done {
+			r.done = nil
+		}
 		r.mu.Unlock()
 		if r.Counter != nil {
 			if n := mb.Len(); n > 0 {
@@ -136,6 +198,8 @@ func (r *TimeoutWrapperReader) ReadMultiBufferTimeout(duration time.Duration) (M
 			}
 		}
 		return mb, err
+	case <-closedCh:
+		return nil, io.ErrClosedPipe
 	case <-timer.C:
 		return nil, ErrReadTimeout
 	}
@@ -143,29 +207,13 @@ func (r *TimeoutWrapperReader) ReadMultiBufferTimeout(duration time.Duration) (M
 
 // Interrupt implements common.Interruptible.
 func (r *TimeoutWrapperReader) Interrupt() {
-	r.mu.Lock()
-	r.abandoned = true
-	if r.err == nil {
-		r.err = io.ErrClosedPipe
-	}
-	mb := r.mb
-	r.mb = nil
-	r.mu.Unlock()
-	ReleaseMulti(mb)
+	r.abandon()
 	common.Interrupt(r.Reader)
 }
 
 // Close implements common.Closable.
 func (r *TimeoutWrapperReader) Close() error {
-	r.mu.Lock()
-	r.abandoned = true
-	if r.err == nil {
-		r.err = io.ErrClosedPipe
-	}
-	mb := r.mb
-	r.mb = nil
-	r.mu.Unlock()
-	ReleaseMulti(mb)
+	r.abandon()
 	return common.Close(r.Reader)
 }
 

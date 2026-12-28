@@ -166,6 +166,16 @@ func (r *SingleReader) ReadMultiBuffer() (MultiBuffer, error) {
 	return MultiBuffer{b}, err
 }
 
+// Interrupt implements common.Interruptible.
+func (r *SingleReader) Interrupt() {
+	common.Interrupt(r.Reader)
+}
+
+// Close implements io.Closer.
+func (r *SingleReader) Close() error {
+	return common.Close(r.Reader)
+}
+
 // PacketReader is a Reader that read one Buffer every time.
 type PacketReader struct {
 	io.Reader
@@ -178,4 +188,14 @@ func (r *PacketReader) ReadMultiBuffer() (MultiBuffer, error) {
 		return nil, err
 	}
 	return MultiBuffer{b}, nil
+}
+
+// Interrupt implements common.Interruptible.
+func (r *PacketReader) Interrupt() {
+	common.Interrupt(r.Reader)
+}
+
+// Close implements io.Closer.
+func (r *PacketReader) Close() error {
+	return common.Close(r.Reader)
 }
