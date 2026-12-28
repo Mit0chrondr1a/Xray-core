@@ -24,12 +24,20 @@ type Packet struct {
 	Seq     uint64
 }
 
+type uploadQueueMode uint8
+
+const (
+	uploadQueueUnbound uploadQueueMode = iota
+	uploadQueuePacket
+	uploadQueueStream
+)
+
 type uploadQueue struct {
 	mu            sync.Mutex
 	readCond      *sync.Cond
 	writeCond     *sync.Cond
 	reader        io.ReadCloser
-	nomore        bool
+	mode          uploadQueueMode
 	heap          uploadHeap
 	nextSeq       uint64
 	closed        bool
@@ -78,17 +86,24 @@ func (h *uploadQueue) PushContext(ctx context.Context, p Packet) error {
 		if ctx != nil && ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if h.nomore {
+		if h.mode == uploadQueueStream {
 			return errors.New("h.reader already exists")
 		}
 		if p.Reader != nil {
-			h.nomore = true
+			if h.mode == uploadQueuePacket || h.nextSeq > 0 || h.heap.Len() > 0 {
+				return errors.New("upload queue already in packet mode")
+			}
+			if !h.readDeadline.IsZero() {
+				_ = setSplitReadDeadline(p.Reader, h.readDeadline)
+			}
+			h.mode = uploadQueueStream
 			h.reader = p.Reader
 			h.readCond.Broadcast()
 			h.writeCond.Broadcast()
 			return nil
 		}
 		if h.heap.Len() < h.maxPackets && (p.Seq == h.nextSeq || h.bufferedBytes == 0 || h.bufferedBytes+len(p.Payload) <= h.maxBytes) {
+			h.mode = uploadQueuePacket
 			h.bufferedBytes += len(p.Payload)
 			heap.Push(&h.heap, p)
 			h.readCond.Signal()
@@ -101,19 +116,21 @@ func (h *uploadQueue) PushContext(ctx context.Context, p Packet) error {
 
 func (h *uploadQueue) Close() error {
 	h.mu.Lock()
-	defer h.mu.Unlock()
-
 	if h.closed {
+		h.mu.Unlock()
 		return nil
 	}
 	h.closed = true
 	h.heap = nil
 	h.bufferedBytes = 0
+	reader := h.reader
+	h.reader = nil
 	h.readCond.Broadcast()
 	h.writeCond.Broadcast()
+	h.mu.Unlock()
 
-	if h.reader != nil {
-		return h.reader.Close()
+	if reader != nil {
+		return reader.Close()
 	}
 	return nil
 }
@@ -126,6 +143,11 @@ func (h *uploadQueue) Read(b []byte) (int, error) {
 	defer h.mu.Unlock()
 
 	for {
+		// Closed queue must not touch stream-up reader after ServeHTTP unblocks.
+		if h.closed {
+			return 0, io.EOF
+		}
+
 		// Stream-up mode: delegate to HTTP body reader
 		if h.reader != nil {
 			reader := h.reader
@@ -170,11 +192,6 @@ func (h *uploadQueue) Read(b []byte) (int, error) {
 			return 0, errors.New("packet queue is too large")
 		}
 
-		// Queue closed, nothing deliverable
-		if h.closed {
-			return 0, io.EOF
-		}
-
 		if !h.readDeadline.IsZero() && !time.Now().Before(h.readDeadline) {
 			return 0, errSplitDeadlineExceeded
 		}
@@ -201,6 +218,10 @@ func (h *uploadQueue) SetDeadline(t time.Time) error {
 
 func (h *uploadQueue) SetReadDeadline(t time.Time) error {
 	h.mu.Lock()
+	if h.closed {
+		h.mu.Unlock()
+		return nil
+	}
 	reader := h.reader
 	h.readDeadline = t
 	h.readCond.Broadcast()
