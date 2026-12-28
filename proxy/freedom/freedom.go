@@ -874,6 +874,7 @@ func (f *FragmentWriter) Write(b []byte) (int, error) {
 		maxSplit := crypto.RandBetween(int64(f.fragment.MaxSplitMin), int64(f.fragment.MaxSplitMax))
 		var splitNum int64
 		for from := 0; ; {
+			prevFrom := from
 			to := from + int(crypto.RandBetween(int64(f.fragment.LengthMin), int64(f.fragment.LengthMax)))
 			splitNum++
 			if to > len(data) || (maxSplit > 0 && splitNum >= maxSplit) {
@@ -892,9 +893,14 @@ func (f *FragmentWriter) Write(b []byte) (int, error) {
 				hello = append(hello, buff[:5+l]...)
 			} else {
 				_, err := f.writer.Write(buff[:5+l])
-				time.Sleep(time.Duration(crypto.RandBetween(int64(f.fragment.IntervalMin), int64(f.fragment.IntervalMax))) * time.Millisecond)
 				if err != nil {
+					if prevFrom > 0 {
+						return 5 + prevFrom, err
+					}
 					return 0, err
+				}
+				if from < len(data) {
+					time.Sleep(time.Duration(crypto.RandBetween(int64(f.fragment.IntervalMin), int64(f.fragment.IntervalMax))) * time.Millisecond)
 				}
 			}
 			if from == len(data) {
@@ -931,9 +937,11 @@ func (f *FragmentWriter) Write(b []byte) (int, error) {
 		if err != nil {
 			return from, err
 		}
-		time.Sleep(time.Duration(crypto.RandBetween(int64(f.fragment.IntervalMin), int64(f.fragment.IntervalMax))) * time.Millisecond)
 		if from >= len(b) {
 			return from, nil
+		}
+		if f.fragment.IntervalMax > 0 {
+			time.Sleep(time.Duration(crypto.RandBetween(int64(f.fragment.IntervalMin), int64(f.fragment.IntervalMax))) * time.Millisecond)
 		}
 	}
 }

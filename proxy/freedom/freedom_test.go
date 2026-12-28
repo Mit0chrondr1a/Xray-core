@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"testing"
@@ -123,3 +124,64 @@ func TestResolvedUDPCacheBounded(t *testing.T) {
 		t.Fatalf("cache len = (%d, %d), want %d", len(c.items), len(c.order), maxResolvedUDPAddr)
 	}
 }
+
+type failOnSecondWriter struct {
+	calls int
+	err   error
+}
+
+func (w *failOnSecondWriter) Write(p []byte) (int, error) {
+	w.calls++
+	if w.calls == 2 {
+		return 0, w.err
+	}
+	return len(p), nil
+}
+
+func TestFragmentWriterNoTrailingSleepAndErrorCount(t *testing.T) {
+	// Packet-range mode: 200ms interval, 1 chunk -> must not sleep after final fragment.
+	fw := &FragmentWriter{
+		fragment: &Fragment{
+			PacketsFrom: 1,
+			PacketsTo:   1,
+			LengthMin:   10,
+			LengthMax:   10,
+			IntervalMin: 200,
+			IntervalMax: 200,
+		},
+		writer: &bytes.Buffer{},
+	}
+	start := time.Now()
+	if n, err := fw.Write([]byte("12345")); err != nil || n != 5 {
+		t.Fatalf("Write = (%d, %v), want (5, nil)", n, err)
+	}
+	if elapsed := time.Since(start); elapsed > 100*time.Millisecond {
+		t.Fatalf("unexpected trailing sleep: %v", elapsed)
+	}
+
+	// tlshello mode: error on 2nd fragment must not sleep and must return written bytes > 0.
+	wantErr := errors.New("write failed")
+	// TLS record header: type 22 (handshake), version 3.1, length 10.
+	tlsPkt := append([]byte{22, 3, 1, 0, 10}, bytes.Repeat([]byte{'a'}, 10)...)
+	fwTLS := &FragmentWriter{
+		fragment: &Fragment{
+			PacketsFrom: 0,
+			PacketsTo:   1,
+			LengthMin:   5,
+			LengthMax:   5,
+			IntervalMin: 200,
+			IntervalMax: 200,
+		},
+		writer: &failOnSecondWriter{err: wantErr},
+	}
+	start = time.Now()
+	n, err := fwTLS.Write(tlsPkt)
+	if !errors.Is(err, wantErr) || n != 10 {
+		t.Fatalf("tlshello Write = (%d, %v), want (10, %v)", n, err, wantErr)
+	}
+	// Only 1 sleep allowed between fragment 1 and fragment 2 (200ms), NOT a 2nd sleep after error.
+	if elapsed := time.Since(start); elapsed > 350*time.Millisecond {
+		t.Fatalf("slept after write error: %v", elapsed)
+	}
+}
+
