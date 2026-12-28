@@ -6,6 +6,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/signal"
@@ -93,7 +94,9 @@ type ServerUDPSession struct {
 
 	manager     *UDPSessionManager
 	link        atomic.Pointer[transport.Link]
-	timer       *signal.ActivityTimer
+	timer       atomic.Pointer[signal.ActivityTimer]
+	closed      bool
+	initDone    chan struct{}
 	currentConn atomic.Value // stores stat.Connection
 }
 
@@ -191,7 +194,10 @@ func (m *UDPSessionManager) Delete(sessionID uint64) {
 }
 
 func (m *UDPSessionManager) EncodeServerPacket(method *CipherMethod, psk []byte, clientSessionID uint64, dest net.Destination, payload []byte) ([]byte, error) {
-	sessionItem := m.GetOrCreate(clientSessionID)
+	sessionItem := m.Get(clientSessionID)
+	if sessionItem == nil {
+		return nil, errors.New("UDP session not found or expired")
+	}
 	if err := sessionItem.EnsureServerState(method, psk); err != nil {
 		return nil, err
 	}

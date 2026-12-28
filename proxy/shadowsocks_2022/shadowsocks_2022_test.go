@@ -20,7 +20,11 @@ import (
 	"github.com/xtls/xray-core/common/serial"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/core"
+	"github.com/xtls/xray-core/features/policy"
+	"github.com/xtls/xray-core/features/routing"
 	. "github.com/xtls/xray-core/proxy/shadowsocks_2022"
+	"github.com/xtls/xray-core/transport"
+	"github.com/xtls/xray-core/transport/pipe"
 )
 
 func newTestContext() context.Context {
@@ -494,5 +498,125 @@ func TestClientUDPSessionMultiDestination(t *testing.T) {
 				t.Fatal("reply payload 2 mismatch")
 			}
 		})
+	}
+}
+
+type blockingUDPDispatcher struct {
+	entered chan struct{}
+	release chan struct{}
+	link    *transport.Link
+}
+
+func (d *blockingUDPDispatcher) Type() interface{} { return routing.DispatcherType() }
+func (d *blockingUDPDispatcher) Start() error      { return nil }
+func (d *blockingUDPDispatcher) Close() error      { return nil }
+func (d *blockingUDPDispatcher) Dispatch(ctx context.Context, dest net.Destination) (*transport.Link, error) {
+	close(d.entered)
+	<-d.release
+	return d.link, nil
+}
+func (d *blockingUDPDispatcher) DispatchLink(ctx context.Context, dest net.Destination, link *transport.Link) error {
+	return nil
+}
+
+type staticPolicyManager struct {
+	idle time.Duration
+}
+
+func (m staticPolicyManager) Type() interface{} { return policy.ManagerType() }
+func (m staticPolicyManager) Start() error      { return nil }
+func (m staticPolicyManager) Close() error      { return nil }
+func (m staticPolicyManager) ForLevel(uint32) policy.Session {
+	p := policy.SessionDefault()
+	p.Timeouts.ConnectionIdle = m.idle
+	return p
+}
+func (m staticPolicyManager) ForSystem() policy.System { return policy.System{} }
+
+func TestUDPSessionManagerEncodeServerPacketDoesNotResurrect(t *testing.T) {
+	method, err := GetCipherMethod(MethodAES128GCM)
+	common.Must(err)
+	psk := make([]byte, method.KeySaltLength)
+	mgr := NewUDPSessionManager(time.Minute)
+
+	const sid = uint64(42)
+	mgr.GetOrCreate(sid)
+	mgr.Delete(sid)
+
+	_, err = mgr.EncodeServerPacket(method, psk, sid, net.UDPDestination(net.LocalHostIP, 53), []byte("late"))
+	if err == nil {
+		t.Fatal("expected error encoding server packet for evicted session")
+	}
+	if mgr.Get(sid) != nil {
+		t.Fatal("evicted session was resurrected by EncodeServerPacket")
+	}
+}
+
+func TestServerUDPSessionCloseDuringDispatchInterruptsLink(t *testing.T) {
+	inR, inW := pipe.New()
+	outR, outW := pipe.New()
+	disp := &blockingUDPDispatcher{
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+		link:    &transport.Link{Reader: outR, Writer: inW},
+	}
+
+	c1, c2 := gonet.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+
+	mgr := NewUDPSessionManager(time.Minute)
+	sess := mgr.GetOrCreate(7)
+	dest := net.UDPDestination(net.LocalHostIP, 53)
+
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := sess.EnsureLink(newTestContext(), c1, dest, disp, staticPolicyManager{idle: time.Minute}, nil)
+		errCh <- err
+	}()
+
+	<-disp.entered
+	sess.Close()
+	close(disp.release)
+
+	err := <-errCh
+	if err == nil {
+		t.Fatal("expected EnsureLink to fail when closed during Dispatch")
+	}
+
+	if err := inW.WriteMultiBuffer(buf.MultiBuffer{buf.FromBytes([]byte("x"))}); err == nil {
+		t.Fatal("expected dispatched link writer to be interrupted")
+	}
+	if _, err := inR.ReadMultiBuffer(); err == nil {
+		t.Fatal("expected interrupted pipe reader error")
+	}
+	_ = outW.Close()
+}
+
+func TestServerUDPSessionZeroIdleTimeoutDoesNotDeadlock(t *testing.T) {
+	_, inW := pipe.New()
+	outR, outW := pipe.New()
+	defer outW.Close()
+	disp := &blockingUDPDispatcher{
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+		link:    &transport.Link{Reader: outR, Writer: inW},
+	}
+	close(disp.release)
+
+	c1, c2 := gonet.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+
+	mgr := NewUDPSessionManager(time.Minute)
+	sess := mgr.GetOrCreate(9)
+	dest := net.UDPDestination(net.LocalHostIP, 53)
+
+	_, err := sess.EnsureLink(newTestContext(), c1, dest, disp, staticPolicyManager{idle: 0}, nil)
+	if err == nil {
+		t.Fatal("expected error for ConnectionIdle == 0")
+	}
+	if mgr.Get(9) != nil {
+		t.Fatal("expected session deleted for ConnectionIdle == 0")
 	}
 }

@@ -8,6 +8,7 @@ import (
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/log"
 	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/common/signal"
 	"github.com/xtls/xray-core/features/policy"
@@ -19,7 +20,9 @@ import (
 
 func (s *ServerUDPSession) UpdateConn(conn stat.Connection) {
 	s.currentConn.Store(conn)
-	s.timer.Update()
+	if timer := s.timer.Load(); timer != nil {
+		timer.Update()
+	}
 }
 
 func (s *ServerUDPSession) WriteToClient(b []byte) error {
@@ -36,10 +39,16 @@ func (s *ServerUDPSession) WriteToClient(b []byte) error {
 }
 
 func (s *ServerUDPSession) Close() {
-	if s.timer != nil {
-		s.timer.SetTimeout(0)
+	s.Lock()
+	s.closed = true
+	timer := s.timer.Load()
+	link := s.link.Load()
+	s.Unlock()
+
+	if timer != nil {
+		timer.SetTimeout(0)
 	}
-	if link := s.link.Load(); link != nil {
+	if link != nil {
 		common.Interrupt(link.Reader)
 		common.Interrupt(link.Writer)
 	}
@@ -53,15 +62,36 @@ func (s *ServerUDPSession) EnsureLink(
 	policyManager policy.Manager,
 	responseEncoder func(dest net.Destination, payload []byte) ([]byte, error),
 ) (*transport.Link, error) {
-	s.Lock()
-	defer s.Unlock()
-
-	if link := s.link.Load(); link != nil {
-		s.UpdateConn(conn)
-		return link, nil
+	var initDone chan struct{}
+	var user *protocol.MemoryUser
+	for {
+		s.Lock()
+		if s.closed {
+			s.Unlock()
+			return nil, errors.New("UDP session closed")
+		}
+		if link := s.link.Load(); link != nil {
+			s.currentConn.Store(conn)
+			timer := s.timer.Load()
+			s.Unlock()
+			if timer != nil {
+				timer.Update()
+			}
+			return link, nil
+		}
+		if s.initDone != nil {
+			wait := s.initDone
+			s.Unlock()
+			<-wait
+			continue
+		}
+		initDone = make(chan struct{})
+		s.initDone = initDone
+		s.currentConn.Store(conn)
+		user = s.User
+		s.Unlock()
+		break
 	}
-
-	s.currentConn.Store(conn)
 
 	// UDP Session might travel across multiple connections
 	// don't bind its lifetime to a parent context
@@ -69,16 +99,16 @@ func (s *ServerUDPSession) EnsureLink(
 	inbound := session.InboundFromContext(sessCtx)
 	if inbound != nil {
 		newInbound := *inbound
-		if s.User != nil {
-			newInbound.User = s.User
+		if user != nil {
+			newInbound.User = user
 		}
 		sessCtx = session.ContextWithInbound(sessCtx, &newInbound)
 	}
 	var email string
 	var level uint32
-	if s.User != nil {
-		email = s.User.Email
-		level = s.User.Level
+	if user != nil {
+		email = user.Email
+		level = user.Level
 	}
 	sessCtx = log.ContextWithAccessMessage(sessCtx, &log.AccessMessage{
 		From:   conn.RemoteAddr(),
@@ -90,20 +120,43 @@ func (s *ServerUDPSession) EnsureLink(
 	link, err := dispatcher.Dispatch(sessCtx, dest)
 	if err != nil {
 		cancel()
+		s.Lock()
+		s.initDone = nil
+		s.Unlock()
+		close(initDone)
 		return nil, err
 	}
 
-	sessionPolicy := policyManager.ForLevel(level)
-	s.timer = signal.CancelAfterInactivity(sessCtx, func() {
+	idleTimeout := policyManager.ForLevel(level).Timeouts.ConnectionIdle
+	s.Lock()
+	if s.closed || idleTimeout <= 0 {
+		s.closed = true
+		s.initDone = nil
+		s.Unlock()
+		close(initDone)
+		if idleTimeout <= 0 && s.manager != nil {
+			s.manager.Delete(s.SessionID)
+		}
+		common.Interrupt(link.Reader)
+		common.Interrupt(link.Writer)
+		cancel()
+		return nil, errors.New("UDP session closed")
+	}
+
+	timer := signal.CancelAfterInactivity(sessCtx, func() {
 		if s.manager != nil {
 			s.manager.Delete(s.SessionID)
 		}
 		s.Close()
 		cancel()
-	}, sessionPolicy.Timeouts.ConnectionIdle)
+	}, idleTimeout)
+	s.timer.Store(timer)
 	s.link.Store(link)
+	s.initDone = nil
+	s.Unlock()
+	close(initDone)
 
-	go handleUDPResponse(s, link, dest, responseEncoder)
+	go handleUDPResponse(s, link, timer, dest, responseEncoder)
 	return link, nil
 }
 
@@ -116,14 +169,14 @@ func ResetTCPConn(conn net.Conn) {
 	}
 }
 
-func handleUDPResponse(s *ServerUDPSession, link *transport.Link, fallbackDest net.Destination, encode func(dest net.Destination, payload []byte) ([]byte, error)) {
-	defer s.timer.SetTimeout(0)
+func handleUDPResponse(s *ServerUDPSession, link *transport.Link, timer *signal.ActivityTimer, fallbackDest net.Destination, encode func(dest net.Destination, payload []byte) ([]byte, error)) {
+	defer timer.SetTimeout(0)
 	for {
 		resMb, err := link.Reader.ReadMultiBuffer()
 		if err != nil {
 			return
 		}
-		s.timer.Update()
+		timer.Update()
 		for i, rb := range resMb {
 			b := rb.Bytes()
 			if encode != nil {
