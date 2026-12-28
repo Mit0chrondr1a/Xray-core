@@ -100,3 +100,27 @@ func TestStateStoreExpiresEntries(t *testing.T) {
 		t.Fatal("expected expired state entry to be removed")
 	}
 }
+
+func TestStateStoreSlidesTTLOnActiveGetAndTouch(t *testing.T) {
+	store := newStateStore(40 * time.Millisecond)
+	store.set("a", map[string][]byte{"txid": {0x07}})
+
+	for range 5 {
+		time.Sleep(20 * time.Millisecond)
+		if _, ok := store.get("a"); !ok {
+			t.Fatal("expected active get to slide TTL and keep entry alive")
+		}
+	}
+	for range 3 {
+		time.Sleep(20 * time.Millisecond)
+		store.touch("a")
+	}
+	if _, ok := store.get("a"); !ok {
+		t.Fatal("expected touch to slide TTL and keep entry alive")
+	}
+
+	time.Sleep(60 * time.Millisecond)
+	if _, ok := store.get("a"); ok {
+		t.Fatal("expected idle entry to expire after TTL")
+	}
+}

@@ -26,6 +26,7 @@ func newStateStore(ttl time.Duration) *stateStore {
 }
 
 func (s *stateStore) get(key string) (map[string][]byte, bool) {
+	now := time.Now()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -33,11 +34,35 @@ func (s *stateStore) get(key string) (map[string][]byte, bool) {
 	if !ok {
 		return nil, false
 	}
-	if !entry.expiresAt.IsZero() && time.Now().After(entry.expiresAt) {
+	if !entry.expiresAt.IsZero() && now.After(entry.expiresAt) {
 		delete(s.entries, key)
 		return nil, false
 	}
+	if s.ttl > 0 {
+		entry.expiresAt = now.Add(s.ttl)
+		s.entries[key] = entry
+	}
 	return cloneVars(entry.vars), true
+}
+
+func (s *stateStore) touch(key string) {
+	if s == nil || s.ttl <= 0 {
+		return
+	}
+	now := time.Now()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	entry, ok := s.entries[key]
+	if !ok {
+		return
+	}
+	if !entry.expiresAt.IsZero() && now.After(entry.expiresAt) {
+		delete(s.entries, key)
+		return
+	}
+	entry.expiresAt = now.Add(s.ttl)
+	s.entries[key] = entry
 }
 
 func (s *stateStore) set(key string, vars map[string][]byte) {
