@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/apernet/quic-go/congestion"
+	"github.com/apernet/quic-go/monotime"
 	"github.com/stretchr/testify/require"
 )
 
@@ -128,3 +129,21 @@ func TestParseProfile(t *testing.T) {
 	_, err = ParseProfile("turbo")
 	require.EqualError(t, err, `unsupported BBR profile "turbo"`)
 }
+
+func TestMaxAckHeightTrackerPreservesRoundOnBandwidthIncrease(t *testing.T) {
+	tracker := newMaxAckHeightTracker(10)
+	tracker.SetReduceExtraAckedOnBandwidthIncrease(true)
+	t0 := monotime.Time(1_000_000_000)
+	// First call starts epoch at round 20 (bandwidth is bits per second).
+	tracker.Update(80_000, true, 20, 1, 0, t0, 1000)
+	// Second call computes extraAckedEvent at round 20 (epochBytes=1000 > expected=100 -> new bytesAcked=2000).
+	extra := tracker.Update(80_000, true, 20, 2, 1, t0+10_000_000, 1000)
+	require.Greater(t, extra, congestion.ByteCount(0))
+	require.Equal(t, roundTripCount(20), tracker.maxAckHeightFilter.GetBest().round)
+	// Reinsertion on bandwidth increase at round 21 (100_000 bps -> 125 bytes/10ms, 250 bytes/20ms):
+	// reinserted round-20 event (2000-125=1875) > new round-21 event (2010-250=1760),
+	// so round 20 must remain best instead of expiring as round 0.
+	tracker.Update(100_000, true, 21, 3, 2, t0+20_000_000, 10)
+	require.Equal(t, roundTripCount(20), tracker.maxAckHeightFilter.GetBest().round)
+}
+
