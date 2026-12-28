@@ -151,3 +151,131 @@ func TestUDPHopConn_RepeatExpiredReadAndClearRace(t *testing.T) {
 	}()
 	wg.Wait()
 }
+
+func TestUDPHopConn_SoleReaderFatalExitUnblocksReadFrom(t *testing.T) {
+	var rawPC xnet.PacketConn
+	dialer := &finalmask.Dialer{
+		DialUDP: func(dest xnet.Destination) (xnet.Conn, error) {
+			pc, err := xnet.ListenUDP("udp", &xnet.UDPAddr{IP: xnet.LocalHostIP.IP(), Port: 0})
+			if err != nil {
+				return nil, err
+			}
+			rawPC = pc
+			return &xnet.PacketConnWrapper{
+				PacketConn: pc,
+				Dest:       &xnet.UDPAddr{IP: dest.Address.IP(), Port: int(dest.Port)},
+			}, nil
+		},
+	}
+
+	dest := xnet.UDPDestination(xnet.LocalHostIP, 12345)
+	cfg := &Config{IntervalMin: 5, IntervalMax: 5, Local: false}
+	conn, err := NewUDPHopConn(cfg, &dest, dialer)
+	if err != nil {
+		t.Fatalf("NewUDPHopConn error = %v", err)
+	}
+	defer conn.Close()
+
+	readErr := make(chan error, 1)
+	go func() {
+		var buf [64]byte
+		_, _, err := conn.ReadFrom(buf[:])
+		readErr <- err
+	}()
+
+	time.Sleep(15 * time.Millisecond)
+	_ = rawPC.Close()
+
+	select {
+	case err := <-readErr:
+		if err == nil {
+			t.Fatal("expected non-nil error when sole reader exits fatally")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("ReadFrom hung after sole reader exited fatally")
+	}
+}
+
+type closeTrackingPacketConn struct {
+	xnet.PacketConn
+	closedCh  chan struct{}
+	closeOnce sync.Once
+}
+
+func (c *closeTrackingPacketConn) Close() error {
+	c.closeOnce.Do(func() { close(c.closedCh) })
+	return c.PacketConn.Close()
+}
+
+func TestUDPHopConn_HopDialDoesNotBlockWriteOrClose(t *testing.T) {
+	var dials atomic.Int32
+	secondDialEntered := make(chan struct{})
+	releaseSecondDial := make(chan struct{})
+	var secondPC *closeTrackingPacketConn
+
+	dialer := &finalmask.Dialer{
+		DialUDP: func(dest xnet.Destination) (xnet.Conn, error) {
+			n := dials.Add(1)
+			if n == 2 {
+				close(secondDialEntered)
+				<-releaseSecondDial
+			}
+			pc, err := xnet.ListenUDP("udp", &xnet.UDPAddr{IP: xnet.LocalHostIP.IP(), Port: 0})
+			if err != nil {
+				return nil, err
+			}
+			wrapped := &closeTrackingPacketConn{PacketConn: pc, closedCh: make(chan struct{})}
+			if n == 2 {
+				secondPC = wrapped
+			}
+			return &xnet.PacketConnWrapper{
+				PacketConn: wrapped,
+				Dest:       &xnet.UDPAddr{IP: dest.Address.IP(), Port: int(dest.Port)},
+			}, nil
+		},
+	}
+
+	dest := xnet.UDPDestination(xnet.LocalHostIP, 12345)
+	cfg := &Config{IntervalMin: 5, IntervalMax: 5, Local: true}
+	conn, err := NewUDPHopConn(cfg, &dest, dialer)
+	if err != nil {
+		t.Fatalf("NewUDPHopConn error = %v", err)
+	}
+	hopConn := conn.(*udpHopConn)
+
+	hopDone := make(chan struct{})
+	go func() {
+		defer close(hopDone)
+		hopConn.hop()
+	}()
+
+	<-secondDialEntered
+
+	// WriteTo must not stall waiting on hop()'s DialUDP.
+	if _, err := conn.WriteTo([]byte("hi"), nil); err != nil {
+		t.Fatalf("WriteTo blocked or failed during hop dial: %v", err)
+	}
+
+	// Close must complete promptly without waiting for the blocked dial.
+	closeDone := make(chan error, 1)
+	go func() {
+		closeDone <- conn.Close()
+	}()
+	select {
+	case err := <-closeDone:
+		if err != nil {
+			t.Fatalf("Close error = %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Close stalled waiting for hop dial")
+	}
+
+	close(releaseSecondDial)
+	<-hopDone
+
+	select {
+	case <-secondPC.closedCh:
+	case <-time.After(time.Second):
+		t.Fatal("late-dialed socket after Close was not closed")
+	}
+}
