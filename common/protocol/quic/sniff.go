@@ -82,6 +82,7 @@ func SniffQUIC(b []byte) (*SniffHeader, error) {
 
 	// Crypto data separated across packets
 	cryptoLen := int32(0)
+	cryptoContig := int32(0)
 	cryptoDataBuf := buf.NewWithSize(32767)
 	defer cryptoDataBuf.Release()
 	cache := buf.New()
@@ -268,6 +269,9 @@ func SniffQUIC(b []byte) (*SniffHeader, error) {
 				if _, err := buffer.Read(cryptoDataBuf.BytesRange(offset, currentCryptoLen)); err != nil { // Field: Crypto Data
 					return nil, io.ErrUnexpectedEOF
 				}
+				if offset <= cryptoContig && currentCryptoLen > cryptoContig {
+					cryptoContig = currentCryptoLen
+				}
 			case 0x1c: // CONNECTION_CLOSE frame, only 0x1c is permitted in initial packet
 				if _, err = readShortQUICVarint(buffer); err != nil { // Field: Error Code
 					return nil, io.ErrUnexpectedEOF
@@ -291,13 +295,28 @@ func SniffQUIC(b []byte) (*SniffHeader, error) {
 
 		tlsHdr := &ptls.SniffHeader{}
 		err = ptls.ReadClientHello(cryptoDataBuf.BytesRange(0, cryptoLen), tlsHdr)
-		if err != nil {
-			// The crypto data may have not been fully recovered in current packets,
-			// So we continue to sniff rest packets.
-			b = restPayload
-			continue
+		if err == nil {
+			return &SniffHeader{domain: tlsHdr.Domain()}, nil
 		}
-		return &SniffHeader{domain: tlsHdr.Domain()}, nil
+		if cryptoContig >= 4 && cryptoDataBuf.Byte(0) == 0x01 {
+			msgLen := int32(4) + (int32(cryptoDataBuf.Byte(1))<<16 | int32(cryptoDataBuf.Byte(2))<<8 | int32(cryptoDataBuf.Byte(3)))
+			if cryptoContig >= msgLen {
+				if msgLen < cryptoLen {
+					if err2 := ptls.ReadClientHello(cryptoDataBuf.BytesRange(0, msgLen), tlsHdr); err2 == nil {
+						return &SniffHeader{domain: tlsHdr.Domain()}, nil
+					} else {
+						err = err2
+					}
+				}
+				if err != protocol.ErrProtoNeedMoreData {
+					return nil, err
+				}
+			}
+		}
+		// The crypto data may have not been fully recovered in current packets,
+		// So we continue to sniff rest packets.
+		b = restPayload
+		continue
 	}
 	if !sawInitial {
 		return nil, errNotQUICInitial
