@@ -114,6 +114,14 @@ func (server *Instance) IsRunning() bool {
 	return server.running.Load()
 }
 
+// Context returns the lifecycle context of the Instance, which is canceled when Close is called.
+func (server *Instance) Context() context.Context {
+	if server == nil || server.ctx == nil {
+		return context.Background()
+	}
+	return server.ctx
+}
+
 func AddInboundHandler(server *Instance, config *InboundHandlerConfig) error {
 	inboundManager := server.GetFeature(inbound.ManagerType()).(inbound.Manager)
 	rawHandler, err := CreateObject(server, config)

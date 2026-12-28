@@ -45,9 +45,10 @@ type dialerConf struct {
 }
 
 type dialerEntry struct {
-	conn       *grpc.ClientConn
-	instance   *core.Instance
-	wasRunning bool
+	conn        *grpc.ClientConn
+	instance    *core.Instance
+	wasRunning  bool
+	stopCleanup func() bool
 }
 
 var (
@@ -60,11 +61,24 @@ func pruneDialerEntriesLocked() {
 		if e.instance == nil {
 			continue
 		}
+		if e.instance.Context().Err() != nil {
+			if e.stopCleanup != nil {
+				e.stopCleanup()
+			}
+			if e.conn != nil {
+				_ = e.conn.Close()
+			}
+			delete(globalDialerMap, k)
+			continue
+		}
 		if e.instance.IsRunning() {
 			e.wasRunning = true
 		} else if e.wasRunning {
+			if e.stopCleanup != nil {
+				e.stopCleanup()
+			}
 			if e.conn != nil {
-				e.conn.Close()
+				_ = e.conn.Close()
 			}
 			delete(globalDialerMap, k)
 		}
@@ -225,11 +239,33 @@ func getGrpcClient(ctx context.Context, dest net.Destination, streamSettings *in
 		setUserAgent(conn, userAgent)
 		conn.Connect()
 		inst := core.FromContext(ctx)
-		globalDialerMap[key] = &dialerEntry{
+		if inst != nil && inst.Context().Err() != nil {
+			_ = conn.Close()
+			return nil, inst.Context().Err()
+		}
+		if old := globalDialerMap[key]; old != nil && old.stopCleanup != nil {
+			old.stopCleanup()
+		}
+		entry := &dialerEntry{
 			conn:       conn,
 			instance:   inst,
 			wasRunning: inst != nil && inst.IsRunning(),
 		}
+		if inst != nil {
+			entry.stopCleanup = context.AfterFunc(inst.Context(), func() {
+				globalDialerAccess.Lock()
+				if globalDialerMap[key] == entry {
+					delete(globalDialerMap, key)
+					globalDialerAccess.Unlock()
+					if entry.conn != nil {
+						_ = entry.conn.Close()
+					}
+					return
+				}
+				globalDialerAccess.Unlock()
+			})
+		}
+		globalDialerMap[key] = entry
 	}
 	return conn, err
 }

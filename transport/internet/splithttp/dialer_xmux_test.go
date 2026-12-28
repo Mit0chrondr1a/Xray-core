@@ -11,6 +11,7 @@ import (
 
 	"github.com/xtls/xray-core/common/buf"
 	xnet "github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/transport/internet"
 )
 
@@ -230,4 +231,37 @@ func TestDialPacketUpPumpFailureInterruptsBlockedWriter(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatal("Write() did not fail after upload pump exited")
+}
+
+func TestGlobalDialerEntryCleanedUpOnInstanceClose(t *testing.T) {
+	inst, err := core.New(&core.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.WithValue(context.Background(), core.XrayKey(1), inst)
+	dest := xnet.TCPDestination(xnet.LocalHostIP, 12350)
+	settings := &internet.MemoryStreamConfig{
+		ProtocolName:     protocolName,
+		ProtocolSettings: &Config{},
+	}
+
+	client, xmuxClient := getHTTPClient(ctx, dest, settings)
+	xmuxClient.DoneRunning()
+
+	if err := inst.Close(); err != nil {
+		t.Fatalf("inst.Close err = %v", err)
+	}
+
+	key := dialerConf{dest, settings}
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		globalDialerAccess.Lock()
+		_, exists := globalDialerMap[key]
+		globalDialerAccess.Unlock()
+		if !exists && client.IsClosed() {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("splithttp dialer entry was not cleaned up on Instance.Close (closed=%v)", client.IsClosed())
 }

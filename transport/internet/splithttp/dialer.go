@@ -41,9 +41,10 @@ type dialerConf struct {
 }
 
 type dialerEntry struct {
-	xmux       *XmuxManager
-	instance   *core.Instance
-	wasRunning bool
+	xmux        *XmuxManager
+	instance    *core.Instance
+	wasRunning  bool
+	stopCleanup func() bool
 }
 
 var (
@@ -59,9 +60,20 @@ func pruneDialerEntriesLocked() {
 		if e.instance == nil {
 			continue
 		}
+		if e.instance.Context().Err() != nil {
+			if e.stopCleanup != nil {
+				e.stopCleanup()
+			}
+			e.xmux.CloseAll()
+			delete(globalDialerMap, k)
+			continue
+		}
 		if e.instance.IsRunning() {
 			e.wasRunning = true
 		} else if e.wasRunning {
+			if e.stopCleanup != nil {
+				e.stopCleanup()
+			}
 			e.xmux.CloseAll()
 			delete(globalDialerMap, k)
 		}
@@ -98,6 +110,16 @@ func getHTTPClient(ctx context.Context, dest net.Destination, streamSettings *in
 			xmux:       xmuxManager,
 			instance:   inst,
 			wasRunning: inst != nil && inst.IsRunning(),
+		}
+		if inst != nil {
+			entry.stopCleanup = context.AfterFunc(inst.Context(), func() {
+				globalDialerAccess.Lock()
+				if globalDialerMap[key] == entry {
+					entry.xmux.CloseAll()
+					delete(globalDialerMap, key)
+				}
+				globalDialerAccess.Unlock()
+			})
 		}
 		globalDialerMap[key] = entry
 	}
