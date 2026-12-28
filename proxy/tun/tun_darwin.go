@@ -28,6 +28,7 @@ const (
 	defaultDarwinGateway = "169.254.10.1/30"
 	utunHeaderSize       = 4
 	UTUN_OPT_IFNAME      = 2
+	waitKqueueWakeIdent  = 1
 )
 
 const (
@@ -83,6 +84,7 @@ func (t *DarwinTun) SetUpdater(u *InterfaceUpdater) {
 // synchronized with acquire/release semantics), which is sufficient since
 // Wait()'s Kevent call itself is what's being raced, not a fd read/write.
 type waitKqueue struct {
+	mu     sync.RWMutex
 	fd     int
 	closed atomic.Bool
 	once   sync.Once
@@ -97,11 +99,18 @@ func newWaitKqueue(fd int) *waitKqueue {
 	if err != nil {
 		return nil
 	}
-	_, err = unix.Kevent(kq, []unix.Kevent_t{{
-		Ident:  uint64(fd),
-		Filter: unix.EVFILT_READ,
-		Flags:  unix.EV_ADD | unix.EV_ENABLE,
-	}}, nil, nil)
+	_, err = unix.Kevent(kq, []unix.Kevent_t{
+		{
+			Ident:  uint64(fd),
+			Filter: unix.EVFILT_READ,
+			Flags:  unix.EV_ADD | unix.EV_ENABLE,
+		},
+		{
+			Ident:  waitKqueueWakeIdent,
+			Filter: unix.EVFILT_USER,
+			Flags:  unix.EV_ADD | unix.EV_CLEAR,
+		},
+	}, nil, nil)
 	if err != nil {
 		_ = unix.Close(kq)
 		return nil
@@ -123,27 +132,44 @@ func (w *waitKqueue) wait(timeout time.Duration) (ok bool) {
 	if w.closed.Load() {
 		return false
 	}
-	events := make([]unix.Kevent_t, 1)
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	if w.closed.Load() {
+		return false
+	}
+	var events [2]unix.Kevent_t
 	ts := unix.NsecToTimespec(timeout.Nanoseconds())
-	_, err := unix.Kevent(w.fd, nil, events, &ts)
+	n, err := unix.Kevent(w.fd, nil, events[:], &ts)
 	if err != nil {
 		return errors.Is(err, unix.EINTR)
 	}
-	return true
+	for i := range n {
+		if events[i].Filter == unix.EVFILT_USER {
+			return false
+		}
+	}
+	return !w.closed.Load()
 }
 
 // close marks the kqueue as unusable (so any Wait() call that hasn't yet
-// entered the kevent syscall bails out instead) and closes the underlying
-// fd exactly once, regardless of how many times close is called or
-// whether it races a Wait() already inside its kevent syscall (that call
-// either completes against the still-open fd or returns an error safely
-// -- either way, no other goroutine can be handed this fd number in
-// between the atomic flag flip and the actual close, since nothing else
-// in this type ever creates a new kqueue with the same field).
+// entered the kevent syscall bails out instead), triggers the EVFILT_USER
+// event to wake any blocked Wait(), waits for in-flight Kevent calls via
+// w.mu.Lock(), and closes the underlying fd exactly once.
 func (w *waitKqueue) close() {
 	w.once.Do(func() {
 		w.closed.Store(true)
-		_ = unix.Close(w.fd)
+		_, _ = unix.Kevent(w.fd, []unix.Kevent_t{{
+			Ident:  waitKqueueWakeIdent,
+			Filter: unix.EVFILT_USER,
+			Fflags: unix.NOTE_TRIGGER,
+		}}, nil, nil)
+		w.mu.Lock()
+		fd := w.fd
+		w.fd = -1
+		w.mu.Unlock()
+		if fd >= 0 {
+			_ = unix.Close(fd)
+		}
 	})
 }
 
@@ -338,8 +364,8 @@ func (t *DarwinTun) Wait() {
 		// returned true for both of those cases above). Stop trusting
 		// this kqueue for the rest of this DarwinTun's lifetime instead of
 		// re-attempting a syscall that's already shown it won't succeed.
+		// Keep t.waitKq pointer immutable after NewTun to avoid racing Close().
 		t.waitKq.close()
-		t.waitKq = nil
 	}
 	// Reviewer feedback (XTLS/Xray-core#6580): procyield here is the same
 	// busy-spin this whole change exists to remove, just gated behind an
