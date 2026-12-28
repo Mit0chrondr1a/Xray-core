@@ -17,14 +17,22 @@ import (
 type OutboundListener struct {
 	buffer chan net.Conn
 	done   *done.Instance
+	mu     sync.Mutex
+	closed bool
 }
 
 func (l *OutboundListener) add(conn net.Conn) {
+	l.mu.Lock()
+	if l.closed || l.done.Done() {
+		l.mu.Unlock()
+		conn.Close()
+		return
+	}
 	select {
 	case l.buffer <- conn:
-	case <-l.done.Wait():
-		conn.Close()
+		l.mu.Unlock()
 	default:
+		l.mu.Unlock()
 		conn.Close()
 	}
 }
@@ -41,15 +49,22 @@ func (l *OutboundListener) Accept() (net.Conn, error) {
 
 // Close implements net.Listener.
 func (l *OutboundListener) Close() error {
+	l.mu.Lock()
+	l.closed = true
 	common.Must(l.done.Close())
+	var drained []net.Conn
 L:
 	for {
 		select {
 		case c := <-l.buffer:
-			c.Close()
+			drained = append(drained, c)
 		default:
 			break L
 		}
+	}
+	l.mu.Unlock()
+	for _, c := range drained {
+		c.Close()
 	}
 	return nil
 }

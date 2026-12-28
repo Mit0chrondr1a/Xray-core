@@ -1,8 +1,14 @@
 package metrics
 
 import (
+	"context"
+	gonet "net"
 	"testing"
 	"time"
+
+	"github.com/xtls/xray-core/common/signal/done"
+	"github.com/xtls/xray-core/transport"
+	"github.com/xtls/xray-core/transport/pipe"
 )
 
 // TestMetricsServerWriteTimeout verifies that the HTTP server configuration
@@ -51,3 +57,38 @@ func TestMetricsServerWriteTimeout(t *testing.T) {
 	t.Logf("Server timeouts verified: WriteTimeout=%v ReadHeaderTimeout=%v ReadTimeout=%v IdleTimeout=%v MaxHeaderBytes=%d",
 		expectedWriteTimeout, expectedReadHeaderTimeout, expectedReadTimeout, expectedIdleTimeout, expectedMaxHeaderBytes)
 }
+
+func TestOutboundListenerAddAfterCloseDoesNotHangDispatch(t *testing.T) {
+	l := &OutboundListener{
+		buffer: make(chan gonet.Conn, 4),
+		done:   done.New(),
+	}
+	co := &Outbound{
+		tag:      "metrics",
+		listener: l,
+	}
+
+	if err := l.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	for i := 0; i < 20; i++ {
+		r1, w1 := pipe.New()
+		r2, w2 := pipe.New()
+		finished := make(chan struct{})
+		go func() {
+			co.Dispatch(context.Background(), &transport.Link{Reader: r1, Writer: w2})
+			close(finished)
+		}()
+		select {
+		case <-finished:
+		case <-time.After(time.Second):
+			_ = w1.Close()
+			r2.Interrupt()
+			t.Fatalf("Dispatch hung after OutboundListener.Close on iteration %d", i)
+		}
+		_ = w1.Close()
+		r2.Interrupt()
+	}
+}
+
