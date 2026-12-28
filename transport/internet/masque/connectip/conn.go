@@ -74,15 +74,18 @@ type Conn struct {
 	str         requestStream
 	h3          http3Stream
 	datagrams   chan []byte
-	writeMu     sync.Mutex
-	writeNotify chan struct{}
-	writeDone   chan error
+	writeMu      sync.Mutex
+	streamClosed bool
+	writeNotify  chan struct{}
+	writeDone    chan error
 
 	assignedAddressUpdates chan []AssignedAddress
 	addressRequests        chan *addressRequestCapsule
 	availableRouteUpdates  chan []IPRoute
 
 	mu                   sync.Mutex
+	datagramWriting      bool
+	datagramAborted      bool
 	queuedWrites         []streamWrite
 	peerAddresses        []netip.Prefix
 	localRoutes          []IPRoute
@@ -333,7 +336,10 @@ func (c *Conn) queueWrite(w streamWrite) error {
 }
 
 func (c *Conn) queueFin() {
-	c.str.SetWriteDeadline(time.Now())
+	if c.datagramWriting {
+		c.datagramAborted = true
+		c.str.SetWriteDeadline(time.Now())
+	}
 	c.queuedWrites = append(c.queuedWrites, streamWrite{Fin: true})
 	c.notifyWriter()
 }
@@ -447,9 +453,9 @@ func (c *Conn) writeToStream() error {
 			c.mu.Unlock()
 
 			if w.Fin {
-				return c.str.Close()
+				return c.closeStream()
 			}
-			if err := c.write(w.Data); err != nil {
+			if err := c.writeCapsule(w.Data); err != nil {
 				return err
 			}
 		}
@@ -457,10 +463,57 @@ func (c *Conn) writeToStream() error {
 	return c.closeErr
 }
 
-func (c *Conn) write(b []byte) error {
+func (c *Conn) writeCapsule(b []byte) error {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
+	if c.streamClosed {
+		return net.ErrClosed
+	}
 	_, err := c.str.Write(b)
+	return err
+}
+
+func (c *Conn) closeStream() error {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	if c.streamClosed {
+		return nil
+	}
+	c.streamClosed = true
+	return c.str.Close()
+}
+
+func (c *Conn) writeDatagram(b []byte) error {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	if c.streamClosed {
+		c.mu.Lock()
+		err := c.closeErr
+		c.mu.Unlock()
+		if err == nil {
+			err = net.ErrClosed
+		}
+		return err
+	}
+	c.mu.Lock()
+	if c.closeErr != nil {
+		err := c.closeErr
+		c.mu.Unlock()
+		return err
+	}
+	c.datagramWriting = true
+	c.mu.Unlock()
+
+	_, err := c.str.Write(b)
+
+	c.mu.Lock()
+	c.datagramWriting = false
+	resetDeadline := c.datagramAborted
+	c.datagramAborted = false
+	c.mu.Unlock()
+	if resetDeadline {
+		_ = c.str.SetWriteDeadline(time.Time{})
+	}
 	return err
 }
 
@@ -473,11 +526,17 @@ func (c *Conn) queueDatagram(cr http3.CapsuleReader) error {
 	if _, err := io.ReadFull(cr, data); err != nil {
 		return err
 	}
-	select {
-	case c.datagrams <- data:
-	case <-c.closeChan:
+	for {
+		select {
+		case c.datagrams <- data:
+			return nil
+		default:
+			select {
+			case <-c.datagrams:
+			default:
+			}
+		}
 	}
-	return nil
 }
 
 func (c *Conn) receiveDatagram() ([]byte, error) {
@@ -601,7 +660,7 @@ func (c *Conn) WritePacket(b []byte) (icmp []byte, err error) {
 		return nil, nil
 	}
 	if c.h3 == nil {
-		if err := c.write(data); err != nil {
+		if err := c.writeDatagram(data); err != nil {
 			select {
 			case <-c.closeChan:
 				return nil, c.closeErr

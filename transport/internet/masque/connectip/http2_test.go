@@ -13,9 +13,11 @@ import (
 	"os"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/apernet/quic-go"
 	"github.com/apernet/quic-go/http3"
 	"github.com/apernet/quic-go/quicvarint"
 	"github.com/stretchr/testify/assert"
@@ -342,12 +344,21 @@ func TestHTTP2Packets(t *testing.T) {
 			})
 			wg.Go(func() {
 				b := make([]byte, 1500)
-				for i := range count {
+				prev := -1
+				received := 0
+				for {
 					n, err := dir.to.ReadPacket(b)
 					if !assert.NoError(t, err) || !assert.Equal(t, ipv4.HeaderLen+1200, n) {
 						return
 					}
-					if !assert.Equal(t, i, int(b[ipv4.HeaderLen])<<8|int(b[ipv4.HeaderLen+1])) {
+					seq := int(b[ipv4.HeaderLen])<<8 | int(b[ipv4.HeaderLen+1])
+					if !assert.Greater(t, seq, prev) {
+						return
+					}
+					prev = seq
+					received++
+					if seq == count-1 {
+						assert.Positive(t, received)
 						return
 					}
 				}
@@ -613,4 +624,190 @@ func TestRequestBody(t *testing.T) {
 func TestProxyNeedsAnHTTPStream(t *testing.T) {
 	_, err := (&Proxy{}).Proxy(httptest.NewRecorder(), &ProxyRequest{})
 	require.EqualError(t, err, "connect-ip: response writer is neither an HTTP/3 nor an HTTP/2 stream")
+}
+
+type trackingH2Stream struct {
+	reader       *io.PipeReader
+	mu           sync.Mutex
+	written      bytes.Buffer
+	closed       bool
+	deadlineSets int
+	cancelWrites int
+	inWrite      atomic.Bool
+	inClose      atomic.Bool
+	overlap      atomic.Bool
+}
+
+func (s *trackingH2Stream) Read(p []byte) (int, error) { return s.reader.Read(p) }
+func (s *trackingH2Stream) Write(p []byte) (int, error) {
+	s.inWrite.Store(true)
+	if s.inClose.Load() {
+		s.overlap.Store(true)
+	}
+	time.Sleep(time.Microsecond)
+	s.mu.Lock()
+	closed := s.closed
+	if !closed {
+		s.written.Write(p)
+	}
+	s.mu.Unlock()
+	s.inWrite.Store(false)
+	if closed {
+		return 0, io.ErrClosedPipe
+	}
+	return len(p), nil
+}
+func (s *trackingH2Stream) Close() error {
+	s.inClose.Store(true)
+	if s.inWrite.Load() {
+		s.overlap.Store(true)
+	}
+	time.Sleep(time.Microsecond)
+	s.mu.Lock()
+	s.closed = true
+	s.mu.Unlock()
+	s.inClose.Store(false)
+	return nil
+}
+func (s *trackingH2Stream) CancelRead(quic.StreamErrorCode) { s.reader.Close() }
+func (s *trackingH2Stream) CancelWrite(quic.StreamErrorCode) {
+	s.mu.Lock()
+	s.cancelWrites++
+	s.mu.Unlock()
+}
+func (s *trackingH2Stream) SetWriteDeadline(time.Time) error {
+	s.mu.Lock()
+	s.deadlineSets++
+	s.mu.Unlock()
+	return nil
+}
+
+func TestHTTP2QueueFinPreservesQueuedCapsules(t *testing.T) {
+	t.Run("local close", func(t *testing.T) {
+		pr, pw := io.Pipe()
+		defer pw.Close()
+		str := &trackingH2Stream{reader: pr}
+		conn := newProxiedConn(str)
+
+		prefix := netip.MustParsePrefix("192.0.2.2/32")
+		route := IPRoute{StartIP: netip.IPv4Unspecified(), EndIP: netip.MustParseAddr("255.255.255.255")}
+		require.NoError(t, conn.AssignAddresses([]netip.Prefix{prefix}))
+		require.NoError(t, conn.AdvertiseRoute([]IPRoute{route}))
+		require.NoError(t, conn.Close())
+
+		str.mu.Lock()
+		data := bytes.Clone(str.written.Bytes())
+		deadlineSets := str.deadlineSets
+		cancelWrites := str.cancelWrites
+		closed := str.closed
+		str.mu.Unlock()
+
+		require.True(t, closed)
+		require.Zero(t, deadlineSets)
+		require.Zero(t, cancelWrites)
+
+		p := http3.NewCapsuleParser(bytes.NewReader(data))
+		var got []http3.CapsuleType
+		for {
+			typ, cr, err := p.Next()
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			require.NoError(t, err)
+			require.NoError(t, cr.Discard())
+			got = append(got, typ)
+		}
+		require.Equal(t, []http3.CapsuleType{capsuleTypeAddressAssign, capsuleTypeRouteAdvertisement}, got)
+	})
+
+	t.Run("remote EOF", func(t *testing.T) {
+		pr, pw := io.Pipe()
+		str := &trackingH2Stream{reader: pr}
+		conn := newProxiedConn(str)
+		t.Cleanup(func() { conn.Close() })
+
+		route := IPRoute{StartIP: netip.IPv4Unspecified(), EndIP: netip.MustParseAddr("255.255.255.255")}
+		require.NoError(t, conn.AdvertiseRoute([]IPRoute{route}))
+		require.NoError(t, pw.Close())
+
+		require.Eventually(t, func() bool {
+			str.mu.Lock()
+			defer str.mu.Unlock()
+			return str.closed
+		}, 5*time.Second, time.Millisecond)
+
+		str.mu.Lock()
+		data := bytes.Clone(str.written.Bytes())
+		deadlineSets := str.deadlineSets
+		cancelWrites := str.cancelWrites
+		str.mu.Unlock()
+
+		require.Zero(t, deadlineSets)
+		require.Zero(t, cancelWrites)
+
+		p := http3.NewCapsuleParser(bytes.NewReader(data))
+		typ, cr, err := p.Next()
+		require.NoError(t, err)
+		require.Equal(t, capsuleTypeRouteAdvertisement, typ)
+		require.NoError(t, cr.Discard())
+		_, _, err = p.Next()
+		require.ErrorIs(t, err, io.EOF)
+	})
+}
+
+func TestHTTP2DatagramFloodDoesNotBlockControlCapsules(t *testing.T) {
+	str, pw := newTestHTTP2Stream()
+	conn := newProxiedConn(str)
+	t.Cleanup(func() { conn.Close() })
+
+	packet := ipv4Packet(64, 17, testSrc4, testDst4, nil, []byte("flood"))
+	var payload []byte
+	for range maxQueuedDatagrams * 3 {
+		dg := append(bytes.Clone(contextIDZero), packet...)
+		payload = quicvarint.Append(payload, uint64(capsuleTypeDatagram))
+		payload = quicvarint.Append(payload, uint64(len(dg)))
+		payload = append(payload, dg...)
+	}
+	payload = (&routeAdvertisementCapsule{IPAddressRanges: []IPRoute{
+		{StartIP: netip.IPv4Unspecified(), EndIP: netip.MustParseAddr("255.255.255.255")},
+	}}).append(payload)
+
+	go func() {
+		_, _ = pw.Write(payload)
+		_ = pw.Close()
+	}()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	routes, err := conn.Routes(ctx)
+	require.NoError(t, err)
+	require.Len(t, routes, 1)
+
+	_, err = conn.Routes(ctx)
+	require.ErrorIs(t, err, net.ErrClosed)
+}
+
+func TestHTTP2ConcurrentWritePacketAndClose(t *testing.T) {
+	for range 20 {
+		pr, pw := io.Pipe()
+		str := &trackingH2Stream{reader: pr}
+		conn := newProxiedConn(str)
+
+		var wg sync.WaitGroup
+		for range 4 {
+			wg.Go(func() {
+				for {
+					if _, err := conn.WritePacket(ipv4Packet(64, 17, testSrc4, testDst4, nil, []byte("x"))); err != nil {
+						return
+					}
+				}
+			})
+		}
+		time.Sleep(time.Millisecond)
+		require.NoError(t, conn.Close())
+		wg.Wait()
+		pw.Close()
+
+		require.False(t, str.overlap.Load(), "stream Write overlapped with Close")
+	}
 }
