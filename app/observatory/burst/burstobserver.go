@@ -67,6 +67,8 @@ func (o *Observer) Type() interface{} {
 }
 
 func (o *Observer) Start() error {
+	o.statusLock.Lock()
+	defer o.statusLock.Unlock()
 	if o.config != nil && len(o.config.SubjectSelector) != 0 {
 		o.finished = done.New()
 		o.hp.StartScheduler(func() ([]string, error) {
@@ -83,9 +85,12 @@ func (o *Observer) Start() error {
 }
 
 func (o *Observer) Close() error {
-	if o.finished != nil {
+	o.statusLock.Lock()
+	finished := o.finished
+	o.statusLock.Unlock()
+	if finished != nil {
 		o.hp.StopScheduler()
-		return o.finished.Close()
+		return finished.Close()
 	}
 	return nil
 }

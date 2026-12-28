@@ -89,12 +89,15 @@ func NewHealthPing(ctx context.Context, dispatcher routing.Dispatcher, config *H
 
 // StartScheduler implements the HealthChecker
 func (h *HealthPing) StartScheduler(selector func() ([]string, error)) {
-	if h.ticker != nil {
+	h.access.Lock()
+	if h.ticker != nil || h.ctx.Err() != nil {
+		h.access.Unlock()
 		return
 	}
 	interval := h.Settings.Interval * time.Duration(h.Settings.SamplingCount)
 	ticker := time.NewTicker(interval)
 	h.ticker = ticker
+	h.access.Unlock()
 
 	// init run to get a fast check result
 	go func() {
@@ -122,8 +125,11 @@ func (h *HealthPing) StartScheduler(selector func() ([]string, error)) {
 				}
 				h.doCheck(subCtx, tags, interval, h.Settings.SamplingCount)
 				h.cancelPending.CompareAndSwap(&cancel, nil)
+				preempted := subCtx.Err() != nil
 				cancel()
-				h.Cleanup(tags)
+				if !preempted {
+					h.Cleanup(tags)
+				}
 			}()
 			select {
 			case <-ticker.C:
@@ -137,11 +143,14 @@ func (h *HealthPing) StartScheduler(selector func() ([]string, error)) {
 
 // StopScheduler implements the HealthChecker
 func (h *HealthPing) StopScheduler() {
-	if h.ticker == nil {
+	h.access.Lock()
+	ticker := h.ticker
+	h.ticker = nil
+	h.access.Unlock()
+	if ticker == nil {
 		return
 	}
-	h.ticker.Stop()
-	h.ticker = nil
+	ticker.Stop()
 	h.cancelCtx()
 }
 
@@ -155,9 +164,18 @@ func (h *HealthPing) Check(tags []string) error {
 	return nil
 }
 
+type probeStatus uint8
+
+const (
+	probeOK probeStatus = iota
+	probeFailed
+	probeNetDown
+)
+
 type rtt struct {
 	handler string
 	value   time.Duration
+	status  probeStatus
 }
 
 // doCheck performs the 'rounds' amount checks in given 'duration'. You should make
@@ -191,6 +209,7 @@ func (h *HealthPing) doCheck(ctx context.Context, tags []string, duration time.D
 					ch <- &rtt{
 						handler: handler,
 						value:   delay,
+						status:  probeOK,
 					}
 					return
 				}
@@ -198,11 +217,11 @@ func (h *HealthPing) doCheck(ctx context.Context, tags []string, duration time.D
 					errors.LogWarning(ctx, "network is down")
 					ch <- &rtt{
 						handler: handler,
-						value:   0,
+						status:  probeNetDown,
 					}
 					return
 				}
-				errors.LogWarning(h.ctx, fmt.Sprintf(
+				errors.LogWarning(ctx, fmt.Sprintf(
 					"error ping %s with %s: %s",
 					h.Settings.Destination,
 					handler,
@@ -211,16 +230,17 @@ func (h *HealthPing) doCheck(ctx context.Context, tags []string, duration time.D
 				ch <- &rtt{
 					handler: handler,
 					value:   rttFailed,
+					status:  probeFailed,
 				}
 			}))
 		}
 	}
 	for i := 0; i < count; i++ {
 		select {
-		case rtt := <-ch:
-			if rtt.value > 0 {
+		case r := <-ch:
+			if r.status != probeNetDown {
 				// should not put results when network is down
-				h.PutResult(rtt.handler, rtt.value)
+				h.PutResult(r.handler, r.value)
 			}
 		case <-ctx.Done():
 			for _, timer := range timers {
