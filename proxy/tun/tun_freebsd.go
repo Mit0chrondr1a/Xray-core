@@ -55,9 +55,11 @@ type FreeBSDTun struct {
 
 	systemRoutes     []netip.Prefix
 	escapeMu         sync.Mutex
+	escapeClosed     bool
 	escapeRoutes     []escapeRoute
 	routeMonitor     *os.File
 	routeMonitorOnce sync.Once
+	routeMonitorWG   sync.WaitGroup
 	updater          *InterfaceUpdater
 }
 
@@ -189,7 +191,11 @@ func (t *FreeBSDTun) Start() error {
 			return err
 		}
 		t.routeMonitor = os.NewFile(uintptr(fd), "xray-route-monitor")
-		go t.monitorRouteChanges()
+		t.routeMonitorWG.Add(1)
+		go func() {
+			defer t.routeMonitorWG.Done()
+			t.monitorRouteChanges()
+		}()
 	}
 	return nil
 }
@@ -220,8 +226,12 @@ func (t *FreeBSDTun) Close() error {
 			_ = t.routeMonitor.Close()
 		}
 	})
+	t.routeMonitorWG.Wait()
 	t.unsetSystemDNS()
-	t.unsetEscapeFib()
+	t.escapeMu.Lock()
+	t.escapeClosed = true
+	t.unsetEscapeFibLocked()
+	t.escapeMu.Unlock()
 	routeErr := t.unsetSystemRoutes()
 	name, nameErr := t.Name()
 	closeErr := t.device.Close()
@@ -971,6 +981,9 @@ func (t *FreeBSDTun) syncEscapeFib() error {
 
 	t.escapeMu.Lock()
 	defer t.escapeMu.Unlock()
+	if t.escapeClosed {
+		return nil
+	}
 
 	// The route monitor hears our own escape FIB writes too; rewriting an
 	// unchanged mirror on every wake-up would ping-pong forever.
