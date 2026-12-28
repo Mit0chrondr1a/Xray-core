@@ -43,7 +43,6 @@ func New(ctx context.Context, config *Config) (*Instance, error) {
 	if err := g.startInternal(); err != nil {
 		return nil, err
 	}
-	log.RegisterHandler(g)
 
 	errors.LogDebug(ctx, "Logger started")
 	return g, nil
@@ -94,6 +93,7 @@ func (g *Instance) startInternal() error {
 	}
 
 	g.active = true
+	log.RegisterHandler(g)
 	return nil
 }
 
@@ -151,8 +151,6 @@ func (g *Instance) Severity() log.Severity {
 func (g *Instance) Close() error {
 	errors.LogDebug(context.Background(), "Logger closing")
 
-	defer log.ReplaceHandlerIfCurrent(g, log.NewLogger(log.CreateStderrLogWriter()))
-
 	g.Lock()
 	defer g.Unlock()
 
@@ -160,6 +158,7 @@ func (g *Instance) Close() error {
 		return nil
 	}
 
+	log.ReplaceHandlerIfCurrent(g, log.NewLogger(log.CreateStderrLogWriter()))
 	g.active = false
 
 	common.Close(g.accessLogger)

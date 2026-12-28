@@ -3,6 +3,7 @@ package log_test
 import (
 	"context"
 	"net"
+	"sync"
 	"testing"
 
 	"github.com/xtls/xray-core/app/log"
@@ -87,3 +88,73 @@ func TestMaskAddress(t *testing.T) {
 		t.Fatal("expected '11:45:14:19::/64', but actually", maskedAddr.String())
 	}
 }
+
+type recordingLogHandler struct {
+	mu   sync.Mutex
+	msgs []string
+}
+
+func (h *recordingLogHandler) Handle(msg clog.Message) {
+	h.mu.Lock()
+	h.msgs = append(h.msgs, msg.String())
+	h.mu.Unlock()
+}
+
+func (h *recordingLogHandler) contains(want string) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for _, m := range h.msgs {
+		if m == want {
+			return true
+		}
+	}
+	return false
+}
+
+func TestRestartLoggerReRegistersHandler(t *testing.T) {
+	rec := &recordingLogHandler{}
+	log.RegisterHandlerCreator(log.LogType_Console, func(lt log.LogType, options log.HandlerCreatorOptions) (clog.Handler, error) {
+		return rec, nil
+	})
+
+	logger, err := log.New(context.Background(), &log.Config{
+		ErrorLogLevel: clog.Severity_Debug,
+		ErrorLogType:  log.LogType_Console,
+		AccessLogType: log.LogType_None,
+	})
+	common.Must(err)
+	defer func() { _ = logger.Close() }()
+
+	// Exact RestartLogger sequence: Close() then Start().
+	common.Must(logger.Close())
+	common.Must(logger.Start())
+
+	clog.Record(&clog.GeneralMessage{
+		Severity: clog.Severity_Debug,
+		Content:  "after-restart",
+	})
+	if !rec.contains("[Debug] after-restart") {
+		t.Fatalf("expected restarted logger to receive record, got %v", rec.msgs)
+	}
+
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for j := 0; j < 20; j++ {
+				if id%2 == 0 {
+					_ = logger.Close()
+					_ = logger.Start()
+				} else {
+					clog.Record(&clog.GeneralMessage{
+						Severity: clog.Severity_Debug,
+						Content:  "concurrent",
+					})
+				}
+			}
+		}(i)
+	}
+	wg.Wait()
+}
+
