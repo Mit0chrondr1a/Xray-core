@@ -98,17 +98,11 @@ func (x *inboundFlow) readLocked(timedOut *bool) (buf.MultiBuffer, error) {
 // accept leaves rejected data with the parser so a failed retained route can
 // restart with the very same first packet and destination.
 func (x *inboundFlow) accept(data buf.MultiBuffer, binding *Session) error {
+	n := int64(data.Len())
 	x.access.Lock()
-	if !x.uplinkBound {
-		x.uplinkPending += int64(data.Len())
-	} else if counter := x.uplinkCounter; counter != nil {
-		x.access.Unlock()
-		counter.Add(int64(data.Len()))
-		x.access.Lock()
-	}
-	defer x.access.Unlock()
 	for {
 		if x.requestErr != nil || x.binding != binding || binding.parent.Closed() {
+			x.access.Unlock()
 			return io.ErrClosedPipe
 		}
 		if x.limit < 0 || x.request.Len() <= x.limit {
@@ -117,7 +111,17 @@ func (x *inboundFlow) accept(data buf.MultiBuffer, binding *Session) error {
 			} else {
 				x.request, _ = buf.MergeMulti(x.request, data)
 			}
+			var counter stats.Counter
+			if !x.uplinkBound {
+				x.uplinkPending += n
+			} else {
+				counter = x.uplinkCounter
+			}
 			x.requestWake.Broadcast()
+			x.access.Unlock()
+			if counter != nil {
+				counter.Add(n)
+			}
 			return nil
 		}
 		x.requestWake.Wait()

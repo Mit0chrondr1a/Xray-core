@@ -177,3 +177,42 @@ func TestBindXUDPRejectedDoesNotEvict(t *testing.T) {
 		t.Fatalf("innocent flow was expired: requestErr=%v responseErr=%v", reqErr, respErr)
 	}
 }
+
+func TestInboundFlowAcceptRejectedDoesNotCountStats(t *testing.T) {
+	x := newInboundFlow(context.Background(), [8]byte{9, 9, 9})
+	parent := NewServerWorker(context.Background(), func(context.Context, net.Destination, *transport.Link) error {
+		return nil
+	}, &transport.Link{Reader: buf.NewReader(bytes.NewReader(nil)), Writer: buf.Discard})
+	defer parent.cancel(nil)
+
+	active := &Session{parent: parent.carrier}
+	stale := &Session{parent: parent.carrier}
+	x.binding = active
+
+	b := buf.New()
+	_, _ = b.Write([]byte("hello"))
+	if err := x.accept(buf.MultiBuffer{b}, stale); err != io.ErrClosedPipe {
+		t.Fatalf("accept(stale) err = %v, want io.ErrClosedPipe", err)
+	}
+	b.Release()
+
+	x.access.Lock()
+	pending := x.uplinkPending
+	x.access.Unlock()
+	if pending != 0 {
+		t.Fatalf("uplinkPending = %d after rejected accept, want 0", pending)
+	}
+
+	b2 := buf.New()
+	_, _ = b2.Write([]byte("hello"))
+	if err := x.accept(buf.MultiBuffer{b2}, active); err != nil {
+		t.Fatalf("accept(active) err = %v", err)
+	}
+	x.access.Lock()
+	pending = x.uplinkPending
+	x.access.Unlock()
+	if pending != 5 {
+		t.Fatalf("uplinkPending = %d after accepted accept, want 5", pending)
+	}
+}
+
