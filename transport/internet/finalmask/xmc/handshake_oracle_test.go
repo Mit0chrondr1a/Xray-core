@@ -99,7 +99,7 @@ func newScriptedServerAs(t *testing.T, password string, profiles []loginProfile,
 	s.conn.writer = s.writer
 
 	loginDone := make(chan error, 1)
-	go func() { loginDone <- s.conn.login() }()
+	go func() { loginDone <- s.conn.login(s.conn.reader, s.conn.writer) }()
 
 	// The Encryption Request is one packet and the server writes it as it goes;
 	// wait until it is fully there instead of reading a writer that is still

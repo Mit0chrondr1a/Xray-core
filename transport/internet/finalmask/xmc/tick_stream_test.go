@@ -207,3 +207,47 @@ func TestPingPongEncoding(t *testing.T) {
 		t.Fatalf("pong body = %x, want 01020304", answer.data)
 	}
 }
+
+func TestTickStreamDrainAndStopNoDroppedWrites(t *testing.T) {
+	for range 20 {
+		writer := &tickTestWriter{}
+		stream := newTickStream(nil, writer, true, configurationPacketIDs121, DefaultDataChannel, DefaultPaddingChannel)
+
+		var (
+			mu       sync.Mutex
+			accepted int
+			wg       sync.WaitGroup
+		)
+		start := make(chan struct{})
+		for range 4 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				for range 20 {
+					n, err := stream.Write([]byte{0x42})
+					if err != nil {
+						return
+					}
+					mu.Lock()
+					accepted += n
+					mu.Unlock()
+				}
+			}()
+		}
+		close(start)
+		time.Sleep(time.Millisecond)
+		if err := stream.DrainAndStop(); err != nil {
+			t.Fatalf("DrainAndStop error = %v", err)
+		}
+		wg.Wait()
+
+		data, _, _ := collectTickData(t, writer.snapshot())
+		if len(data) != accepted {
+			t.Fatalf("drained %d bytes, want %d accepted bytes", len(data), accepted)
+		}
+		if _, err := stream.Write([]byte{0x99}); err == nil {
+			t.Fatal("expected Write after DrainAndStop to fail")
+		}
+	}
+}

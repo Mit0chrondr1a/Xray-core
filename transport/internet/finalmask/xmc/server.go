@@ -45,6 +45,7 @@ type serverState int
 var (
 	serverStateHandshake serverState = 1
 	serverStateProxy     serverState = 3
+	serverStateFailed    serverState = 4
 )
 
 type serverConn struct {
@@ -59,6 +60,7 @@ type serverConn struct {
 	protocol protocolVersion
 
 	handshakeLock   sync.Mutex
+	handshakeErr    error
 	lifecycleMu     sync.Mutex
 	closed          bool
 	profiles        []loginProfile
@@ -72,22 +74,38 @@ type serverConn struct {
 	packet          *tickStream
 	deadlines       *connectionDeadlines
 
-	done      chan struct{}
-	closeOnce sync.Once
+	closeCtx    context.Context
+	closeCancel context.CancelFunc
+	done        chan struct{}
+	closeOnce   sync.Once
 }
 
-func (c *serverConn) handshake() error {
+func (c *serverConn) handshake() (retErr error) {
 	c.handshakeLock.Lock()
 	defer c.handshakeLock.Unlock()
 
-	if c.state != serverStateHandshake {
+	if c.state == serverStateProxy {
 		return nil
+	}
+	if c.state == serverStateFailed {
+		return c.handshakeErr
+	}
+	defer func() {
+		if retErr != nil {
+			c.state = serverStateFailed
+			c.handshakeErr = retErr
+		}
+	}()
+	if c.closeCtx.Err() != nil {
+		return net.ErrClosed
 	}
 
 	if err := c.deadlines.beginHandshake(); err != nil {
 		return fmt.Errorf("set deadline: %w", err)
 	}
 	defer func() { _ = c.deadlines.endHandshake() }()
+
+	r, w := c.reader, c.writer
 
 	var (
 		protocolNumber Varint
@@ -98,7 +116,7 @@ func (c *serverConn) handshake() error {
 
 	// handshake packet
 
-	pkt, err := readPacket(c.reader)
+	pkt, err := readPacket(r)
 	if err != nil {
 		return fmt.Errorf("read handshake packet: %w", err)
 	}
@@ -119,7 +137,7 @@ func (c *serverConn) handshake() error {
 
 		for range 2 {
 
-			pkt, err := readPacket(c.reader)
+			pkt, err := readPacket(r)
 			if err != nil {
 				return fmt.Errorf("read packet: %w", err)
 			}
@@ -127,7 +145,7 @@ func (c *serverConn) handshake() error {
 			switch pkt.packetID {
 			case statusServerboundRequest: // Status Request
 
-				err = writePacket(c.writer, statusClientboundResponse, new(String(statusResponse(latestProtocolVersion))))
+				err = writePacket(w, statusClientboundResponse, new(String(statusResponse(latestProtocolVersion))))
 				if err != nil {
 					return fmt.Errorf("write status response: %w", err)
 				}
@@ -140,7 +158,7 @@ func (c *serverConn) handshake() error {
 					return fmt.Errorf("read ping packet: %w", err)
 				}
 
-				err = writePacket(c.writer, statusClientboundPong, &payload)
+				err = writePacket(w, statusClientboundPong, &payload)
 				if err != nil {
 					return fmt.Errorf("write ping response: %w", err)
 				}
@@ -159,7 +177,7 @@ func (c *serverConn) handshake() error {
 		// mask does not.
 		if nextState == 3 {
 			reason := `{"translate":"multiplayer.disconnect.transfers_disabled"}`
-			_ = writePacket(c.writer, latestProtocolVersion.login.clientboundLoginDisconnect, new(String(reason)))
+			_ = writePacket(w, latestProtocolVersion.login.clientboundLoginDisconnect, new(String(reason)))
 			return fmt.Errorf("transfers are disabled")
 		}
 
@@ -171,12 +189,12 @@ func (c *serverConn) handshake() error {
 		protocol, known := protocolVersionByNumber(protocolNumber)
 		if !known {
 			reason := String(loginRejectReason(protocolNumber))
-			_ = writePacket(c.writer, latestProtocolVersion.login.clientboundLoginDisconnect, &reason)
+			_ = writePacket(w, latestProtocolVersion.login.clientboundLoginDisconnect, &reason)
 			return fmt.Errorf("unsupported protocol version: %d", protocolNumber)
 		}
 		c.protocol = protocol
 
-		if err = c.login(); err != nil {
+		if err = c.login(r, w); err != nil {
 			return err
 		}
 		return nil
@@ -187,10 +205,10 @@ func (c *serverConn) handshake() error {
 }
 
 // login runs the login state once the protocol version is known.
-func (c *serverConn) login() error {
+func (c *serverConn) login(r io.Reader, w io.Writer) error {
 	// login start
 
-	pkt, err := readPacket(c.reader)
+	pkt, err := readPacket(r)
 	if err != nil {
 		return fmt.Errorf("read login start packet: %w", err)
 	}
@@ -226,7 +244,7 @@ func (c *serverConn) login() error {
 		return fmt.Errorf("generate verify token: %w", err)
 	}
 
-	err = writePacket(c.writer, c.protocol.login.clientboundHello, &serverId, &publicKey, &verifyToken, &shouldAuthenticate)
+	err = writePacket(w, c.protocol.login.clientboundHello, &serverId, &publicKey, &verifyToken, &shouldAuthenticate)
 	if err != nil {
 		return fmt.Errorf("write encryption request: %w", err)
 	}
@@ -241,7 +259,7 @@ func (c *serverConn) login() error {
 		decryptedVerifyToken []byte
 	)
 
-	pkt, err = readPacket(c.reader)
+	pkt, err = readPacket(r)
 	if err != nil {
 		return fmt.Errorf("read encrypt response: %w", err)
 	}
@@ -276,8 +294,8 @@ func (c *serverConn) login() error {
 		return fmt.Errorf("decrypt shared secret")
 	}
 
-	c.reader = newCryptoReaderWithBlock(c.reader, blockCipher, sharedSecret)
-	c.writer = newCryptoWriterWithBlock(c.writer, blockCipher, sharedSecret)
+	r = newCryptoReaderWithBlock(r, blockCipher, sharedSecret)
+	w = newCryptoWriterWithBlock(w, blockCipher, sharedSecret)
 
 	// From here the connection is encrypted and every rejection is a Login
 	// Disconnect inside it, exactly like the rejections vanilla sends after a
@@ -323,7 +341,7 @@ func (c *serverConn) login() error {
 	}
 
 	if reason != "" {
-		if writeErr := writeDisconnectPacket(c.writer, c.protocol.login.clientboundLoginDisconnect, reason); writeErr != nil {
+		if writeErr := writeDisconnectPacket(w, c.protocol.login.clientboundLoginDisconnect, reason); writeErr != nil {
 			return fmt.Errorf("write login disconnect: %w", writeErr)
 		}
 		return fmt.Errorf("authentication rejected")
@@ -334,12 +352,12 @@ func (c *serverConn) login() error {
 	// login that ran without it, and the tunnel payloads are already compressed
 	// or encrypted by whoever produced them. The client still negotiates the
 	// compressed framing when the peer is a real server that enables it.
-	if err = writeLoginFinished(c.writer, c.protocol, profile); err != nil {
+	if err = writeLoginFinished(w, c.protocol, profile); err != nil {
 		return fmt.Errorf("write login finished: %w", err)
 	}
 
 	var loginAcknowledgedLength int
-	pkt, loginAcknowledgedLength, err = readPacketWithLength(c.reader)
+	pkt, loginAcknowledgedLength, err = readPacketWithLength(r)
 	if err != nil {
 		return fmt.Errorf("read login acknowledged: %w", err)
 	}
@@ -347,19 +365,19 @@ func (c *serverConn) login() error {
 		return err
 	}
 
-	return c.startProxy(loginAcknowledgedLength)
+	return c.startProxy(r, w, loginAcknowledgedLength)
 }
 
 // startProxy runs the startup padding and hands the connection to the tick
 // stream. It is called once the login reached the configuration state.
-func (c *serverConn) startProxy(loginAcknowledgedLength int) error {
-	c.reader = newPaddingReader(c.reader, false, c.paddingChannel, c.protocol.configuration)
-	if err := runPaddingSchedule(c.writer, false, loginAcknowledgedLength, c.paddingSchedule, c.paddingPause, c.paddingChannel, c.protocol.configuration); err != nil {
+func (c *serverConn) startProxy(r io.Reader, w io.Writer, loginAcknowledgedLength int) error {
+	r = newPaddingReader(r, false, c.paddingChannel, c.protocol.configuration)
+	if err := runPaddingSchedule(w, false, loginAcknowledgedLength, c.paddingSchedule, c.paddingPause, c.paddingChannel, c.protocol.configuration); err != nil {
 		_ = c.Close() // Unblock the startup reader if writing failed.
 		return fmt.Errorf("run startup padding: %w", err)
 	}
 
-	packet := newTickStream(c.reader, c.writer, false, c.protocol.configuration, c.dataChannel, c.paddingChannel)
+	packet := newTickStream(r, w, false, c.protocol.configuration, c.dataChannel, c.paddingChannel)
 	c.lifecycleMu.Lock()
 	if c.closed {
 		c.lifecycleMu.Unlock()
@@ -403,13 +421,16 @@ func statusResponse(version protocolVersion) string {
 }
 
 func (c *serverConn) verifyYggdrasilLogin(username string, uuid UUID, serverID string) (loginProfile, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), yggdrasilVerifyTimeout)
+	ctx, cancel := context.WithTimeout(c.closeCtx, yggdrasilVerifyTimeout)
 	defer cancel()
 
 	poll := yggdrasilVerifyFirstPoll
 	for {
 		account, err := c.yggdrasil.hasJoined(ctx, username, serverID)
 		if err != nil {
+			if c.closeCtx.Err() != nil {
+				return loginProfile{}, net.ErrClosed
+			}
 			return loginProfile{}, err
 		}
 		if account != nil {
@@ -434,6 +455,9 @@ func (c *serverConn) verifyYggdrasilLogin(username string, uuid UUID, serverID s
 		select {
 		case <-ctx.Done():
 			timer.Stop()
+			if c.closeCtx.Err() != nil {
+				return loginProfile{}, net.ErrClosed
+			}
 			return loginProfile{}, fmt.Errorf("%w: %q", errYggdrasilNotJoined, username)
 		case <-timer.C:
 		}
@@ -479,13 +503,17 @@ func (c *serverConn) Close() error {
 	c.closed = true
 	packet := c.packet
 	c.lifecycleMu.Unlock()
-	c.closeOnce.Do(func() { close(c.done) })
+	c.closeOnce.Do(func() {
+		if c.closeCancel != nil {
+			c.closeCancel()
+		}
+		close(c.done)
+	})
 	if packet != nil {
 		// Write returns once data is queued for the next tick, so a graceful
 		// close has to flush the last tick instead of dropping it.
 		_ = c.c.SetWriteDeadline(time.Now().Add(time.Second))
-		_ = packet.Flush()
-		packet.Stop()
+		_ = packet.DrainAndStop()
 	}
 	return c.c.Close()
 }
@@ -558,6 +586,7 @@ func wrapConnServer(c net.Conn, profiles []loginProfile, password string, rsaPri
 		return nil, fmt.Errorf("parse rsa private key: %w", err)
 	}
 
+	closeCtx, closeCancel := context.WithCancel(context.Background())
 	s := &serverConn{
 		reader:          bufio.NewReader(c),
 		writer:          c,
@@ -572,6 +601,8 @@ func wrapConnServer(c net.Conn, profiles []loginProfile, password string, rsaPri
 		yggdrasil:       yggdrasil,
 		paddingSchedule: paddingSchedule,
 		deadlines:       newConnectionDeadlines(c),
+		closeCtx:        closeCtx,
+		closeCancel:     closeCancel,
 		done:            make(chan struct{}),
 	}
 

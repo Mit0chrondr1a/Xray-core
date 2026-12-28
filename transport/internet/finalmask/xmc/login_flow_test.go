@@ -88,7 +88,7 @@ func TestClientLoginAnswers(t *testing.T) {
 			t.Fatal(err)
 		}
 		client := &clientConn{protocol: version, writer: &out}
-		if err := client.answerCustomQuery(request); err != nil {
+		if err := client.answerCustomQuery(client.writer, request); err != nil {
 			t.Fatal(err)
 		}
 		answer, err := readPacket(&out)
@@ -114,7 +114,7 @@ func TestClientLoginAnswers(t *testing.T) {
 			t.Fatal(err)
 		}
 		client := &clientConn{protocol: version, writer: &out}
-		if err := client.answerCookieRequest(request); err != nil {
+		if err := client.answerCookieRequest(client.writer, request); err != nil {
 			t.Fatal(err)
 		}
 		answer, err := readPacket(&out)
@@ -302,7 +302,7 @@ func TestClientRejectsUnauthenticatedServer(t *testing.T) {
 	}
 
 	client := &clientConn{protocol: version, writer: io.Discard, yggdrasil: &yggdrasilAuth{}}
-	if _, _, err := client.handleEncryptionRequest(request, loginProfile{}); err == nil || !strings.Contains(err.Error(), "offline-mode servers are not supported") {
+	if _, _, _, _, err := client.handleEncryptionRequest(client.reader, client.writer, request, loginProfile{}); err == nil || !strings.Contains(err.Error(), "offline-mode servers are not supported") {
 		t.Fatalf("handle encryption request error = %v", err)
 	}
 }

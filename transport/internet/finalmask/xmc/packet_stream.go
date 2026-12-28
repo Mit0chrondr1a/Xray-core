@@ -294,6 +294,36 @@ func (s *tickStream) Stop() {
 	})
 }
 
+// DrainAndStop atomically rejects future writes, flushes any already-queued
+// bytes once, and stops the tick and keep-alive goroutines.
+func (s *tickStream) DrainAndStop() error {
+	var flushErr error
+	s.stopOnce.Do(func() {
+		s.writeMu.Lock()
+		s.queueMu.Lock()
+		s.closed = true
+		data := s.queue
+		s.queue = nil
+		s.queueCond.Broadcast()
+		s.queueMu.Unlock()
+
+		if len(data) > 0 {
+			s.batch.Reset()
+			if err := s.writeDataPackets(&s.batch, data); err != nil {
+				flushErr = err
+			} else {
+				_, flushErr = s.writer.Write(s.batch.Bytes())
+			}
+			if cap(s.batch.Bytes()) > maxRetainedBuf {
+				s.batch = bytes.Buffer{}
+			}
+		}
+		s.writeMu.Unlock()
+		close(s.done)
+	})
+	return flushErr
+}
+
 func (s *tickStream) localCustomPayloadID() int {
 	if s.isClient {
 		return s.packetIDs.serverboundCustomPayload

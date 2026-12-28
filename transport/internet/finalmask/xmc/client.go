@@ -29,6 +29,7 @@ type clientConn struct {
 	protocol protocolVersion
 
 	handshakeLock   sync.Mutex
+	handshakeErr    error
 	lifecycleMu     sync.Mutex
 	closed          bool
 	profiles        []loginProfile
@@ -42,8 +43,10 @@ type clientConn struct {
 	packet          *tickStream
 	deadlines       *connectionDeadlines
 
-	done      chan struct{}
-	closeOnce sync.Once
+	closeCtx    context.Context
+	closeCancel context.CancelFunc
+	done        chan struct{}
+	closeOnce   sync.Once
 }
 
 type clientState int
@@ -51,6 +54,7 @@ type clientState int
 var (
 	clientStateHandshake clientState = 1
 	clientStateProxy     clientState = 2
+	clientStateFailed    clientState = 3
 )
 
 func newClientConn(c net.Conn, protocol protocolVersion, profiles []loginProfile, password string, rsaPublicKey []byte, hostname string, paddingSchedule []paddingTurn, yggdrasil *yggdrasilAuth, dataChannel, paddingChannel string) (*clientConn, error) {
@@ -63,6 +67,7 @@ func newClientConn(c net.Conn, protocol protocolVersion, profiles []loginProfile
 	if len(password) > MaxLegacyPasswordLength {
 		return nil, fmt.Errorf("password is longer than %d bytes", MaxLegacyPasswordLength)
 	}
+	closeCtx, closeCancel := context.WithCancel(context.Background())
 	return &clientConn{
 		reader:          bufio.NewReader(c),
 		writer:          c,
@@ -79,6 +84,8 @@ func newClientConn(c net.Conn, protocol protocolVersion, profiles []loginProfile
 		yggdrasil:       yggdrasil,
 		paddingSchedule: paddingSchedule,
 		deadlines:       newConnectionDeadlines(c),
+		closeCtx:        closeCtx,
+		closeCancel:     closeCancel,
 		done:            make(chan struct{}),
 	}, nil
 }
@@ -88,18 +95,32 @@ func (c *clientConn) paddingPause(d time.Duration) error {
 	return pausePadding(c.done, d)
 }
 
-func (c *clientConn) handshake() error {
+func (c *clientConn) handshake() (retErr error) {
 	c.handshakeLock.Lock()
 	defer c.handshakeLock.Unlock()
 
-	if c.state != clientStateHandshake {
+	if c.state == clientStateProxy {
 		return nil
+	}
+	if c.state == clientStateFailed {
+		return c.handshakeErr
+	}
+	defer func() {
+		if retErr != nil {
+			c.state = clientStateFailed
+			c.handshakeErr = retErr
+		}
+	}()
+	if c.closeCtx.Err() != nil {
+		return net.ErrClosed
 	}
 
 	if err := c.deadlines.beginHandshake(); err != nil {
 		return fmt.Errorf("set deadline: %w", err)
 	}
 	defer func() { _ = c.deadlines.endHandshake() }()
+
+	r, w := c.reader, c.writer
 
 	var (
 		protocolNumber Varint        = c.protocol.number
@@ -120,7 +141,7 @@ func (c *clientConn) handshake() error {
 		}
 	}
 
-	err = writePacket(c.writer, handshakeServerboundIntention, &protocolNumber, &serverAddress, &serverPort, &nextState)
+	err = writePacket(w, handshakeServerboundIntention, &protocolNumber, &serverAddress, &serverPort, &nextState)
 	if err != nil {
 		return fmt.Errorf("write handshake packet: %w", err)
 	}
@@ -140,21 +161,18 @@ func (c *clientConn) handshake() error {
 	// deadline, which is the same wait its own connection would have.
 	releaseLogin := func() {}
 	if c.yggdrasil != nil {
-		c.yggdrasil.loginMu.Lock()
-		released := false
-		releaseLogin = func() {
-			if !released {
-				released = true
-				c.yggdrasil.loginMu.Unlock()
-			}
+		release, acquireErr := c.yggdrasil.acquireLogin(c.closeCtx)
+		if acquireErr != nil {
+			return net.ErrClosed
 		}
+		releaseLogin = release
 		defer releaseLogin()
 	}
 
 	// Login Start
 	var selectedProfile loginProfile
 	if c.yggdrasil != nil {
-		token, loginErr := c.yggdrasil.login(context.Background())
+		token, loginErr := c.yggdrasil.login(c.closeCtx)
 		if loginErr != nil {
 			return fmt.Errorf("yggdrasil login: %w", loginErr)
 		}
@@ -175,7 +193,7 @@ func (c *clientConn) handshake() error {
 	}
 	username := String(selectedProfile.Username)
 
-	err = writePacket(c.writer, c.protocol.login.serverboundLoginStart, &username, &selectedProfile.UUID)
+	err = writePacket(w, c.protocol.login.serverboundLoginStart, &username, &selectedProfile.UUID)
 	if err != nil {
 		return fmt.Errorf("write login start: %w", err)
 	}
@@ -190,9 +208,10 @@ func (c *clientConn) handshake() error {
 	// mode), and an offline-mode login skips the encryption request entirely, so
 	// there is nothing to reproduce and nothing to authenticate.
 	handledEncryption := false
+	compressionEnabled := false
 	joinedSession := false
 	for {
-		pkt, readErr := readPacket(c.reader)
+		pkt, readErr := readPacket(r)
 		if readErr != nil {
 			return fmt.Errorf("read login packet: %w", readErr)
 		}
@@ -203,7 +222,12 @@ func (c *clientConn) handshake() error {
 				return fmt.Errorf("duplicate encryption request")
 			}
 			handledEncryption = true
-			updatedProfile, joined, helloErr := c.handleEncryptionRequest(pkt, selectedProfile)
+			var (
+				updatedProfile loginProfile
+				joined         bool
+				helloErr       error
+			)
+			r, w, updatedProfile, joined, helloErr = c.handleEncryptionRequest(r, w, pkt, selectedProfile)
 			if helloErr != nil {
 				return helloErr
 			}
@@ -216,25 +240,32 @@ func (c *clientConn) handshake() error {
 			// framing. The threshold only decides whether the framing applies:
 			// this writer never compresses, so a server-side threshold does not
 			// shrink padding turns.
+			if !handledEncryption {
+				return fmt.Errorf("unexpected login compression before encryption")
+			}
+			if compressionEnabled {
+				return fmt.Errorf("duplicate login compression")
+			}
 			var threshold Varint
 			if thresholdErr := pkt.readFields(&threshold); thresholdErr != nil {
 				return fmt.Errorf("read login compression threshold: %w", thresholdErr)
 			}
 			if threshold >= 0 {
-				c.reader = newCompressionReader(c.reader)
-				c.writer = newCompressionWriter(c.writer)
+				compressionEnabled = true
+				r = newCompressionReader(r)
+				w = newCompressionWriter(w)
 			}
 
 		case c.protocol.login.clientboundCustomQuery:
 			// A vanilla 26.x client answers a login query with a null payload: the
 			// server-driven login extensions of older versions are gone, and a
 			// server that still asks gets an explicit "no answer".
-			if answerErr := c.answerCustomQuery(pkt); answerErr != nil {
+			if answerErr := c.answerCustomQuery(w, pkt); answerErr != nil {
 				return answerErr
 			}
 
 		case c.protocol.login.clientboundCookieRequest:
-			if answerErr := c.answerCookieRequest(pkt); answerErr != nil {
+			if answerErr := c.answerCookieRequest(w, pkt); answerErr != nil {
 				return answerErr
 			}
 
@@ -265,11 +296,11 @@ func (c *clientConn) handshake() error {
 			}
 			selectedProfile = receivedProfile
 
-			loginAcknowledgedLength, writeErr := writePacketWithLength(c.writer, c.protocol.login.serverboundLoginAcknowledged)
+			loginAcknowledgedLength, writeErr := writePacketWithLength(w, c.protocol.login.serverboundLoginAcknowledged)
 			if writeErr != nil {
 				return fmt.Errorf("write login acknowledged: %w", writeErr)
 			}
-			return c.startProxy(loginAcknowledgedLength)
+			return c.startProxy(r, w, loginAcknowledgedLength)
 
 		default:
 			return fmt.Errorf("unexpected login packet: 0x%02x", pkt.packetID)
@@ -278,9 +309,9 @@ func (c *clientConn) handshake() error {
 }
 
 // handleEncryptionRequest performs the shared-secret exchange and reports the
-// session profile plus whether the session server was joined, which decides how
-// strictly the returned game profile can be checked.
-func (c *clientConn) handleEncryptionRequest(pkt *mcPacket, profile loginProfile) (loginProfile, bool, error) {
+// updated streams, session profile, and whether the session server was joined,
+// which decides how strictly the returned game profile can be checked.
+func (c *clientConn) handleEncryptionRequest(r io.Reader, w io.Writer, pkt *mcPacket, profile loginProfile) (io.Reader, io.Writer, loginProfile, bool, error) {
 	var (
 		serverId           String
 		publicKey          Bytes
@@ -290,41 +321,41 @@ func (c *clientConn) handleEncryptionRequest(pkt *mcPacket, profile loginProfile
 
 	err := pkt.readFields(&serverId, &publicKey, &verifyToken, &shouldAuthenticate)
 	if err != nil {
-		return profile, false, fmt.Errorf("read encryption request fields: %w", err)
+		return r, w, profile, false, fmt.Errorf("read encryption request fields: %w", err)
 	}
 
 	// shouldAuthenticate is false for an offline-mode server that still encrypts.
 	// XMC only reproduces the online-mode login, so the client does not pretend
 	// to authenticate against it.
 	if c.yggdrasil != nil && !shouldAuthenticate {
-		return profile, false, fmt.Errorf("server asked the client not to authenticate: offline-mode servers are not supported")
+		return r, w, profile, false, fmt.Errorf("server asked the client not to authenticate: offline-mode servers are not supported")
 	}
 
 	if c.yggdrasil == nil && !bytes.Equal(publicKey, c.rsaPublicKey) {
-		return profile, false, fmt.Errorf("server public key mismatch")
+		return r, w, profile, false, fmt.Errorf("server public key mismatch")
 	}
 
 	k, err := x509.ParsePKIXPublicKey(publicKey)
 	if err != nil {
-		return profile, false, fmt.Errorf("parse server public key: %w", err)
+		return r, w, profile, false, fmt.Errorf("parse server public key: %w", err)
 	}
 
 	rsaPublicKey, ok := k.(*rsa.PublicKey)
 	if !ok {
-		return profile, false, fmt.Errorf("parse server public key: not rsa")
+		return r, w, profile, false, fmt.Errorf("parse server public key: not rsa")
 	}
 	if rsaPublicKey.N.BitLen() < 1024 {
-		return profile, false, fmt.Errorf("server public key is too short: %d bits", rsaPublicKey.N.BitLen())
+		return r, w, profile, false, fmt.Errorf("server public key is too short: %d bits", rsaPublicKey.N.BitLen())
 	}
 
 	sharedSecret := make([]byte, 16)
 	if _, err = rand.Read(sharedSecret); err != nil {
-		return profile, false, fmt.Errorf("generate shared secret: %w", err)
+		return r, w, profile, false, fmt.Errorf("generate shared secret: %w", err)
 	}
 
 	encryptedSharedSecret, err := rsa.EncryptPKCS1v15(rand.Reader, rsaPublicKey, sharedSecret)
 	if err != nil {
-		return profile, false, fmt.Errorf("encrypt shared secret: %w", err)
+		return r, w, profile, false, fmt.Errorf("encrypt shared secret: %w", err)
 	}
 
 	if c.yggdrasil == nil {
@@ -333,60 +364,60 @@ func (c *clientConn) handleEncryptionRequest(pkt *mcPacket, profile loginProfile
 
 	encryptedVerifyToken, err := rsa.EncryptPKCS1v15(rand.Reader, rsaPublicKey, verifyToken)
 	if err != nil {
-		return profile, false, fmt.Errorf("encrypt verify token: %w", err)
+		return r, w, profile, false, fmt.Errorf("encrypt verify token: %w", err)
 	}
 
 	// Send Encryption Response, then switch the ciphers on: vanilla starts
 	// encrypting only after the response itself has been written.
 	err = writePacket(
-		c.writer,
+		w,
 		c.protocol.login.serverboundKey,
 		(*Bytes)(&encryptedSharedSecret),
 		(*Bytes)(&encryptedVerifyToken),
 	)
 	if err != nil {
-		return profile, false, fmt.Errorf("write encryption response: %w", err)
+		return r, w, profile, false, fmt.Errorf("write encryption response: %w", err)
 	}
 
-	c.reader, err = newCryptoReader(c.reader, sharedSecret)
+	r, err = newCryptoReader(r, sharedSecret)
 	if err != nil {
-		return profile, false, fmt.Errorf("new crypto reader: %w", err)
+		return r, w, profile, false, fmt.Errorf("new crypto reader: %w", err)
 	}
 
-	c.writer, err = newCryptoWriter(c.writer, sharedSecret)
+	w, err = newCryptoWriter(w, sharedSecret)
 	if err != nil {
-		return profile, false, fmt.Errorf("new crypto writer: %w", err)
+		return r, w, profile, false, fmt.Errorf("new crypto writer: %w", err)
 	}
 
 	// Online mode: join the session with the digest of the handshake data so the
 	// server can verify it through hasJoined. The password mode has no session
 	// server; its login is authenticated by the pre-shared password instead.
 	if c.yggdrasil == nil {
-		return profile, false, nil
+		return r, w, profile, false, nil
 	}
 
 	serverID := minecraftServerID(string(serverId), sharedSecret, publicKey)
-	token, joinErr := c.yggdrasil.join(context.Background(), serverID)
+	token, joinErr := c.yggdrasil.join(c.closeCtx, serverID)
 	if joinErr != nil {
-		return profile, false, fmt.Errorf("yggdrasil session join: %w", joinErr)
+		return r, w, profile, false, fmt.Errorf("yggdrasil session join: %w", joinErr)
 	}
 	profileUUID, uuidErr := normalizeMinecraftUUID(token.profile.ID)
 	if uuidErr != nil {
-		return profile, false, fmt.Errorf("yggdrasil session join: %w", uuidErr)
+		return r, w, profile, false, fmt.Errorf("yggdrasil session join: %w", uuidErr)
 	}
-	return loginProfile{Username: token.profile.Name, UUID: profileUUID}, true, nil
+	return r, w, loginProfile{Username: token.profile.Name, UUID: profileUUID}, true, nil
 }
 
 // answerCustomQuery replies to a login query with a null payload, which is what
 // a vanilla 26.x client sends.
-func (c *clientConn) answerCustomQuery(pkt *mcPacket) error {
+func (c *clientConn) answerCustomQuery(w io.Writer, pkt *mcPacket) error {
 	var transactionID Varint
 	if err := pkt.readFields(&transactionID); err != nil {
 		return fmt.Errorf("read login query: %w", err)
 	}
 	// The answer payload is nullable; a vanilla 26.x client leaves it absent.
 	answered := Boolean(false)
-	if err := writePacket(c.writer, c.protocol.login.serverboundCustomQueryAnswer, &transactionID, &answered); err != nil {
+	if err := writePacket(w, c.protocol.login.serverboundCustomQueryAnswer, &transactionID, &answered); err != nil {
 		return fmt.Errorf("write login query answer: %w", err)
 	}
 	return nil
@@ -394,14 +425,14 @@ func (c *clientConn) answerCustomQuery(pkt *mcPacket) error {
 
 // answerCookieRequest replies with an absent cookie, like a client that has
 // never received a cookie for the key.
-func (c *clientConn) answerCookieRequest(pkt *mcPacket) error {
+func (c *clientConn) answerCookieRequest(w io.Writer, pkt *mcPacket) error {
 	var key String
 	if err := pkt.readFields(&key); err != nil {
 		return fmt.Errorf("read login cookie request: %w", err)
 	}
 	// The cookie is nullable; an absent value means "no cookie for this key".
 	answered := Boolean(false)
-	if err := writePacket(c.writer, c.protocol.login.serverboundCookieResponse, &key, &answered); err != nil {
+	if err := writePacket(w, c.protocol.login.serverboundCookieResponse, &key, &answered); err != nil {
 		return fmt.Errorf("write login cookie response: %w", err)
 	}
 	return nil
@@ -438,7 +469,7 @@ func (c *clientConn) verifyLoginProfile(received, selected loginProfile, joinedS
 		if !sameProfileIdentity(received, selected) {
 			return fmt.Errorf("login profile mismatch")
 		}
-		if err := c.yggdrasil.verifyLoginProfile(received); err != nil {
+		if err := c.yggdrasil.verifyLoginProfileContext(c.closeCtx, received); err != nil {
 			return fmt.Errorf("verify login profile: %w", err)
 		}
 	case c.yggdrasil == nil:
@@ -451,14 +482,14 @@ func (c *clientConn) verifyLoginProfile(received, selected loginProfile, joinedS
 
 // startProxy runs the startup padding and hands the connection to the tick
 // stream. It is called once the login reached the configuration state.
-func (c *clientConn) startProxy(loginAcknowledgedLength int) error {
-	c.reader = newPaddingReader(c.reader, true, c.paddingChannel, c.protocol.configuration)
-	if err := runPaddingSchedule(c.writer, true, loginAcknowledgedLength, c.paddingSchedule, c.paddingPause, c.paddingChannel, c.protocol.configuration); err != nil {
+func (c *clientConn) startProxy(r io.Reader, w io.Writer, loginAcknowledgedLength int) error {
+	r = newPaddingReader(r, true, c.paddingChannel, c.protocol.configuration)
+	if err := runPaddingSchedule(w, true, loginAcknowledgedLength, c.paddingSchedule, c.paddingPause, c.paddingChannel, c.protocol.configuration); err != nil {
 		_ = c.Close() // Unblock the startup reader if writing failed.
 		return fmt.Errorf("run startup padding: %w", err)
 	}
 
-	packet := newTickStream(c.reader, c.writer, true, c.protocol.configuration, c.dataChannel, c.paddingChannel)
+	packet := newTickStream(r, w, true, c.protocol.configuration, c.dataChannel, c.paddingChannel)
 	c.lifecycleMu.Lock()
 	if c.closed {
 		c.lifecycleMu.Unlock()
@@ -497,13 +528,17 @@ func (c *clientConn) Close() error {
 	c.closed = true
 	packet := c.packet
 	c.lifecycleMu.Unlock()
-	c.closeOnce.Do(func() { close(c.done) })
+	c.closeOnce.Do(func() {
+		if c.closeCancel != nil {
+			c.closeCancel()
+		}
+		close(c.done)
+	})
 	if packet != nil {
 		// Write returns once data is queued for the next tick, so a graceful
 		// close has to flush the last tick instead of dropping it.
 		_ = c.c.SetWriteDeadline(time.Now().Add(time.Second))
-		_ = packet.Flush()
-		packet.Stop()
+		_ = packet.DrainAndStop()
 	}
 	return c.c.Close()
 }
