@@ -265,3 +265,61 @@ func TestGlobalDialerEntryCleanedUpOnInstanceClose(t *testing.T) {
 	}
 	t.Fatalf("splithttp dialer entry was not cleaned up on Instance.Close (closed=%v)", client.IsClosed())
 }
+
+func TestPacketUpUsesSingleXmuxConcurrencySlotPerConn(t *testing.T) {
+	orig := getHTTPClientFn
+	t.Cleanup(func() { getHTTPClientFn = orig })
+
+	stub := &dialerPacketCaptureStub{postCh: make(chan struct{}, 4)}
+	xmuxMgr := NewXmuxManager(&XmuxConfig{
+		MaxConcurrency: &RangeConfig{From: 2, To: 2},
+	}, func() XmuxConn {
+		return stub
+	})
+	getHTTPClientFn = func(ctx context.Context, _ xnet.Destination, _ *internet.MemoryStreamConfig) (DialerClient, *XmuxClient) {
+		c := xmuxMgr.AcquireXmuxClient(ctx)
+		return c.XmuxConn.(DialerClient), c
+	}
+
+	streamSettings := &internet.MemoryStreamConfig{
+		ProtocolSettings: &Config{
+			Mode: "packet-up",
+			ScMaxEachPostBytes: &RangeConfig{
+				From: buf.Size,
+				To:   buf.Size,
+			},
+		},
+	}
+	dest := xnet.TCPDestination(xnet.DomainAddress("example.com"), xnet.Port(443))
+
+	conn1, err := Dial(context.Background(), dest, streamSettings)
+	if err != nil {
+		t.Fatalf("Dial 1 err = %v", err)
+	}
+	conn2, err := Dial(context.Background(), dest, streamSettings)
+	if err != nil {
+		_ = conn1.Close()
+		t.Fatalf("Dial 2 err = %v", err)
+	}
+
+	if len(xmuxMgr.xmuxClients) != 1 {
+		_ = conn1.Close()
+		_ = conn2.Close()
+		t.Fatalf("expected 2 idle packet-up conns to share 1 XmuxClient, got %d", len(xmuxMgr.xmuxClients))
+	}
+	if got := xmuxMgr.xmuxClients[0].Running.Load(); got != 2 {
+		_ = conn1.Close()
+		_ = conn2.Close()
+		t.Fatalf("XmuxClient.Running = %d, want 2", got)
+	}
+
+	_ = conn1.Close()
+	_ = conn2.Close()
+	deadline := time.Now().Add(time.Second)
+	for xmuxMgr.xmuxClients[0].Running.Load() != 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := xmuxMgr.xmuxClients[0].Running.Load(); got != 0 {
+		t.Fatalf("XmuxClient.Running after Close = %d, want 0", got)
+	}
+}

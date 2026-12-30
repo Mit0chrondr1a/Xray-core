@@ -459,15 +459,21 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
 		errors.LogInfo(ctx, fmt.Sprintf("XHTTP is downloading from %s, mode %s, HTTP version %s, host %s", dest2, "stream-down", httpVersion2, requestURL2.Host))
 	}
 
+	var initialUploadHolders atomic.Int32
+	initialUploadHolders.Store(1)
+	initialUploadXmux := xmuxClient
+	releaseInitialUpload := func() {
+		if initialUploadXmux != nil && initialUploadHolders.Add(-1) == 0 {
+			initialUploadXmux.DoneRunning()
+		}
+	}
 	xmuxUsageReleased := false
 	releaseXmuxUsage := func() {
 		if xmuxUsageReleased {
 			return
 		}
 		xmuxUsageReleased = true
-		if xmuxClient != nil {
-			xmuxClient.DoneRunning()
-		}
+		releaseInitialUpload()
 		if hasDownloadLease && xmuxClient2 != nil {
 			xmuxClient2.DoneRunning()
 		}
@@ -551,16 +557,37 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
 	conn.writer = uploadPipeWriter
 
 	var pumpXmux *XmuxClient
+	var pumpOwnsSeparate bool
 	if xmuxClient != nil {
-		xmuxClient.AddRunning()
 		pumpXmux = xmuxClient
+		if hasDownloadLease {
+			// Transfer the initial upload lease to the pump so rotation
+			// releases the old upload client immediately.
+			pumpOwnsSeparate = true
+			initialUploadXmux = nil
+		} else {
+			// Share the single initial lease between conn.onClose and the pump
+			// so an idle packet-up connection counts as 1 concurrency slot.
+			initialUploadHolders.Store(2)
+		}
+	}
+
+	releasePump := func() {
+		if pumpXmux == nil {
+			return
+		}
+		if pumpOwnsSeparate {
+			pumpXmux.DoneRunning()
+		} else {
+			releaseInitialUpload()
+		}
+		pumpXmux = nil
+		pumpOwnsSeparate = false
 	}
 
 	go func() {
 		defer func() {
-			if pumpXmux != nil {
-				pumpXmux.DoneRunning()
-			}
+			releasePump()
 			uploadPipeReader.Interrupt()
 		}()
 		var seq int64
@@ -614,12 +641,11 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
 				if dynamicXmuxClient != nil && (dynamicXmuxClient.LeftRequests.Add(-1) <= 0 ||
 					(dynamicXmuxClient.UnreusableAt != time.Time{} && lastWrite.After(dynamicXmuxClient.UnreusableAt))) {
 					nextHTTPClient, nextXmuxClient := getClient(chunkCtx, dest, streamSettings)
-					if pumpXmux != nil {
-						pumpXmux.DoneRunning()
-					}
+					releasePump()
 					dynamicHTTPClient = nextHTTPClient
 					dynamicXmuxClient = nextXmuxClient
 					pumpXmux = nextXmuxClient
+					pumpOwnsSeparate = nextXmuxClient != nil
 				}
 
 				client := dynamicHTTPClient
