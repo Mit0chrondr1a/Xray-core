@@ -168,19 +168,19 @@ func (r *Router) ReloadRules(config *Config, shouldAppend bool) error {
 				return errors.New("duplicate ruleTag ", rr.RuleTag)
 			}
 			existTags[rr.RuleTag] = true
-			if wh := rule.GetWebhook(); wh != nil {
-				notifier, err := NewWebhookNotifier(wh)
-				if err != nil {
-					return err
-				}
-				rr.Webhook = notifier
-			}
 			if btag := rule.GetBalancingTag(); len(btag) > 0 {
 				brule, found := newBalancers[btag]
 				if !found {
 					return errors.New("balancer ", btag, " not found")
 				}
 				rr.Balancer = brule
+			}
+			if wh := rule.GetWebhook(); wh != nil {
+				notifier, err := NewWebhookNotifier(wh)
+				if err != nil {
+					return err
+				}
+				rr.Webhook = notifier
 			}
 			newRules = append(newRules, rr)
 			addedRules = append(addedRules, rr)
