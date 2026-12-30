@@ -12,6 +12,7 @@ import (
 	"testing"
 	"unsafe"
 
+	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/transport/internet"
 	"golang.org/x/sys/windows"
 	"golang.zx2c4.com/wireguard/windows/tunnel/winipcfg"
@@ -287,11 +288,21 @@ func TestDNSOutsideTUN(t *testing.T) {
 func TestResolveOnOwn(t *testing.T) {
 	internet.SkipDNSServers([]netip.Addr{netip.MustParseAddr("::ffff:203.0.113.53")})
 	t.Cleanup(func() { internet.SkipDNSServers(nil) })
-	preferGo, dial := net.DefaultResolver.PreferGo, net.DefaultResolver.Dial
-	saved := resolveOnOwn()
-	t.Cleanup(saved.restore)
-	if !net.DefaultResolver.PreferGo || net.DefaultResolver.Dial == nil {
+	origStd := net.DefaultResolver
+	origXnet := xnet.DefaultResolver
+	t.Cleanup(func() {
+		net.DefaultResolver = origStd
+		xnet.DefaultResolver = origXnet
+	})
+
+	saved1 := resolveOnOwn()
+	t.Cleanup(saved1.restore)
+	installed := net.DefaultResolver
+	if installed == nil || !installed.PreferGo || installed.Dial == nil {
 		t.Fatal("net.DefaultResolver is unchanged")
+	}
+	if xnet.DefaultResolver != installed {
+		t.Fatal("xnet.DefaultResolver does not match net.DefaultResolver during override")
 	}
 	if _, err := net.DefaultResolver.Dial(context.Background(), "udp", "203.0.113.53:53"); err == nil {
 		t.Error("the TUN's DNS server was not skipped")
@@ -301,9 +312,33 @@ func TestResolveOnOwn(t *testing.T) {
 		t.Fatal(err)
 	}
 	conn.Close()
-	saved.restore()
-	if net.DefaultResolver.PreferGo != preferGo || (net.DefaultResolver.Dial == nil) != (dial == nil) {
-		t.Error("net.DefaultResolver is not restored")
+
+	// Overlapping second override must reuse the same resolver pointer.
+	saved2 := resolveOnOwn()
+	t.Cleanup(saved2.restore)
+	if net.DefaultResolver != installed || xnet.DefaultResolver != installed {
+		t.Error("overlapping resolveOnOwn replaced active resolver pointer")
+	}
+	saved2.restore()
+	if net.DefaultResolver != installed || xnet.DefaultResolver != installed {
+		t.Error("restoring second override prematurely restored original resolver")
+	}
+
+	saved1.restore()
+	if net.DefaultResolver != origStd || xnet.DefaultResolver != origXnet {
+		t.Error("default resolvers were not restored after last restore")
+	}
+
+	// Nil DefaultResolver must not panic.
+	net.DefaultResolver = nil
+	xnet.DefaultResolver = nil
+	savedNil := resolveOnOwn()
+	if net.DefaultResolver == nil || !net.DefaultResolver.PreferGo || xnet.DefaultResolver != net.DefaultResolver {
+		t.Error("resolveOnOwn with nil DefaultResolver did not install valid resolver")
+	}
+	savedNil.restore()
+	if net.DefaultResolver != nil || xnet.DefaultResolver != nil {
+		t.Error("nil DefaultResolver was not restored")
 	}
 }
 

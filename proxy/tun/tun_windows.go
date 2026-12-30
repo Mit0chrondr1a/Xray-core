@@ -21,6 +21,7 @@ import (
 	"unsafe"
 
 	"github.com/xtls/xray-core/common/errors"
+	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/transport/internet"
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
@@ -334,6 +335,7 @@ startOver:
 		}
 		t.skipStop, t.skipDone = skipStop, skipDone
 		t.Unlock()
+		luid := t.luid
 		go func() {
 			defer close(skipDone)
 			ticker := time.NewTicker(5 * time.Second)
@@ -341,7 +343,7 @@ startOver:
 			for {
 				select {
 				case <-ticker.C:
-					if skipped, err := tunOnlyDNS(t.luid, dns); err == nil {
+					if skipped, err := tunOnlyDNS(luid, dns); err == nil {
 						internet.SkipDNSServers(skipped)
 					}
 				case <-skipStop:
@@ -513,7 +515,6 @@ func (t *WindowsTun) Close() error {
 	skipDone := t.skipDone
 	t.skipDone = nil
 	luid := t.luid
-	t.luid = 0
 	session := t.session
 	t.session = wintun.Session{}
 	adapter := t.adapter
@@ -529,6 +530,10 @@ func (t *WindowsTun) Close() error {
 		cbi.Unregister()
 	}
 	t.guard.restore()
+	if skipStop != nil {
+		close(skipStop)
+		<-skipDone
+	}
 	if luid != 0 {
 		luid.FlushRoutes(windows.AF_INET)
 		luid.FlushIPAddresses(windows.AF_INET)
@@ -542,10 +547,6 @@ func (t *WindowsTun) Close() error {
 	}
 	if resolver != nil {
 		resolver.restore()
-	}
-	if skipStop != nil {
-		close(skipStop)
-		<-skipDone
 	}
 	internet.SkipDNSServers(nil)
 	if len(t.options.DNS) > 0 || len(t.options.AutoSystemRoutingTable) > 0 {
@@ -564,9 +565,10 @@ func (t *WindowsTun) Close() error {
 }
 
 var (
-	defaultResolverMu   sync.Mutex
-	defaultResolverOrig *net.Resolver
-	defaultResolverRefs int
+	defaultResolverMu       sync.Mutex
+	defaultResolverOrig     *net.Resolver
+	defaultResolverXnetOrig *net.Resolver
+	defaultResolverRefs     int
 )
 
 type savedResolver struct {
@@ -587,36 +589,43 @@ func resolveOnOwn() *savedResolver {
 	defer defaultResolverMu.Unlock()
 	if defaultResolverRefs == 0 {
 		defaultResolverOrig = net.DefaultResolver
-	}
-	defaultResolverRefs++
-	dialer := &net.Dialer{Control: func(network, address string, c syscall.RawConn) error {
-		for _, ctl := range internet.SnapshotControllers() {
-			if err := ctl(network, address, c); err != nil {
-				return err
-			}
+		defaultResolverXnetOrig = xnet.DefaultResolver
+		strictErrors := false
+		if defaultResolverOrig != nil {
+			strictErrors = defaultResolverOrig.StrictErrors
 		}
-		return nil
-	}}
-	// Go's resolver moves on to the next server right away when a dial fails.
-	net.DefaultResolver = &net.Resolver{
-		PreferGo:     true,
-		StrictErrors: defaultResolverOrig.StrictErrors,
-		Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
-			if internet.IsSkippedDNSServer(address) {
-				return nil, errors.New("skipped DNS server ", address)
-			}
-			// A socket of the server's IP version only needs that version bound
-			// to the interface, which a dual-stack one would need both of.
-			if ap, err := netip.ParseAddrPort(address); err == nil && (network == "udp" || network == "tcp") {
-				if ap.Addr().Unmap().Is4() {
-					network += "4"
-				} else {
-					network += "6"
+		dialer := &net.Dialer{Control: func(network, address string, c syscall.RawConn) error {
+			for _, ctl := range internet.SnapshotControllers() {
+				if err := ctl(network, address, c); err != nil {
+					return err
 				}
 			}
-			return dialer.DialContext(ctx, network, address)
-		},
+			return nil
+		}}
+		// Go's resolver moves on to the next server right away when a dial fails.
+		r := &net.Resolver{
+			PreferGo:     true,
+			StrictErrors: strictErrors,
+			Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
+				if internet.IsSkippedDNSServer(address) {
+					return nil, errors.New("skipped DNS server ", address)
+				}
+				// A socket of the server's IP version only needs that version bound
+				// to the interface, which a dual-stack one would need both of.
+				if ap, err := netip.ParseAddrPort(address); err == nil && (network == "udp" || network == "tcp") {
+					if ap.Addr().Unmap().Is4() {
+						network += "4"
+					} else {
+						network += "6"
+					}
+				}
+				return dialer.DialContext(ctx, network, address)
+			},
+		}
+		net.DefaultResolver = r
+		xnet.DefaultResolver = r
 	}
+	defaultResolverRefs++
 	return &savedResolver{}
 }
 
@@ -630,7 +639,9 @@ func (s *savedResolver) restore() {
 	defaultResolverRefs--
 	if defaultResolverRefs == 0 {
 		net.DefaultResolver = defaultResolverOrig
+		xnet.DefaultResolver = defaultResolverXnetOrig
 		defaultResolverOrig = nil
+		defaultResolverXnetOrig = nil
 	}
 }
 
