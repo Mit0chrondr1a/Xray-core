@@ -28,7 +28,7 @@ func (d *readDeadline) set(t time.Time) {
 	d.mu.Unlock()
 }
 
-func (d *readDeadline) readPacket(readCh <-chan packet) (packet, error) {
+func (d *readDeadline) readPacket(readCh <-chan packet, readDone <-chan struct{}) (packet, error) {
 	for {
 		d.mu.Lock()
 		d.initLocked()
@@ -39,15 +39,14 @@ func (d *readDeadline) readPacket(readCh <-chan packet) (packet, error) {
 		if !rd.IsZero() {
 			remaining := time.Until(rd)
 			if remaining <= 0 {
-				select {
-				case pkt, ok := <-readCh:
-					if !ok {
+				if readDone != nil {
+					select {
+					case <-readDone:
 						return packet{}, io.EOF
+					default:
 					}
-					return pkt, nil
-				default:
-					return packet{}, os.ErrDeadlineExceeded
 				}
+				return packet{}, os.ErrDeadlineExceeded
 			}
 			timer := time.NewTimer(remaining)
 			select {

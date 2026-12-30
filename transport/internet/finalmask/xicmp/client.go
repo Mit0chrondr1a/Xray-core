@@ -244,7 +244,7 @@ func (c *xicmpConnClient) recv6() {
 }
 
 func (c *xicmpConnClient) ReadFrom(p []byte) (n int, addr net.Addr, err error) {
-	pkt, err := c.readDeadline.readPacket(c.readCh)
+	pkt, err := c.readDeadline.readPacket(c.readCh, c.readDone)
 	if err != nil {
 		return 0, nil, err
 	}

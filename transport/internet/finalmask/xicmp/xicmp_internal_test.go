@@ -32,9 +32,32 @@ func TestXICMPReadDeadlineClearExtendAndExpiry(t *testing.T) {
 	copy(pktBuf, "pong")
 	c.readCh <- packet{p: pktBuf[:4]}
 
+	// An expired deadline must return os.ErrDeadlineExceeded even when a live packet is queued.
+	if err := c.SetReadDeadline(time.Now().Add(-time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := c.ReadFrom(buf[:]); !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("ReadFrom with past deadline and queued packet = %v, want os.ErrDeadlineExceeded", err)
+	}
+	if err := c.SetReadDeadline(time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+
 	n, _, err := c.ReadFrom(buf[:])
 	if err != nil || string(buf[:n]) != "pong" {
 		t.Fatalf("ReadFrom after clear = (%q, %v), want (pong, nil)", string(buf[:n]), err)
+	}
+
+	// Closed readDone with expired deadline must return io.EOF.
+	closedClient := &xicmpConnClient{
+		readCh:   make(chan packet),
+		readDone: make(chan struct{}),
+		closeCh:  make(chan struct{}),
+	}
+	close(closedClient.readDone)
+	_ = closedClient.SetReadDeadline(time.Now().Add(-time.Second))
+	if _, _, err := closedClient.ReadFrom(buf[:]); !errors.Is(err, io.EOF) {
+		t.Fatalf("closed ReadFrom with expired deadline = %v, want io.EOF", err)
 	}
 
 	// Concurrent deadline updates must be race-free.
