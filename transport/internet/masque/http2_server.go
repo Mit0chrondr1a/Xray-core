@@ -598,6 +598,8 @@ func (st *http2ServerStream) sendLoop() {
 				c.mu.Lock()
 				if st.state == http2StreamClosed || st.state == http2StreamHalfClosedLocal || st.resetErr != nil || c.err != nil {
 					skipped = true
+					c.connSendWindow += int64(allowed)
+					c.cond.Broadcast()
 					c.mu.Unlock()
 					return nil
 				}
@@ -709,7 +711,12 @@ func (b *http2RequestBody) Read(p []byte) (int, error) {
 				}
 			}
 			if streamUpdate > 0 {
-				return fr.WriteWindowUpdate(st.id, uint32(streamUpdate))
+				c.mu.Lock()
+				open := st.state != http2StreamClosed
+				c.mu.Unlock()
+				if open {
+					return fr.WriteWindowUpdate(st.id, uint32(streamUpdate))
+				}
 			}
 			return nil
 		}); err != nil {

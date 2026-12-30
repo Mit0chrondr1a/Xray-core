@@ -703,7 +703,13 @@ func (b *http2ResponseBody) Read(p []byte) (int, error) {
 			if err := fr.WriteWindowUpdate(0, uint32(update)); err != nil {
 				return err
 			}
-			return fr.WriteWindowUpdate(http2StreamID, uint32(update))
+			c.mu.Lock()
+			open := c.streamState != http2StreamClosed
+			c.mu.Unlock()
+			if open {
+				return fr.WriteWindowUpdate(http2StreamID, uint32(update))
+			}
+			return nil
 		}); err != nil {
 			c.fail(err)
 		}

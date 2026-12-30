@@ -1,6 +1,7 @@
 package masque
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/rand"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/xtls/xray-core/transport/internet/masque/connectip"
 	"golang.org/x/net/http2"
 	"golang.org/x/net/http2/hpack"
 )
@@ -421,4 +423,68 @@ func TestHTTP2ServerNoFramesAfterReset(t *testing.T) {
 		require.True(t, sawReset, "expected RST_STREAM on request body Close")
 		p.conn.Close()
 	}
+}
+
+func TestHTTP2ServerAbortedStreamsRefundConnSendWindow(t *testing.T) {
+	// Deterministically verify that when sendLoop skips WriteData after awaitSendWindow
+	// already debited connSendWindow, connSendWindow is refunded.
+	c := &http2ServerConn{
+		bw:             bufio.NewWriter(io.Discard),
+		connSendWindow: http2DefaultWindow,
+		maxFrameSize:   http2DefaultFrameSize,
+		streams:        make(map[uint32]*http2ServerStream),
+	}
+	c.cond.L = &c.mu
+
+	const abortedCount = 6
+	var wg sync.WaitGroup
+	// Hold c.wmu so every stream finishes awaitSendWindow and blocks before WriteData.
+	c.wmu.Lock()
+	for i := range abortedCount {
+		id := uint32(2*i + 1)
+		out := connectip.NewStreamBuffer()
+		_, err := out.Write(bytes.Repeat([]byte("a"), http2DefaultFrameSize))
+		require.NoError(t, err)
+		require.NoError(t, out.Close())
+		st := &http2ServerStream{
+			c:          c,
+			id:         id,
+			state:      http2StreamOpen,
+			headerSent: true,
+			sendWindow: http2StreamWindow,
+			out:        out,
+			sent:       make(chan struct{}),
+		}
+		c.streams[id] = st
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			st.sendLoop()
+		}()
+	}
+
+	// Wait until 4 streams have debited 4*16384 = 65536? 65535 allows 3 full 16384 + 1 of 16383 = 65535.
+	require.Eventually(t, func() bool {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		return c.connSendWindow == 0
+	}, 2*time.Second, time.Millisecond)
+
+	// Mark all streams closed before releasing c.wmu so sendLoop takes the skipped path.
+	c.mu.Lock()
+	for _, st := range c.streams {
+		st.state = http2StreamClosed
+		st.resetErr = errHTTP2StreamClosed
+		st.out.CloseWithError(errHTTP2StreamClosed)
+	}
+	c.cond.Broadcast()
+	c.mu.Unlock()
+	c.wmu.Unlock()
+
+	wg.Wait()
+
+	c.mu.Lock()
+	gotWindow := c.connSendWindow
+	c.mu.Unlock()
+	require.Equal(t, int64(http2DefaultWindow), gotWindow, "connSendWindow must be fully refunded when aborted streams skip WriteData")
 }
