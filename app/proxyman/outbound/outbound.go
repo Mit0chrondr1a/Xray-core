@@ -154,19 +154,30 @@ func (m *Manager) AddHandler(ctx context.Context, handler outbound.Handler) erro
 		return nil
 	}
 
+	startingReserved := false
 	if len(tag) > 0 {
 		if m.starting == nil {
 			m.starting = make(map[string]struct{})
 		}
 		m.starting[tag] = struct{}{}
+		startingReserved = true
 	}
 	m.access.Unlock()
+
+	defer func() {
+		if startingReserved {
+			m.access.Lock()
+			delete(m.starting, tag)
+			m.access.Unlock()
+		}
+	}()
 
 	startErr := handler.Start()
 
 	m.access.Lock()
-	if len(tag) > 0 {
+	if startingReserved {
 		delete(m.starting, tag)
+		startingReserved = false
 	}
 	if startErr != nil {
 		m.access.Unlock()

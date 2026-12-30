@@ -252,8 +252,9 @@ func TestManagerStartRollbackLeavesNotRunning(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Tagged handlers start before untagged handlers, making rollback deterministic.
 	h1 := &lifecycleStubHandler{tag: "a"}
-	h2 := &lifecycleStubHandler{tag: "b", startErr: errors.New("boom")}
+	h2 := &lifecycleStubHandler{tag: "", startErr: errors.New("boom")}
 	if err := m.AddHandler(context.Background(), h1); err != nil {
 		t.Fatal(err)
 	}
@@ -263,7 +264,46 @@ func TestManagerStartRollbackLeavesNotRunning(t *testing.T) {
 	if err := m.Start(); err == nil {
 		t.Fatal("expected Start failure")
 	}
-	if h1.starts.Load() == 1 && h1.closes.Load() != 1 {
-		t.Fatalf("started handler h1 was not rolled back: closes=%d", h1.closes.Load())
+	if h1.starts.Load() != 1 || h1.closes.Load() != 1 {
+		t.Fatalf("started handler h1 rollback = (starts=%d, closes=%d), want (1, 1)", h1.starts.Load(), h1.closes.Load())
+	}
+	// Manager must remain not-running so a newly added handler is not started immediately.
+	h3 := &lifecycleStubHandler{tag: "c"}
+	if err := m.AddHandler(context.Background(), h3); err != nil {
+		t.Fatalf("AddHandler after failed Start error = %v", err)
+	}
+	if h3.starts.Load() != 0 {
+		t.Fatalf("expected manager to remain stopped after failed Start, h3.starts=%d", h3.starts.Load())
+	}
+}
+
+type panickingStartHandler struct {
+	lifecycleStubHandler
+}
+
+func (p *panickingStartHandler) Start() error {
+	panic("boom")
+}
+
+func TestManagerAddHandlerPanicCleansStartingTag(t *testing.T) {
+	m, err := New(context.Background(), &proxyman.OutboundConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Start(); err != nil {
+		t.Fatal(err)
+	}
+
+	func() {
+		defer func() { _ = recover() }()
+		_ = m.AddHandler(context.Background(), &panickingStartHandler{lifecycleStubHandler: lifecycleStubHandler{tag: "panic-tag"}})
+	}()
+
+	replacement := &lifecycleStubHandler{tag: "panic-tag"}
+	if err := m.AddHandler(context.Background(), replacement); err != nil {
+		t.Fatalf("tag remained poisoned in starting map after panic: %v", err)
+	}
+	if replacement.starts.Load() != 1 {
+		t.Fatalf("replacement.starts = %d, want 1", replacement.starts.Load())
 	}
 }
