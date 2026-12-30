@@ -132,3 +132,69 @@ func TestAuthenticationReaderWriterPacket(t *testing.T) {
 		t.Error("error: ", err)
 	}
 }
+
+type failingChunkSizeEncoder struct {
+	err error
+}
+
+func (f failingChunkSizeEncoder) SizeBytes() int32 { return 2 }
+func (f failingChunkSizeEncoder) Encode(uint16, []byte) ([]byte, error) {
+	return nil, f.err
+}
+
+func TestAuthenticationWriterPacketSkipsOversizedButReturnsFatalError(t *testing.T) {
+	key := make([]byte, 16)
+	common.Must2(rand.Read(key))
+	iv := make([]byte, 12)
+	common.Must2(rand.Read(iv))
+
+	// Oversized single packet must still be skipped without failing.
+	cache := buf.New()
+	defer cache.Release()
+	oversized := make([]byte, buf.Size)
+	writer := NewAuthenticationWriter(&AEADAuthenticator{
+		AEAD:                    NewAesGcm(key),
+		NonceGenerator:          GenerateStaticBytes(iv),
+		AdditionalDataGenerator: GenerateEmptyBytes(),
+	}, PlainChunkSizeParser{}, cache, protocol.TransferTypePacket, nil)
+	if err := writer.WriteMultiBuffer(buf.MergeBytes(nil, oversized)); err != nil {
+		t.Fatalf("oversized packet should be skipped, got err: %v", err)
+	}
+	if cache.Len() != 0 {
+		t.Fatalf("expected empty output for skipped oversized packet, got %d bytes", cache.Len())
+	}
+
+	// Fatal Encode error (e.g. AEAD length nonce exhaustion) must be returned.
+	encodeErr := io.ErrShortWrite
+	writer2 := NewAuthenticationWriter(&AEADAuthenticator{
+		AEAD:                    NewAesGcm(key),
+		NonceGenerator:          GenerateStaticBytes(iv),
+		AdditionalDataGenerator: GenerateEmptyBytes(),
+	}, failingChunkSizeEncoder{err: encodeErr}, cache, protocol.TransferTypePacket, nil)
+	pb := buf.New()
+	_, _ = pb.Write([]byte("pkt"))
+	if err := writer2.WriteMultiBuffer(buf.MultiBuffer{pb}); err != encodeErr {
+		t.Fatalf("got err = %v, want %v", err, encodeErr)
+	}
+
+	// Fatal Seal nonce exhaustion must be returned instead of returning nil.
+	nonceCalls := 0
+	writer3 := NewAuthenticationWriter(&AEADAuthenticator{
+		AEAD: NewAesGcm(key),
+		NonceGenerator: func() []byte {
+			nonceCalls++
+			if nonceCalls > 1 {
+				return nil
+			}
+			return iv
+		},
+		AdditionalDataGenerator: GenerateEmptyBytes(),
+	}, PlainChunkSizeParser{}, cache, protocol.TransferTypePacket, nil)
+	p1 := buf.New()
+	_, _ = p1.Write([]byte("ok"))
+	p2 := buf.New()
+	_, _ = p2.Write([]byte("exhausted"))
+	if err := writer3.WriteMultiBuffer(buf.MultiBuffer{p1, p2}); err == nil {
+		t.Fatal("expected nonce exhaustion error in TransferTypePacket, got nil")
+	}
+}

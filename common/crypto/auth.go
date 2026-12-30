@@ -3,6 +3,7 @@ package crypto
 import (
 	"crypto/cipher"
 	"crypto/rand"
+	goerrors "errors"
 	"io"
 
 	"github.com/xtls/xray-core/common"
@@ -246,6 +247,8 @@ func NewAuthenticationWriter(auth Authenticator, sizeParser ChunkSizeEncoder, wr
 	return w
 }
 
+var errSizeTooLarge = errors.New("size too large")
+
 func (w *AuthenticationWriter) seal(b []byte) (*buf.Buffer, error) {
 	encryptedSize := int32(len(b) + w.auth.Overhead())
 	var paddingSize int32
@@ -256,11 +259,14 @@ func (w *AuthenticationWriter) seal(b []byte) (*buf.Buffer, error) {
 	sizeBytes := w.sizeParser.SizeBytes()
 	totalSize := sizeBytes + encryptedSize + paddingSize
 	if totalSize > buf.Size {
-		return nil, errors.New("size too large: ", totalSize)
+		return nil, errors.New("size too large: ", totalSize).Base(errSizeTooLarge)
 	}
 
 	eb := buf.New()
-	w.sizeParser.Encode(uint16(encryptedSize+paddingSize), eb.Extend(sizeBytes))
+	if _, err := w.sizeParser.Encode(uint16(encryptedSize+paddingSize), eb.Extend(sizeBytes)); err != nil {
+		eb.Release()
+		return nil, err
+	}
 	if _, err := w.auth.Seal(eb.Extend(encryptedSize)[:0], b); err != nil {
 		eb.Release()
 		return nil, err
@@ -321,7 +327,11 @@ func (w *AuthenticationWriter) writePacket(mb buf.MultiBuffer) error {
 
 		eb, err := w.seal(b.Bytes())
 		if err != nil {
-			continue
+			if goerrors.Is(err, errSizeTooLarge) {
+				continue
+			}
+			buf.ReleaseMulti(mb2Write)
+			return err
 		}
 
 		mb2Write = append(mb2Write, eb)

@@ -3,6 +3,7 @@ package encoding_test
 import (
 	"bytes"
 	"context"
+	"io"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -211,6 +212,106 @@ func TestDecodeRequestHeaderSkipsDrainWhenShouldDrainFalse(t *testing.T) {
 	}
 	if got := err.Error(); !bytes.Contains([]byte(got), []byte("drain skipped")) {
 		t.Fatalf("expected drain skipped error, got %q", got)
+	}
+}
+
+func TestAEADAuthenticatedLengthNonceExhaustionReturnsError(t *testing.T) {
+	run := func(t *testing.T, name string, cmd protocol.RequestCommand, clientSide bool) {
+		t.Run(name, func(t *testing.T) {
+			user := &protocol.MemoryUser{Level: 0, Email: "test@example.com"}
+			id := uuid.New()
+			user.Account = toAccount(&vmess.Account{Id: id.String()})
+			req := &protocol.RequestHeader{
+				Version:  1,
+				User:     user,
+				Command:  cmd,
+				Option:   protocol.RequestOptionChunkStream | protocol.RequestOptionAuthenticatedLength,
+				Address:  net.DomainAddress("example.com"),
+				Port:     net.Port(443),
+				Security: protocol.SecurityType_AES128_GCM,
+			}
+
+			var writer buf.Writer
+			if clientSide {
+				client := NewClientSession(context.TODO(), 0)
+				hdr := buf.New()
+				common.Must(client.EncodeRequestHeader(req, hdr))
+				hdr.Release()
+				w, err := client.EncodeRequestBody(req, io.Discard)
+				common.Must(err)
+				writer = w
+			} else {
+				hdr := buf.New()
+				defer hdr.Release()
+				client := NewClientSession(context.TODO(), 0)
+				common.Must(client.EncodeRequestHeader(req, hdr))
+				sh := NewSessionHistory()
+				defer common.Close(sh)
+				uv := vmess.NewTimedUserValidator()
+				common.Must(uv.Add(user))
+				defer common.Close(uv)
+				server := NewServerSession(uv, sh)
+				_, err := server.DecodeRequestHeader(hdr, false)
+				common.Must(err)
+				w, err := server.EncodeResponseBody(req, io.Discard)
+				common.Must(err)
+				writer = w
+			}
+
+			const maxChunks = 1 << 16
+			for i := 0; i < maxChunks; i++ {
+				b := buf.New()
+				_ = b.WriteByte('x')
+				if err := writer.WriteMultiBuffer(buf.MultiBuffer{b}); err != nil {
+					t.Fatalf("unexpected error before nonce exhaustion at chunk %d: %v", i, err)
+				}
+			}
+			b := buf.New()
+			_ = b.WriteByte('x')
+			if err := writer.WriteMultiBuffer(buf.MultiBuffer{b}); err == nil {
+				t.Fatal("expected nonce exhaustion error on chunk 65536, got nil")
+			}
+		})
+	}
+
+	run(t, "client_stream", protocol.RequestCommandTCP, true)
+	run(t, "server_stream", protocol.RequestCommandTCP, false)
+	run(t, "client_packet", protocol.RequestCommandUDP, true)
+	run(t, "server_packet", protocol.RequestCommandUDP, false)
+}
+
+func TestAEADPacketNonceExhaustionWithoutAuthLengthReturnsError(t *testing.T) {
+	user := &protocol.MemoryUser{Level: 0, Email: "test@example.com"}
+	id := uuid.New()
+	user.Account = toAccount(&vmess.Account{Id: id.String()})
+	req := &protocol.RequestHeader{
+		Version:  1,
+		User:     user,
+		Command:  protocol.RequestCommandUDP,
+		Option:   protocol.RequestOptionChunkStream,
+		Address:  net.DomainAddress("example.com"),
+		Port:     net.Port(53),
+		Security: protocol.SecurityType_AES128_GCM,
+	}
+	client := NewClientSession(context.TODO(), 0)
+	hdr := buf.New()
+	common.Must(client.EncodeRequestHeader(req, hdr))
+	hdr.Release()
+	writer, err := client.EncodeRequestBody(req, io.Discard)
+	common.Must(err)
+
+	const maxChunks = 1 << 16
+	for i := 0; i < maxChunks; i++ {
+		b := buf.New()
+		_ = b.WriteByte('u')
+		if err := writer.WriteMultiBuffer(buf.MultiBuffer{b}); err != nil {
+			t.Fatalf("unexpected error before nonce exhaustion at packet %d: %v", i, err)
+		}
+	}
+	b := buf.New()
+	_ = b.WriteByte('u')
+	if err := writer.WriteMultiBuffer(buf.MultiBuffer{b}); err == nil {
+		t.Fatal("expected nonce exhaustion error on UDP packet 65536, got nil")
 	}
 }
 

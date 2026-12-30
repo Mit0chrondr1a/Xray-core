@@ -55,10 +55,10 @@ func (s *ShakeSizeParser) Decode(b []byte) (uint16, error) {
 	return mask ^ size, nil
 }
 
-func (s *ShakeSizeParser) Encode(size uint16, b []byte) []byte {
+func (s *ShakeSizeParser) Encode(size uint16, b []byte) ([]byte, error) {
 	mask := s.next()
 	binary.BigEndian.PutUint16(b, mask^size)
-	return b[:2]
+	return b[:2], nil
 }
 
 func (s *ShakeSizeParser) NextPaddingLen() uint16 {

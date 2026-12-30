@@ -4,7 +4,6 @@ import (
 	"encoding/binary"
 	"io"
 
-	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 )
 
@@ -17,7 +16,7 @@ type ChunkSizeDecoder interface {
 // ChunkSizeEncoder is a utility class to encode size value into bytes.
 type ChunkSizeEncoder interface {
 	SizeBytes() int32
-	Encode(uint16, []byte) []byte
+	Encode(uint16, []byte) ([]byte, error)
 }
 
 type PaddingLengthGenerator interface {
@@ -31,9 +30,9 @@ func (PlainChunkSizeParser) SizeBytes() int32 {
 	return 2
 }
 
-func (PlainChunkSizeParser) Encode(size uint16, b []byte) []byte {
+func (PlainChunkSizeParser) Encode(size uint16, b []byte) ([]byte, error) {
 	binary.BigEndian.PutUint16(b, size)
-	return b[:2]
+	return b[:2], nil
 }
 
 func (PlainChunkSizeParser) Decode(b []byte) (uint16, error) {
@@ -48,11 +47,9 @@ func (p *AEADChunkSizeParser) SizeBytes() int32 {
 	return 2 + int32(p.Auth.Overhead())
 }
 
-func (p *AEADChunkSizeParser) Encode(size uint16, b []byte) []byte {
+func (p *AEADChunkSizeParser) Encode(size uint16, b []byte) ([]byte, error) {
 	binary.BigEndian.PutUint16(b, size-uint16(p.Auth.Overhead()))
-	b, err := p.Auth.Seal(b[:0], b[:2])
-	common.Must(err)
-	return b
+	return p.Auth.Seal(b[:0], b[:2])
 }
 
 func (p *AEADChunkSizeParser) Decode(b []byte) (uint16, error) {
@@ -147,7 +144,13 @@ func (w *ChunkStreamWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 		mb = mb2
 
 		b := buf.New()
-		w.sizeEncoder.Encode(uint16(slice.Len()), b.Extend(w.sizeEncoder.SizeBytes()))
+		if _, err := w.sizeEncoder.Encode(uint16(slice.Len()), b.Extend(w.sizeEncoder.SizeBytes())); err != nil {
+			b.Release()
+			buf.ReleaseMulti(slice)
+			buf.ReleaseMulti(mb)
+			buf.ReleaseMulti(mb2Write)
+			return err
+		}
 		mb2Write = append(mb2Write, b)
 		mb2Write = append(mb2Write, slice...)
 
