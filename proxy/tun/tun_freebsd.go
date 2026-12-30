@@ -190,6 +190,13 @@ func (t *FreeBSDTun) Start() error {
 			_ = t.unsetSystemRoutes()
 			return err
 		}
+		unix.CloseOnExec(fd)
+		if err := unix.SetNonblock(fd, true); err != nil {
+			_ = unix.Close(fd)
+			t.unsetEscapeFib()
+			_ = t.unsetSystemRoutes()
+			return err
+		}
 		t.routeMonitor = os.NewFile(uintptr(fd), "xray-route-monitor")
 		t.routeMonitorWG.Add(1)
 		go func() {
