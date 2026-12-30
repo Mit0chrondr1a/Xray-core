@@ -114,7 +114,10 @@ func (s *tickStream) flushTick() error {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 
-	data := s.takeQueue()
+	data, closed := s.takeQueue()
+	if closed {
+		return nil
+	}
 
 	s.batch.Reset()
 	if err := s.writeDataPackets(&s.batch, data); err != nil {
@@ -140,7 +143,7 @@ func (s *tickStream) Flush() error {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 
-	data := s.takeQueue()
+	data, _ := s.takeQueue()
 	if len(data) == 0 {
 		return nil
 	}
@@ -156,9 +159,12 @@ func (s *tickStream) Flush() error {
 	return err
 }
 
-func (s *tickStream) takeQueue() []byte {
+func (s *tickStream) takeQueue() ([]byte, bool) {
 	s.queueMu.Lock()
 	defer s.queueMu.Unlock()
+	if s.closed {
+		return nil, true
+	}
 	data := s.queue
 	s.queue = s.flushBuf[:0]
 	if cap(s.queue) > maxRetainedBuf {
@@ -166,7 +172,7 @@ func (s *tickStream) takeQueue() []byte {
 	}
 	s.flushBuf = data
 	s.queueCond.Broadcast()
-	return data
+	return data, false
 }
 
 func (s *tickStream) writeDataPackets(batch *bytes.Buffer, data []byte) error {

@@ -251,3 +251,18 @@ func TestTickStreamDrainAndStopNoDroppedWrites(t *testing.T) {
 		}
 	}
 }
+
+func TestTickStreamFlushTickSkipsAfterDrainAndStop(t *testing.T) {
+	writer := &tickTestWriter{}
+	stream := newTickStream(nil, writer, true, configurationPacketIDs121, DefaultDataChannel, DefaultPaddingChannel)
+	if err := stream.DrainAndStop(); err != nil {
+		t.Fatalf("DrainAndStop error = %v", err)
+	}
+	before := len(writer.snapshot())
+	if err := stream.flushTick(); err != nil {
+		t.Fatalf("flushTick after DrainAndStop error = %v", err)
+	}
+	if after := len(writer.snapshot()); after != before {
+		t.Fatalf("flushTick wrote %d extra batches after DrainAndStop", after-before)
+	}
+}

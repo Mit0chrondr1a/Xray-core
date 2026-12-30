@@ -317,6 +317,9 @@ func (c *serverConn) login(r io.Reader, w io.Writer) error {
 		serverID := minecraftServerID(string(serverId), sharedSecret, c.rsaPublicKey)
 		profile, err = c.verifyYggdrasilLogin(string(username), uuid, serverID)
 		if err != nil {
+			if errors.Is(err, net.ErrClosed) {
+				return net.ErrClosed
+			}
 			reason = `{"translate":"multiplayer.disconnect.unverified_username"}`
 			if !errors.Is(err, errYggdrasilNotJoined) {
 				reason = `{"translate":"multiplayer.disconnect.authservers_down"}`
