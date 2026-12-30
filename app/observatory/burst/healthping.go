@@ -124,10 +124,10 @@ func (h *HealthPing) StartScheduler(selector func() ([]string, error)) {
 					(*old)()
 				}
 				h.doCheck(subCtx, tags, interval, h.Settings.SamplingCount)
-				h.cancelPending.CompareAndSwap(&cancel, nil)
+				cleared := h.cancelPending.CompareAndSwap(&cancel, nil)
 				preempted := subCtx.Err() != nil
 				cancel()
-				if !preempted {
+				if cleared && !preempted {
 					h.Cleanup(tags)
 				}
 			}()
