@@ -649,8 +649,12 @@ func (c *tcpConn) acknowledge(s segment) {
 	if c.recovery != tcpRecoveryCongestion && c.sndUna != c.sndNxt && (len(c.sacked) > 0 || !c.sack && c.dupAcks >= 3) {
 		// the system has something past sndUna, or says the same for the third time when it cannot say what it has:
 		// the segment at sndUna is lost. One that can say it repeats itself also for what it got twice
+		wasPMTU := c.recovery == tcpRecoveryPMTU
 		c.congested()
-		c.lost = c.sndUna + min(uint32(c.mss), c.sndNxt-c.sndUna)
+		end := c.sndUna + min(uint32(c.mss), c.sndNxt-c.sndUna)
+		if !wasPMTU || int32(end-c.lost) > 0 {
+			c.lost = end
+		}
 	}
 	if c.recovery != tcpRecoveryNone {
 		if acked == 0 && c.srtt != 0 && !c.headAt.IsZero() && time.Since(c.headAt) > max(c.srtt+max(c.srtt/4, 4*c.rttvar), tcpTick/4) {
@@ -1267,7 +1271,9 @@ func (c *tcpConn) WriteMultiBuffer(mb buf.MultiBuffer) error {
 			pending := c.pendingSends
 			c.pendingSends = nil
 			for _, ps := range pending {
-				c.send(ps.seq, ps.flags, ps.options, ps.payload)
+				if c.err == nil || ps.flags&tcpRst != 0 {
+					c.send(ps.seq, ps.flags, ps.options, ps.payload)
+				}
 			}
 		}
 		if c.ackWanted && c.err == nil {
