@@ -279,3 +279,31 @@ func TestUDPHopConn_HopDialDoesNotBlockWriteOrClose(t *testing.T) {
 		t.Fatal("late-dialed socket after Close was not closed")
 	}
 }
+
+func TestUDPHopConn_ExpiredDeadlineDoesNotReturnQueuedPacket(t *testing.T) {
+	c := &udpHopConn{
+		readCh:     make(chan packet, 1),
+		closeCh:    make(chan struct{}),
+		fatalCh:    make(chan struct{}),
+		deadlineCh: make(chan struct{}),
+	}
+	pktBuf := pool.Get().([]byte)
+	copy(pktBuf, "live")
+	c.readCh <- packet{p: pktBuf[:4], addr: &xnet.UDPAddr{IP: xnet.LocalHostIP.IP(), Port: 53}}
+
+	if err := c.SetReadDeadline(time.Now().Add(-time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	var buf [64]byte
+	if _, _, err := c.ReadFrom(buf[:]); !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("ReadFrom on expired deadline = %v, want os.ErrDeadlineExceeded", err)
+	}
+
+	if err := c.SetReadDeadline(time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	n, _, err := c.ReadFrom(buf[:])
+	if err != nil || string(buf[:n]) != "live" {
+		t.Fatalf("ReadFrom after clearing deadline = (%q, %v), want (live, nil)", string(buf[:n]), err)
+	}
+}

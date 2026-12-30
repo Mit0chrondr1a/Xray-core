@@ -197,7 +197,6 @@ func (c *udpHopConn) hop() {
 func (c *udpHopConn) recv(conn net.PacketConn) {
 	var exitErr error
 	defer func() {
-		c.wg.Done()
 		if !c.local && !c.closed() {
 			c.mu.Lock()
 			if c.fatalErr == nil {
@@ -210,6 +209,7 @@ func (c *udpHopConn) recv(conn net.PacketConn) {
 			c.mu.Unlock()
 			c.fatalOnce.Do(func() { close(c.fatalCh) })
 		}
+		c.wg.Done()
 	}()
 
 	for {
@@ -253,13 +253,8 @@ func (c *udpHopConn) ReadFrom(p []byte) (n int, addr net.Addr, err error) {
 			remaining := time.Until(rd)
 			if remaining <= 0 {
 				select {
-				case pkt, ok := <-c.readCh:
-					if !ok {
-						return 0, nil, io.ErrClosedPipe
-					}
-					n = copy(p, pkt.p)
-					pool.Put(pkt.p[:cap(pkt.p)])
-					return n, pkt.addr, nil
+				case <-c.closeCh:
+					return 0, nil, io.ErrClosedPipe
 				case <-c.fatalCh:
 					return 0, nil, c.getFatalErr()
 				default:
