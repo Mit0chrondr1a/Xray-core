@@ -590,9 +590,6 @@ func (c *Connection) Close() error {
 		return ErrClosedConnection
 	}
 
-	c.dataInput.Signal()
-	c.dataOutput.Signal()
-
 	_, _, changed := c.transition(func(cur State, _ uint32) (State, bool) {
 		switch cur {
 		case StateActive:
@@ -605,6 +602,8 @@ func (c *Connection) Close() error {
 			return cur, false
 		}
 	})
+	c.dataInput.Signal()
+	c.dataOutput.Signal()
 	if !changed {
 		return ErrClosedConnection
 	}
@@ -778,14 +777,16 @@ func (c *Connection) flush() {
 	if state == StateTerminated {
 		return
 	}
-	if state == StateActive && current-atomic.LoadUint32(&c.lastIncomingTime) >= 30000 {
+	if state == StateActive && int32(current-atomic.LoadUint32(&c.lastIncomingTime)) >= 30000 {
 		c.Close()
+		current = c.Elapsed()
 		state, begin = c.stateSnapshot()
 	}
 	if state == StateReadyToClose && c.sendingWorker.IsEmpty() {
 		c.transition(func(cur State, _ uint32) (State, bool) {
 			return StateTerminating, cur == StateReadyToClose
 		})
+		current = c.Elapsed()
 		state, begin = c.stateSnapshot()
 	}
 
@@ -793,21 +794,22 @@ func (c *Connection) flush() {
 		errors.LogDebug(context.Background(), "#", c.meta.Conversation, " sending terminating cmd.")
 		c.Ping(current, CommandTerminate)
 
-		if current-begin > 8000 {
+		if int32(current-begin) > 8000 {
 			c.transition(func(cur State, _ uint32) (State, bool) {
 				return StateTerminated, cur == StateTerminating
 			})
 		}
 		return
 	}
-	if state == StatePeerTerminating && current-begin > 4000 {
+	if state == StatePeerTerminating && int32(current-begin) > 4000 {
 		c.transition(func(cur State, _ uint32) (State, bool) {
 			return StateTerminating, cur == StatePeerTerminating
 		})
+		current = c.Elapsed()
 		state, begin = c.stateSnapshot()
 	}
 
-	if state == StateReadyToClose && current-begin > 15000 {
+	if state == StateReadyToClose && int32(current-begin) > 15000 {
 		c.transition(func(cur State, _ uint32) (State, bool) {
 			return StateTerminating, cur == StateReadyToClose
 		})
@@ -817,7 +819,7 @@ func (c *Connection) flush() {
 	c.receivingWorker.Flush(current)
 	c.sendingWorker.Flush(current)
 
-	if current-atomic.LoadUint32(&c.lastPingTime) >= 3000 {
+	if int32(current-atomic.LoadUint32(&c.lastPingTime)) >= 3000 {
 		c.Ping(current, CommandPing)
 	}
 }

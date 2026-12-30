@@ -223,3 +223,66 @@ func TestListenerCloseRejectsLateOnReceive(t *testing.T) {
 		t.Fatalf("ActiveConnections = %d after Close+OnReceive, want 0", got)
 	}
 }
+
+func TestConnectionFlushDoesNotUnderflowOnNewerTimestamp(t *testing.T) {
+	t.Run("StateReadyToClose with unsent data survives newer stateBeginTime", func(t *testing.T) {
+		conn := newTestKCPConn(21)
+		defer conn.Terminate()
+		b := buf.New()
+		_, _ = b.Write([]byte("keep-me"))
+		if !conn.sendingWorker.Push(b) {
+			t.Fatal("Push failed")
+		}
+		conn.stateMu.Lock()
+		conn.state.Store(int32(StateReadyToClose))
+		conn.stateBeginTime = conn.Elapsed() + 5
+		conn.stateMu.Unlock()
+
+		conn.flush()
+		if got := conn.State(); got != StateReadyToClose {
+			t.Fatalf("state = %v, want StateReadyToClose (uint32 underflow aborted graceful close)", got)
+		}
+		if conn.sendingWorker.IsEmpty() {
+			t.Fatal("sendingWorker data was prematurely discarded")
+		}
+	})
+
+	t.Run("StateTerminating survives newer stateBeginTime", func(t *testing.T) {
+		conn := newTestKCPConn(22)
+		defer conn.Terminate()
+		conn.stateMu.Lock()
+		conn.state.Store(int32(StateTerminating))
+		conn.stateBeginTime = conn.Elapsed() + 5
+		conn.stateMu.Unlock()
+
+		conn.flush()
+		if got := conn.State(); got != StateTerminating {
+			t.Fatalf("state = %v, want StateTerminating", got)
+		}
+	})
+
+	t.Run("StatePeerTerminating survives newer stateBeginTime", func(t *testing.T) {
+		conn := newTestKCPConn(23)
+		defer conn.Terminate()
+		conn.stateMu.Lock()
+		conn.state.Store(int32(StatePeerTerminating))
+		conn.stateBeginTime = conn.Elapsed() + 5
+		conn.stateMu.Unlock()
+
+		conn.flush()
+		if got := conn.State(); got != StatePeerTerminating {
+			t.Fatalf("state = %v, want StatePeerTerminating", got)
+		}
+	})
+
+	t.Run("StateActive survives newer lastIncomingTime", func(t *testing.T) {
+		conn := newTestKCPConn(24)
+		defer conn.Terminate()
+		atomic.StoreUint32(&conn.lastIncomingTime, conn.Elapsed()+5)
+
+		conn.flush()
+		if got := conn.State(); got != StateActive {
+			t.Fatalf("state = %v, want StateActive", got)
+		}
+	})
+}
