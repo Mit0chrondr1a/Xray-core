@@ -95,8 +95,11 @@ type http2Stream struct {
 func (s *http2Stream) Read(b []byte) (int, error)         { return s.reader.Read(b) }
 func (s *http2Stream) ReadByte() (byte, error)            { return s.reader.ReadByte() }
 func (s *http2Stream) Write(b []byte) (int, error)        { return s.body.Write(b) }
-func (s *http2Stream) Close() error                       { return s.body.Close() }
-func (s *http2Stream) CancelRead(quic.StreamErrorCode)    { s.abort() }
+func (s *http2Stream) Close() error { return s.body.closeWrite() }
+func (s *http2Stream) CancelRead(quic.StreamErrorCode) {
+	s.body.waitDrained(closeFlushTimeout)
+	s.abort()
+}
 func (s *http2Stream) CancelWrite(quic.StreamErrorCode)   { s.abort() }
 func (s *http2Stream) SetWriteDeadline(t time.Time) error { return s.body.SetWriteDeadline(t) }
 
@@ -111,6 +114,9 @@ type StreamBuffer struct {
 	cond          sync.Cond
 	buf           []byte
 	closed        bool
+	readStarted   bool
+	eofRead       bool
+	readerClosed  bool
 	err           error
 	deadline      time.Time
 	deadlineTimer *time.Timer
@@ -125,6 +131,7 @@ func NewStreamBuffer() *StreamBuffer {
 func (b *StreamBuffer) Read(p []byte) (int, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	b.readStarted = true
 	for len(b.buf) == 0 && !b.closed && b.err == nil {
 		b.cond.Wait()
 	}
@@ -132,6 +139,8 @@ func (b *StreamBuffer) Read(p []byte) (int, error) {
 		return 0, b.err
 	}
 	if len(b.buf) == 0 {
+		b.eofRead = true
+		b.cond.Broadcast()
 		return 0, io.EOF
 	}
 	n := copy(p, b.buf)
@@ -167,13 +176,42 @@ func (b *StreamBuffer) stopDeadlineTimerLocked() {
 	}
 }
 
-func (b *StreamBuffer) Close() error {
+func (b *StreamBuffer) closeWrite() error {
 	b.mu.Lock()
 	b.closed = true
 	b.stopDeadlineTimerLocked()
 	b.cond.Broadcast()
 	b.mu.Unlock()
 	return nil
+}
+
+func (b *StreamBuffer) Close() error {
+	b.mu.Lock()
+	b.closed = true
+	b.readerClosed = true
+	b.stopDeadlineTimerLocked()
+	b.cond.Broadcast()
+	b.mu.Unlock()
+	return nil
+}
+
+func (b *StreamBuffer) waitDrained(timeout time.Duration) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if !b.closed || b.err != nil || b.readerClosed || b.eofRead || (!b.readStarted && len(b.buf) == 0) {
+		return
+	}
+	timedOut := false
+	timer := time.AfterFunc(timeout, func() {
+		b.mu.Lock()
+		timedOut = true
+		b.cond.Broadcast()
+		b.mu.Unlock()
+	})
+	defer timer.Stop()
+	for !b.readerClosed && !b.eofRead && b.err == nil && !timedOut {
+		b.cond.Wait()
+	}
 }
 
 func (b *StreamBuffer) CloseWithError(err error) {

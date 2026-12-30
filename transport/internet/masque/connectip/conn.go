@@ -65,6 +65,8 @@ const (
 
 var errCapsuleLimit = goerrors.New("connect-ip: capsule limit exceeded")
 
+var closeFlushTimeout = 500 * time.Millisecond
+
 type streamWrite struct {
 	Data []byte
 	Fin  bool
@@ -86,6 +88,7 @@ type Conn struct {
 	mu                   sync.Mutex
 	datagramWriting      bool
 	datagramAborted      bool
+	writeAborted         bool
 	queuedWrites         []streamWrite
 	peerAddresses        []netip.Prefix
 	localRoutes          []IPRoute
@@ -143,6 +146,7 @@ func startProxiedConn(str requestStream, bare bool) *Conn {
 					code = http3.ErrCodeRequestCanceled
 				}
 				c.str.CancelRead(quic.StreamErrorCode(code))
+				_ = c.str.SetWriteDeadline(time.Now())
 				c.str.CancelWrite(quic.StreamErrorCode(code))
 				close(c.writeNotify)
 			} else {
@@ -326,6 +330,7 @@ func (c *Conn) queueWrite(w streamWrite) error {
 		c.closeErr = &CloseError{Remote: false}
 		close(c.closeChan)
 		c.str.CancelRead(quic.StreamErrorCode(http3.ErrCodeExcessiveLoad))
+		_ = c.str.SetWriteDeadline(time.Now())
 		c.str.CancelWrite(quic.StreamErrorCode(http3.ErrCodeExcessiveLoad))
 		close(c.writeNotify)
 		return goerrors.New("connect-ip: capsule queue full")
@@ -443,6 +448,11 @@ func (c *Conn) writeToStream() error {
 	for range c.writeNotify {
 		for {
 			c.mu.Lock()
+			if c.writeAborted {
+				err := c.closeErr
+				c.mu.Unlock()
+				return err
+			}
 			if len(c.queuedWrites) == 0 {
 				c.mu.Unlock()
 				break
@@ -508,7 +518,7 @@ func (c *Conn) writeDatagram(b []byte) error {
 
 	c.mu.Lock()
 	c.datagramWriting = false
-	resetDeadline := c.datagramAborted
+	resetDeadline := c.datagramAborted && !c.writeAborted
 	c.datagramAborted = false
 	c.mu.Unlock()
 	if resetDeadline {
@@ -762,6 +772,14 @@ func (c *Conn) MaxPacketSize() int {
 	return max(0, int(tooLarge.MaxDatagramPayloadSize)-c.datagramOverhead())
 }
 
+func (c *Conn) abortWrite() {
+	c.mu.Lock()
+	c.writeAborted = true
+	c.mu.Unlock()
+	_ = c.str.SetWriteDeadline(time.Now())
+	c.str.CancelWrite(quic.StreamErrorCode(http3.ErrCodeNoError))
+}
+
 func (c *Conn) Close() error {
 	c.closeOnce.Do(func() {
 		c.mu.Lock()
@@ -771,7 +789,14 @@ func (c *Conn) Close() error {
 			c.queueFin()
 		}
 		c.mu.Unlock()
-		c.closeResult = <-c.writeDone
+		timer := time.NewTimer(closeFlushTimeout)
+		select {
+		case c.closeResult = <-c.writeDone:
+			timer.Stop()
+		case <-timer.C:
+			c.abortWrite()
+			c.closeResult = <-c.writeDone
+		}
 		c.str.CancelRead(quic.StreamErrorCode(http3.ErrCodeNoError))
 	})
 	return c.closeResult

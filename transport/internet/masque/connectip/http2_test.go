@@ -61,6 +61,7 @@ func http2RoundTripper(handler http.HandlerFunc) http.RoundTripper {
 		sr := r.Clone(r.Context())
 		sr.Proto, sr.ProtoMajor, sr.ProtoMinor = "HTTP/2.0", 2, 0
 		go func() {
+			defer sr.Body.Close()
 			handler(w, sr)
 			w.WriteHeader(http.StatusOK)
 			pw.Close()
@@ -810,4 +811,65 @@ func TestHTTP2ConcurrentWritePacketAndClose(t *testing.T) {
 
 		require.False(t, str.overlap.Load(), "stream Write overlapped with Close")
 	}
+}
+
+func TestHTTP2CloseDoesNotDeadlockOnStalledFlowControl(t *testing.T) {
+	orig := closeFlushTimeout
+	closeFlushTimeout = 25 * time.Millisecond
+	t.Cleanup(func() { closeFlushTimeout = orig })
+
+	t.Run("blocked writeCapsule", func(t *testing.T) {
+		str, pw := newTestHTTP2Stream()
+		defer pw.Close()
+		conn := newProxiedConn(str)
+		_, err := str.body.Write(make([]byte, maxStreamBuffer))
+		require.NoError(t, err)
+
+		require.NoError(t, conn.AdvertiseRoute([]IPRoute{
+			{StartIP: netip.IPv4Unspecified(), EndIP: netip.MustParseAddr("255.255.255.255")},
+		}))
+		closed := make(chan error, 1)
+		go func() { closed <- conn.Close() }()
+		select {
+		case <-closed:
+		case <-time.After(time.Second):
+			t.Fatal("Conn.Close deadlocked with writeCapsule blocked on full StreamBuffer")
+		}
+	})
+
+	t.Run("writeDatagram holding writeMu with capsule queued", func(t *testing.T) {
+		str, pw := newTestHTTP2Stream()
+		defer pw.Close()
+		conn := newProxiedConn(str)
+		_, err := str.body.Write(make([]byte, maxStreamBuffer))
+		require.NoError(t, err)
+
+		pkt := ipv4Packet(64, 17, testSrc4, testDst4, nil, []byte("stall"))
+		dgDone := make(chan error, 1)
+		go func() {
+			_, err := conn.WritePacket(pkt)
+			dgDone <- err
+		}()
+		require.Eventually(t, func() bool {
+			conn.mu.Lock()
+			defer conn.mu.Unlock()
+			return conn.datagramWriting
+		}, time.Second, time.Millisecond)
+
+		require.NoError(t, conn.AdvertiseRoute([]IPRoute{
+			{StartIP: netip.IPv4Unspecified(), EndIP: netip.MustParseAddr("255.255.255.255")},
+		}))
+		closed := make(chan error, 1)
+		go func() { closed <- conn.Close() }()
+		select {
+		case <-closed:
+		case <-time.After(time.Second):
+			t.Fatal("Conn.Close deadlocked with writeDatagram and queued capsule on full StreamBuffer")
+		}
+		select {
+		case <-dgDone:
+		case <-time.After(time.Second):
+			t.Fatal("WritePacket did not exit after Conn.Close")
+		}
+	})
 }

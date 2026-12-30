@@ -13,7 +13,9 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/apernet/quic-go/http3"
 	"github.com/stretchr/testify/require"
+	"github.com/xtls/xray-core/transport/internet/masque/connectip"
 	"golang.org/x/net/http2"
 	"golang.org/x/net/http2/hpack"
 )
@@ -580,4 +582,50 @@ func TestHTTP2ClientNoDataAfterReset(t *testing.T) {
 		cc.Close()
 		p.conn.Close()
 	}
+}
+
+func TestHTTP2ClientConnectIPGracefulCloseDrainsCapsules(t *testing.T) {
+	cc, p := newHTTP2Peer(t, http2.Setting{ID: http2.SettingEnableConnectProtocol, Val: 1})
+	defer cc.Close()
+	defer p.conn.Close()
+
+	headersDone := make(chan struct{})
+	go func() {
+		defer close(headersDone)
+		f := p.readFrame()
+		require.IsType(t, &http2.MetaHeadersFrame{}, f)
+		p.writeHeaders(false, ":status", "200", "capsule-protocol", "?1")
+	}()
+
+	req, err := connectip.NewRequest(t.Context(), "https://example.org/connect-ip")
+	require.NoError(t, err)
+	conn, rsp, err := connectip.NewHTTP2ClientConn(cc).Dial(req)
+	<-headersDone
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, rsp.StatusCode)
+
+	require.NoError(t, conn.AdvertiseRoute([]connectip.IPRoute{}))
+	require.NoError(t, conn.Close())
+
+	var payload bytes.Buffer
+	gotEnd := false
+	p.conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	for !gotEnd {
+		f, err := p.fr.ReadFrame()
+		require.NoError(t, err)
+		switch f := f.(type) {
+		case *http2.DataFrame:
+			payload.Write(f.Data())
+			if f.StreamEnded() {
+				gotEnd = true
+			}
+		case *http2.RSTStreamFrame:
+			t.Fatalf("unexpected premature RST_STREAM(%v) before DATA(END_STREAM)", f.ErrCode)
+		}
+	}
+	parser := http3.NewCapsuleParser(&payload)
+	typ, cr, err := parser.Next()
+	require.NoError(t, err)
+	require.NoError(t, cr.Discard())
+	require.Equal(t, http3.CapsuleType(0x03), typ)
 }
