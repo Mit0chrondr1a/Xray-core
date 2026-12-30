@@ -221,7 +221,6 @@ func TestDefaultDialerClientH2PostPacketClosePolicy(t *testing.T) {
 	}
 	b := buf.New()
 	_, _ = b.Write([]byte("hi"))
-	defer b.Release()
 
 	if err := dc.PostPacket(ctx, "https://example.com/", "sess", "0", buf.MultiBuffer{b}); !errors.Is(err, context.Canceled) {
 		t.Fatalf("err = %v, want context.Canceled", err)
@@ -234,10 +233,37 @@ func TestDefaultDialerClientH2PostPacketClosePolicy(t *testing.T) {
 	dc.client.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
 		return nil, errors.New("connection reset")
 	})
-	if err := dc.PostPacket(context.Background(), "https://example.com/", "sess", "1", buf.MultiBuffer{b}); err == nil {
+	b2 := buf.New()
+	_, _ = b2.Write([]byte("hi2"))
+	if err := dc.PostPacket(context.Background(), "https://example.com/", "sess", "1", buf.MultiBuffer{b2}); err == nil {
 		t.Fatal("expected transport error")
 	}
 	if !dc.IsClosed() {
 		t.Fatal("transport error with live ctx should close DefaultDialerClient")
+	}
+
+	// Closed client fast-fail must release payload buffers.
+	b3 := buf.New()
+	_, _ = b3.Write([]byte("leaked"))
+	if err := dc.PostPacket(context.Background(), "https://example.com/", "sess", "2", buf.MultiBuffer{b3}); !errors.Is(err, io.ErrClosedPipe) {
+		t.Fatalf("closed PostPacket err = %v, want io.ErrClosedPipe", err)
+	}
+	if !b3.IsEmpty() {
+		t.Fatal("PostPacket on closed client did not release payload buffer")
+	}
+
+	// Invalid request error must also release payload buffers.
+	dcOpen := &DefaultDialerClient{
+		transportConfig: &Config{},
+		httpVersion:     "2",
+		client:          &http.Client{},
+	}
+	b4 := buf.New()
+	_, _ = b4.Write([]byte("bad-url"))
+	if err := dcOpen.PostPacket(context.Background(), "http://[::1", "sess", "3", buf.MultiBuffer{b4}); err == nil {
+		t.Fatal("expected invalid URL error")
+	}
+	if !b4.IsEmpty() {
+		t.Fatal("PostPacket on request build error did not release payload buffer")
 	}
 }

@@ -145,11 +145,13 @@ func (c *DefaultDialerClient) OpenStream(ctx context.Context, url string, sessio
 
 func (c *DefaultDialerClient) PostPacket(ctx context.Context, url string, sessionId string, seqStr string, payload buf.MultiBuffer) error {
 	if c.closed.Load() {
+		buf.ReleaseMulti(payload)
 		return io.ErrClosedPipe
 	}
 	method := c.transportConfig.GetNormalizedUplinkHTTPMethod()
 	req, err := http.NewRequestWithContext(ctx, method, url, nil)
 	if err != nil {
+		buf.ReleaseMulti(payload)
 		return err
 	}
 	c.transportConfig.FillPacketRequest(req, sessionId, seqStr, payload)
