@@ -4,6 +4,7 @@ import (
 	"context"
 	"testing"
 
+	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/features/dns"
@@ -96,4 +97,60 @@ func (m *mockFakeDNSEngineNotInPool) GetFakeIPForDomain(string) []net.Address   
 func (m *mockFakeDNSEngineNotInPool) GetDomainFromFakeDNS(net.Address) string              { return "" }
 func (m *mockFakeDNSEngineNotInPool) IsIPInIPPool(net.Address) bool                        { return false }
 func (m *mockFakeDNSEngineNotInPool) GetFakeIPForDomain3(string, bool, bool) []net.Address { return nil }
+
+func TestFakeDNSNonMatchingPayloadReturnsUnknownContent(t *testing.T) {
+	sshPayload := []byte("SSH-2.0-OpenSSH_9.0\r\n")
+	cases := []struct {
+		name   string
+		target string
+		fdns   dns.FakeDNSEngine
+	}{
+		{
+			name:   "out of FakeDNS pool",
+			target: "1.1.1.1",
+			fdns:   &mockFakeDNSEngineNotInPool{},
+		},
+		{
+			name:   "in pool with FakeDNS hit",
+			target: "198.18.0.5",
+			fdns:   &mockFakeDNSEngine{domain: "example.com"},
+		},
+		{
+			name:   "in pool with FakeDNS miss",
+			target: "198.18.0.5",
+			fdns:   &mockFakeDNSEngine{domain: ""},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{
+				{Target: net.TCPDestination(net.ParseAddress(tc.target), 22)},
+			})
+			ctx = session.ContextWithContent(ctx, &session.Content{})
+			s := newSniffer(ctx, tc.fdns)
+			if _, err := s.Sniff(ctx, sshPayload, net.Network_TCP); err != errUnknownContent {
+				t.Fatalf("Sniff err = %v, want errUnknownContent", err)
+			}
+		})
+	}
+}
+
+func TestFakeDNSThenOthersPartialHTTPContinuesSniffing(t *testing.T) {
+	ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{
+		{Target: net.TCPDestination(net.ParseAddress("198.18.0.5"), 80)},
+	})
+	ctx = session.ContextWithContent(ctx, &session.Content{})
+	s := newSniffer(ctx, &mockFakeDNSEngine{domain: ""})
+
+	if _, err := s.Sniff(ctx, []byte("GE"), net.Network_TCP); err != common.ErrNoClue {
+		t.Fatalf("partial HTTP err = %v, want common.ErrNoClue", err)
+	}
+	res, err := s.Sniff(ctx, []byte("GET / HTTP/1.1\r\nHost: inner.example.com\r\n\r\n"), net.Network_TCP)
+	if err != nil {
+		t.Fatalf("complete HTTP err = %v", err)
+	}
+	if res.Protocol() != "fakedns+others" || res.Domain() != "inner.example.com" {
+		t.Fatalf("got (%q, %q), want (fakedns+others, inner.example.com)", res.Protocol(), res.Domain())
+	}
+}
 

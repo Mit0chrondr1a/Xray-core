@@ -91,7 +91,7 @@ func newFakeDNSThenOthers(ctx context.Context, fakeDNSSniffer protocolSnifferWit
 			ctx = context.WithValue(ctx, ipAddressInRange, ipAddressInRangeValue)
 			_, err := fakeDNSSniffer.protocolSniffer(ctx, bytes)
 			if err == nil {
-				return nil, common.ErrNoClue
+				return nil, errUnknownContent
 			}
 			if ipAddressInRangeValue.addressInRange != nil {
 				if *ipAddressInRangeValue.addressInRange {
@@ -100,6 +100,7 @@ func newFakeDNSThenOthers(ctx context.Context, fakeDNSSniffer protocolSnifferWit
 						targetNet = obs[len(obs)-1].Target.Network
 					}
 					needMore := false
+					noClue := false
 					for _, v := range others {
 						if v.metadataSniffer {
 							continue
@@ -114,19 +115,24 @@ func newFakeDNSThenOthers(ctx context.Context, fakeDNSSniffer protocolSnifferWit
 							}
 							if err == protocol.ErrProtoNeedMoreData {
 								needMore = true
+							} else if err == common.ErrNoClue {
+								noClue = true
 							}
 						}
 					}
 					if needMore {
 						return nil, protocol.ErrProtoNeedMoreData
 					}
-					return nil, common.ErrNoClue
+					if noClue {
+						return nil, common.ErrNoClue
+					}
+					return nil, errUnknownContent
 				}
 				errors.LogDebug(ctx, "ip address not in fake dns range, return as is")
-				return nil, common.ErrNoClue
+				return nil, errUnknownContent
 			}
 			errors.LogWarning(ctx, "fake dns sniffer did not set address in range option, assume false.")
-			return nil, common.ErrNoClue
+			return nil, errUnknownContent
 		},
 		metadataSniffer: false,
 	}, nil
