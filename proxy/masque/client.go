@@ -259,21 +259,37 @@ func (c *Client) getTunnel(ctx context.Context, dialer internet.Dialer) (*splith
 		}
 		c.mu.Unlock()
 
-		t, err := dial(ctx, dialer)
+		var (
+			t   *tunnel
+			err error
+		)
+		dialReturned := false
+		func() {
+			defer func() {
+				if !dialReturned {
+					c.mu.Lock()
+					c.dialing = false
+					close(dialDone)
+					c.mu.Unlock()
+				}
+			}()
+			t, err = dial(ctx, dialer)
+			dialReturned = true
+		}()
 
 		c.mu.Lock()
 		c.dialing = false
 		close(dialDone)
 		if err != nil {
 			c.lastErr, c.lastErrAt = err, time.Now()
+			if c.ctx.Err() != nil {
+				c.mu.Unlock()
+				return nil, nil, errors.New("closed")
+			}
 			xmuxClient = c.xmux.GetExistingXmuxClient(ctx)
 			if xmuxClient == nil {
 				c.mu.Unlock()
 				return nil, nil, err
-			}
-			if c.ctx.Err() != nil {
-				c.mu.Unlock()
-				return nil, nil, errors.New("closed")
 			}
 			xmuxClient.AddRunning()
 			existing := xmuxClient.XmuxConn.(*tunnel)
@@ -294,6 +310,10 @@ func (c *Client) getTunnel(ctx context.Context, dialer internet.Dialer) (*splith
 		}
 		if t.IsClosed() {
 			c.removeTunnel(t)
+			if c.ctx.Err() != nil {
+				c.mu.Unlock()
+				return nil, nil, errors.New("closed")
+			}
 			xmuxClient = c.xmux.GetExistingXmuxClient(ctx)
 			if xmuxClient == nil {
 				c.mu.Unlock()
