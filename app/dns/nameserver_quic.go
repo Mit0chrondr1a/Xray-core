@@ -28,7 +28,6 @@ const handshakeTimeout = time.Second * 8
 
 type quicDialFlight struct {
 	done chan struct{}
-	conn *quic.Conn
 	err  error
 }
 
@@ -278,44 +277,57 @@ func (s *QUICNameServer) getConnection(ctx context.Context) (*quic.Conn, error) 
 			_ = stale.CloseWithError(0, "")
 		}
 
-		dialCtx, cancel := context.WithTimeout(baseCtx, handshakeTimeout)
-		var cancel2 context.CancelFunc
-		if d, ok := ctx.Deadline(); ok {
-			dialCtx, cancel2 = context.WithDeadline(dialCtx, d)
-		}
-		conn, err := open(dialCtx)
-		if err != nil && dialCtx.Err() == nil {
-			conn, err = open(dialCtx)
-		}
-		if cancel2 != nil {
-			cancel2()
-		}
-		cancel()
+		go func() {
+			dialCtx, cancel := context.WithTimeout(baseCtx, handshakeTimeout)
+			defer cancel()
 
-		s.Lock()
-		if s.flight == f {
-			s.flight = nil
-		}
-		if err != nil {
-			f.err = err
-			s.Unlock()
-			close(f.done)
-			return nil, err
-		}
-		if s.closed {
-			f.err = errors.New("QUIC nameserver closed")
-			s.Unlock()
-			close(f.done)
-			if conn != nil {
-				_ = conn.CloseWithError(0, "")
+			var (
+				conn      *quic.Conn
+				dialErr   error
+				completed bool
+			)
+			defer func() {
+				var toClose *quic.Conn
+				s.Lock()
+				if s.flight == f {
+					s.flight = nil
+				}
+				switch {
+				case !completed:
+					f.err = errors.New("QUIC nameserver dial aborted")
+					toClose = conn
+				case dialErr != nil:
+					f.err = dialErr
+					toClose = conn
+				case s.closed:
+					f.err = errors.New("QUIC nameserver closed")
+					toClose = conn
+				default:
+					s.connection = conn
+				}
+				s.Unlock()
+				close(f.done)
+				if toClose != nil {
+					_ = toClose.CloseWithError(0, "")
+				}
+			}()
+
+			conn, dialErr = open(dialCtx)
+			if dialErr != nil && dialCtx.Err() == nil {
+				conn, dialErr = open(dialCtx)
 			}
-			return nil, f.err
+			completed = true
+		}()
+
+		select {
+		case <-f.done:
+			if f.err != nil {
+				return nil, f.err
+			}
+			continue
+		case <-ctx.Done():
+			return nil, ctx.Err()
 		}
-		s.connection = conn
-		f.conn = conn
-		s.Unlock()
-		close(f.done)
-		return conn, nil
 	}
 }
 

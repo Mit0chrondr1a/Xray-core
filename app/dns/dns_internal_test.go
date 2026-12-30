@@ -303,3 +303,101 @@ func TestQUICNameServerCloseCancelsDialAndRejectsPostClose(t *testing.T) {
 		t.Fatalf("openConn called after Close: before=%d after=%d", before, calls.Load())
 	}
 }
+
+func TestQUICNameServerLeaderDeadlineAndCancelDoNotPoisonFollower(t *testing.T) {
+	u, err := url.Parse("quic://127.0.0.1:853")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := NewQUICNameServer(u, false, false, 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var dialCanceled atomic.Bool
+	var calls atomic.Int32
+	dialErr := errors.New("dial sentinel")
+	s.openConn = func(ctx context.Context) (*quic.Conn, error) {
+		if calls.Add(1) == 1 {
+			close(entered)
+		}
+		select {
+		case <-release:
+			return nil, dialErr
+		case <-ctx.Done():
+			dialCanceled.Store(true)
+			return nil, ctx.Err()
+		}
+	}
+
+	// Leader has a short deadline; it must exit promptly without cancelling the shared dial.
+	leaderCtx, leaderCancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer leaderCancel()
+	leaderErrCh := make(chan error, 1)
+	go func() {
+		_, err := s.getConnection(leaderCtx)
+		leaderErrCh <- err
+	}()
+	<-entered
+
+	followerCtx, followerCancel := context.WithTimeout(context.Background(), time.Second)
+	defer followerCancel()
+	followerErrCh := make(chan error, 1)
+	go func() {
+		_, err := s.getConnection(followerCtx)
+		followerErrCh <- err
+	}()
+
+	if err := <-leaderErrCh; !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("leader err = %v, want context.DeadlineExceeded", err)
+	}
+	if dialCanceled.Load() {
+		t.Fatal("leader deadline prematurely cancelled shared dial")
+	}
+	close(release)
+	if err := <-followerErrCh; !errors.Is(err, dialErr) {
+		t.Fatalf("follower err = %v, want %v", err, dialErr)
+	}
+	// Singleflight retries once on dial error while dialCtx is still live (2 calls total, not 2 separate flights).
+	if calls.Load() != 2 {
+		t.Fatalf("openConn calls = %d, want 2 (singleflight with one retry)", calls.Load())
+	}
+
+	// Explicit leader cancellation must also unblock immediately without cancelling dialCtx.
+	entered2 := make(chan struct{})
+	release2 := make(chan struct{})
+	dialCanceled.Store(false)
+	s.openConn = func(ctx context.Context) (*quic.Conn, error) {
+		close(entered2)
+		select {
+		case <-release2:
+			return nil, dialErr
+		case <-ctx.Done():
+			dialCanceled.Store(true)
+			return nil, ctx.Err()
+		}
+	}
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	errCh2 := make(chan error, 1)
+	go func() {
+		_, err := s.getConnection(ctx2)
+		errCh2 <- err
+	}()
+	<-entered2
+	cancel2()
+	select {
+	case err := <-errCh2:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("explicitly cancelled leader err = %v, want context.Canceled", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("explicitly cancelled leader did not return promptly")
+	}
+	if dialCanceled.Load() {
+		t.Fatal("explicit leader cancel cancelled shared dialCtx")
+	}
+	close(release2)
+}
