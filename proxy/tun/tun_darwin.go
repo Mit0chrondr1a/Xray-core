@@ -72,17 +72,11 @@ func (t *DarwinTun) SetUpdater(u *InterfaceUpdater) {
 // the goroutine that reads packets) -- reviewer feedback on XTLS/Xray-core#6580
 // found that a bare `int` fd field let Close() race Wait()'s use of the
 // same fd number, and on Darwin a closed fd number can be reused by an
-// unrelated concurrent open() before Wait() gets to call Kevent on it,
-// so Wait() could end up polling (or Close() could end up closing) a
-// completely unrelated file descriptor. This type makes closing
-// idempotent (sync.Once) and gates every Kevent call behind an atomic
-// "closed" flag checked immediately before the syscall, so Wait() never
-// issues a kevent syscall against a fd number that Close() has already
-// (or is concurrently) invalidated -- there's still a narrow window where
-// Wait() checks-then-uses the fd, but Close() only actually closes it
-// after Wait() cannot start a new syscall on it (the flag is set first,
-// synchronized with acquire/release semantics), which is sufficient since
-// Wait()'s Kevent call itself is what's being raced, not a fd read/write.
+// waitKqueue guards a kqueue fd shared between Wait() and Close(). Wait()
+// holds mu.RLock() across unix.Kevent while checking closed before entering
+// the syscall; Close() sets closed, triggers EVFILT_USER to wake any blocked
+// Wait(), waits for in-flight Kevent calls via mu.Lock(), clears fd, and
+// then closes the fd exactly once via sync.Once.
 type waitKqueue struct {
 	mu     sync.RWMutex
 	fd     int
@@ -108,7 +102,7 @@ func newWaitKqueue(fd int) *waitKqueue {
 		{
 			Ident:  waitKqueueWakeIdent,
 			Filter: unix.EVFILT_USER,
-			Flags:  unix.EV_ADD | unix.EV_CLEAR,
+			Flags:  unix.EV_ADD | unix.EV_ENABLE,
 		},
 	}, nil, nil)
 	if err != nil {
@@ -158,11 +152,16 @@ func (w *waitKqueue) wait(timeout time.Duration) (ok bool) {
 func (w *waitKqueue) close() {
 	w.once.Do(func() {
 		w.closed.Store(true)
-		_, _ = unix.Kevent(w.fd, []unix.Kevent_t{{
-			Ident:  waitKqueueWakeIdent,
-			Filter: unix.EVFILT_USER,
-			Fflags: unix.NOTE_TRIGGER,
-		}}, nil, nil)
+		for {
+			_, err := unix.Kevent(w.fd, []unix.Kevent_t{{
+				Ident:  waitKqueueWakeIdent,
+				Filter: unix.EVFILT_USER,
+				Fflags: unix.NOTE_TRIGGER,
+			}}, nil, nil)
+			if !errors.Is(err, unix.EINTR) {
+				break
+			}
+		}
 		w.mu.Lock()
 		fd := w.fd
 		w.fd = -1
